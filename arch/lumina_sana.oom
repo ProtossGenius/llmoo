@@ -1,0 +1,267 @@
+#!/usr/bin/env llmoo
+
+@arch("lumina2", "lumina_image", "next_dit", "z_image", "sana", "pixart_sigma")
+
+fn arch(cfg: Config) -> Arch {
+    let arch_name     = cfg.str("arch", "lumina2");
+    let is_sana_fam   = (arch_name == "sana") || (arch_name == "pixart_sigma");
+    let n_embd        = cfg.int("n_embd", 2304);
+    let n_layer       = cfg.int("n_layer", 26);
+    let n_head        = cfg.int("n_head", 24);
+    let n_head_kv     = cfg.int("n_head_kv", cfg.int("n_head", 24));
+    let head_dim      = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim         = n_head * head_dim;
+    let kv_dim        = n_head_kv * head_dim;
+    let n_ff          = cfg.int("n_ff", 6144);
+    let patch_in_dim  = cfg.int("patch_in_dim", 64);
+    let patch_out_dim = cfg.int("patch_out_dim", 64);
+    let time_dim      = cfg.int("time_dim", 256);
+    let text_dim      = cfg.int("text_dim", 2304);
+    let rope_base     = cfg.float("rope_base", 10000.0);
+    let grid_h        = cfg.int("grid_h", 0);
+    let grid_w        = cfg.int("grid_w", 0);
+    let rms_eps       = cfg.float("rms_eps", 1e-5);
+
+    // ------------------------------------------------------------------------
+    // A. Lumina-Image-2.0 / Z-Image (Gemma-2-conditioned Next-DiT) Global Weights
+    // ------------------------------------------------------------------------
+    weight x_embed("x_embedder.weight"):                                       f32[patch_in_dim, n_embd] optional init(he_normal);
+    weight x_embed_b("x_embedder.bias"):                                       f32[n_embd] optional init(zeros);
+
+    weight t_embed_0("t_embedder.mlp.0.weight"):                               f32[time_dim, n_embd] optional init(he_normal);
+    weight t_embed_0_b("t_embedder.mlp.0.bias"):                               f32[n_embd] optional init(zeros);
+    weight t_embed_2("t_embedder.mlp.2.weight"):                               f32[n_embd, n_embd] optional init(he_normal);
+    weight t_embed_2_b("t_embedder.mlp.2.bias"):                               f32[n_embd] optional init(zeros);
+
+    weight cap_norm("cap_embedder.0.weight"):                                  f32[text_dim] optional init(ones);
+    weight cap_proj("cap_embedder.1.weight"):                                  f32[text_dim, n_embd] optional init(he_normal);
+    weight cap_proj_b("cap_embedder.1.bias"):                                  f32[n_embd] optional init(zeros);
+
+    weight final_mod("final_layer.adaLN_modulation.1.weight"):                 f32[n_embd, 2 * n_embd] optional init(he_normal);
+    weight final_mod_b("final_layer.adaLN_modulation.1.bias"):                 f32[2 * n_embd] optional init(zeros);
+    weight final_norm("final_layer.norm_final.weight"):                        f32[n_embd] optional init(ones);
+    weight final_lin("final_layer.linear.weight"):                             f32[n_embd, patch_out_dim] optional init(he_normal);
+    weight final_lin_b("final_layer.linear.bias"):                             f32[patch_out_dim] optional init(zeros);
+
+    // ------------------------------------------------------------------------
+    // B. NVIDIA Sana / PixArt-Sigma (AdaLN-Single Cross-Attention DiT) Global Weights
+    // ------------------------------------------------------------------------
+    weight patch_proj("pos_embed.proj.weight"):                                f32[patch_in_dim, n_embd] optional init(he_normal);
+    weight patch_proj_b("pos_embed.proj.bias"):                                f32[n_embd] optional init(zeros);
+
+    weight adaln_t1("adaln_single.emb.timestep_embedder.linear_1.weight"):     f32[time_dim, n_embd] optional init(he_normal);
+    weight adaln_t1_b("adaln_single.emb.timestep_embedder.linear_1.bias"):     f32[n_embd] optional init(zeros);
+    weight adaln_t2("adaln_single.emb.timestep_embedder.linear_2.weight"):     f32[n_embd, n_embd] optional init(he_normal);
+    weight adaln_t2_b("adaln_single.emb.timestep_embedder.linear_2.bias"):     f32[n_embd] optional init(zeros);
+    weight adaln_linear("adaln_single.linear.weight"):                         f32[n_embd, 6 * n_embd] optional init(he_normal);
+    weight adaln_linear_b("adaln_single.linear.bias"):                         f32[6 * n_embd] optional init(zeros);
+
+    weight caption_proj_1("caption_projection.linear_1.weight"):               f32[text_dim, n_embd] optional init(he_normal);
+    weight caption_proj_1_b("caption_projection.linear_1.bias"):               f32[n_embd] optional init(zeros);
+    weight caption_proj_2("caption_projection.linear_2.weight"):               f32[n_embd, n_embd] optional init(he_normal);
+    weight caption_proj_2_b("caption_projection.linear_2.bias"):               f32[n_embd] optional init(zeros);
+
+    weight head_scale_shift("scale_shift_table"):                              f32[n_embd + n_embd] optional init(zeros);
+    weight norm_out("norm_out.weight"):                                        f32[n_embd] optional init(ones);
+    weight proj_out("proj_out.weight"):                                        f32[n_embd, patch_out_dim] optional init(he_normal);
+    weight proj_out_b("proj_out.bias"):                                        f32[patch_out_dim] optional init(zeros);
+
+    // ------------------------------------------------------------------------
+    // Layer Stack A: Lumina-Image-2.0 / Z-Image Next-DiT Blocks (`layers.{l}.*`)
+    //   4-RMSNorm Sandwich + AdaLN-Zero (tanh-gated) + QK-RMSNorm + 2D RoPE + SwiGLU FFN
+    // ------------------------------------------------------------------------
+    layer layers[n_layer]("layers.{l}.") {
+        weight adaln_mod("adaLN_modulation.1.weight"):                         f32[n_embd, 4 * n_embd] optional init(he_normal);
+        weight adaln_mod_b("adaLN_modulation.1.bias"):                         f32[4 * n_embd] optional init(zeros);
+
+        weight attn_norm1("attention_norm1.weight"):                           f32[n_embd] optional init(ones);
+        weight attn_norm2("attention_norm2.weight"):                           f32[n_embd] optional init(ones);
+
+        weight attn_qkv("attention.qkv.weight"):                               f32[n_embd, q_dim + 2 * kv_dim] optional init(he_normal);
+        weight attn_qkv_b("attention.qkv.bias"):                               f32[q_dim + 2 * kv_dim] optional init(zeros);
+        weight q_norm("attention.q_norm.weight"):                              f32[head_dim] optional init(ones);
+        weight k_norm("attention.k_norm.weight"):                              f32[head_dim] optional init(ones);
+        weight attn_out("attention.out.weight"):                               f32[q_dim, n_embd] optional init(he_normal);
+        weight attn_out_b("attention.out.bias"):                               f32[n_embd] optional init(zeros);
+
+        weight ffn_norm1("ffn_norm1.weight"):                                  f32[n_embd] optional init(ones);
+        weight ffn_norm2("ffn_norm2.weight"):                                  f32[n_embd] optional init(ones);
+        weight ffn_w1("feed_forward.w1.weight"):                               f32[n_embd, n_ff] optional init(he_normal);
+        weight ffn_w2("feed_forward.w2.weight"):                               f32[n_ff, n_embd] optional init(he_normal);
+        weight ffn_w3("feed_forward.w3.weight"):                               f32[n_embd, n_ff] optional init(he_normal);
+    }
+
+    // ------------------------------------------------------------------------
+    // Layer Stack B: NVIDIA Sana / PixArt-Sigma Blocks (`transformer_blocks.{l}.*`)
+    //   AdaLN-Single `scale_shift_table` + Self-Attn + Caption Cross-Attn + SwiGLU / GELU FFN
+    // ------------------------------------------------------------------------
+    layer transformer_blocks[n_layer]("transformer_blocks.{l}.") {
+        weight scale_shift_table("scale_shift_table"):                         f32[6 * n_embd] optional init(zeros);
+        weight norm1("norm1.weight"):                                          f32[n_embd] optional init(ones);
+
+        weight sa_q("attn1.to_q.weight"):                                      f32[n_embd, q_dim] optional init(he_normal);
+        weight sa_q_b("attn1.to_q.bias"):                                      f32[q_dim] optional init(zeros);
+        weight sa_k("attn1.to_k.weight"):                                      f32[n_embd, q_dim] optional init(he_normal);
+        weight sa_k_b("attn1.to_k.bias"):                                      f32[q_dim] optional init(zeros);
+        weight sa_v("attn1.to_v.weight"):                                      f32[n_embd, q_dim] optional init(he_normal);
+        weight sa_v_b("attn1.to_v.bias"):                                      f32[q_dim] optional init(zeros);
+        weight sa_o("attn1.to_out.0.weight"):                                  f32[q_dim, n_embd] optional init(he_normal);
+        weight sa_o_b("attn1.to_out.0.bias"):                                  f32[n_embd] optional init(zeros);
+        weight sa_q_norm("attn1.q_norm.weight"):                               f32[head_dim] optional init(ones);
+        weight sa_k_norm("attn1.k_norm.weight"):                               f32[head_dim] optional init(ones);
+
+        weight ca_q("attn2.to_q.weight"):                                      f32[n_embd, q_dim] optional init(he_normal);
+        weight ca_q_b("attn2.to_q.bias"):                                      f32[q_dim] optional init(zeros);
+        weight ca_k("attn2.to_k.weight"):                                      f32[n_embd, kv_dim] optional init(he_normal);
+        weight ca_k_b("attn2.to_k.bias"):                                      f32[kv_dim] optional init(zeros);
+        weight ca_v("attn2.to_v.weight"):                                      f32[n_embd, kv_dim] optional init(he_normal);
+        weight ca_v_b("attn2.to_v.bias"):                                      f32[kv_dim] optional init(zeros);
+        weight ca_o("attn2.to_out.0.weight"):                                  f32[q_dim, n_embd] optional init(he_normal);
+        weight ca_o_b("attn2.to_out.0.bias"):                                  f32[n_embd] optional init(zeros);
+
+        weight norm2("norm2.weight"):                                          f32[n_embd] optional init(ones);
+        weight ff_0("ff.net.0.proj.weight"):                                   f32[n_embd, n_ff] optional init(he_normal);
+        weight ff_0_b("ff.net.0.proj.bias"):                                   f32[n_ff] optional init(zeros);
+        weight ff_gate("ff.gate_proj.weight"):                                 f32[n_embd, _] optional;
+        weight ff_2("ff.net.2.weight"):                                        f32[n_ff, n_embd] optional init(he_normal);
+        weight ff_2_b("ff.net.2.bias"):                                        f32[n_embd] optional init(zeros);
+    }
+}
+
+fn forward(a: Arch,
+           latents: f32[B, L, a.patch_in_dim],
+           cond_t:  f32[B, 1, a.time_dim],
+           context: f32[B, L_txt, a.text_dim]) -> f32[B, L, a.patch_out_dim] {
+    let use_sana = exists(a.adaln_linear) && (a.is_sana_fam || !exists(a.cap_proj));
+
+    // Path B: NVIDIA Sana / PixArt-Sigma Cross-Attention DiT
+    if use_sana {
+        let t_emb  = cond_t  >> linear(a.adaln_t1, a.adaln_t1_b) >> silu()
+                             >> linear(a.adaln_t2, a.adaln_t2_b);
+        let e_proj = t_emb   >> silu() >> linear(a.adaln_linear, a.adaln_linear_b);
+        let ctx    = context >> linear(a.caption_proj_1, a.caption_proj_1_b) >> gelu()
+                             >> linear(a.caption_proj_2, a.caption_proj_2_b);
+
+        let mut x = exists(a.patch_proj)
+            ? (latents >> linear(a.patch_proj, a.patch_proj_b))
+            : (latents >> linear(a.x_embed, a.x_embed_b));
+
+        for l in 0..a.n_layer {
+            let sb        = a.transformer_blocks[l];
+            let mod_e     = exists(sb.scale_shift_table) ? (e_proj + sb.scale_shift_table) : e_proj;
+            let shift_msa = mod_e >> slice(0, a.n_embd);
+            let scale_msa = mod_e >> slice(a.n_embd, a.n_embd);
+            let gate_msa  = mod_e >> slice(2 * a.n_embd, a.n_embd);
+            let shift_mlp = mod_e >> slice(3 * a.n_embd, a.n_embd);
+            let scale_mlp = mod_e >> slice(4 * a.n_embd, a.n_embd);
+            let gate_mlp  = mod_e >> slice(5 * a.n_embd, a.n_embd);
+
+            // 1. Spatial Self-Attention with optional QK-RMSNorm & 2D RoPE
+            let h_sa  = (x >> rmsnorm(sb.norm1, eps=a.rms_eps)) * (scale_msa + 1.0) + shift_msa;
+            let q_raw = h_sa >> linear(sb.sa_q, sb.sa_q_b);
+            let k_raw = h_sa >> linear(sb.sa_k, sb.sa_k_b);
+            let v_sa  = h_sa >> linear(sb.sa_v, sb.sa_v_b);
+            let q_sa  = (exists(sb.sa_q_norm) ? (q_raw >> rmsnorm(sb.sa_q_norm, eps=a.rms_eps, head_dim=a.head_dim)) : q_raw)
+                            >> rope_2d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                       in_h=a.grid_h, in_w=a.grid_w);
+            let k_sa  = (exists(sb.sa_k_norm) ? (k_raw >> rmsnorm(sb.sa_k_norm, eps=a.rms_eps, head_dim=a.head_dim)) : k_raw)
+                            >> rope_2d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                       in_h=a.grid_h, in_w=a.grid_w);
+            let y_sa  = q_sa >> bidir_attention(k_sa, v_sa, n_head=a.n_head, head_dim=a.head_dim)
+                             >> linear(sb.sa_o, sb.sa_o_b);
+            x = x + y_sa * gate_msa;
+
+            // 2. Text Cross-Attention
+            let q_ca = x   >> linear(sb.ca_q, sb.ca_q_b);
+            let k_ca = ctx >> linear(sb.ca_k, sb.ca_k_b);
+            let v_ca = ctx >> linear(sb.ca_v, sb.ca_v_b);
+            let y_ca = q_ca >> cross_attention(k_ca, v_ca, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+                            >> linear(sb.ca_o, sb.ca_o_b);
+            x = x + y_ca;
+
+            // 3. Modulated FFN (SwiGLU / GLUMBConv gated or PixArt-Sigma GELU)
+            let h_ff  = (x >> rmsnorm(sb.norm2, eps=a.rms_eps)) * (scale_mlp + 1.0) + shift_mlp;
+            let ff_up = h_ff >> linear(sb.ff_0, sb.ff_0_b);
+            let ff_h  = exists(sb.ff_gate)
+                ? (ff_up >> swiglu(h_ff >> linear(sb.ff_gate)))
+                : (ff_up >> gelu());
+            let y_ff  = ff_h >> linear(sb.ff_2, sb.ff_2_b);
+            x = x + y_ff * gate_mlp;
+        }
+
+        let head_pair  = t_emb >> concat(t_emb, axis=-1);
+        let head_mod   = exists(a.head_scale_shift) ? (head_pair + a.head_scale_shift) : head_pair;
+        let head_shift = head_mod >> slice(0, a.n_embd);
+        let head_scale = head_mod >> slice(a.n_embd, a.n_embd);
+        let x_out      = (x >> layernorm(a.norm_out, eps=1e-6)) * (head_scale + 1.0) + head_shift;
+        return x_out >> linear(a.proj_out, a.proj_out_b);
+    }
+
+    // Path A: Lumina-Image-2.0 / Z-Image Gemma-2-conditioned Next-DiT
+    let t_vec   = cond_t >> linear(a.t_embed_0, a.t_embed_0_b) >> silu()
+                         >> linear(a.t_embed_2, a.t_embed_2_b) >> silu();
+    let cap_in  = exists(a.cap_norm) ? (context >> rmsnorm(a.cap_norm, eps=a.rms_eps)) : context;
+    let mut cap = cap_in  >> linear(a.cap_proj, a.cap_proj_b);
+    let mut img = latents >> linear(a.x_embed, a.x_embed_b);
+
+    for l in 0..a.n_layer {
+        let b         = a.layers[l];
+        let m         = t_vec >> linear(b.adaln_mod, b.adaln_mod_b);
+        let scale_msa = m >> slice(0, a.n_embd);
+        let gate_msa  = (m >> slice(a.n_embd, a.n_embd)) >> tanh();
+        let scale_mlp = m >> slice(2 * a.n_embd, a.n_embd);
+        let gate_mlp  = (m >> slice(3 * a.n_embd, a.n_embd)) >> tanh();
+
+        // 1. Sandwich RMSNorm 1 + Joint Image-Caption GQA/MHA with QK-RMSNorm & 2D Axial RoPE
+        let h_img = (img >> rmsnorm(b.attn_norm1, eps=a.rms_eps)) * (scale_msa + 1.0);
+        let qkv_i = h_img >> linear(b.attn_qkv, b.attn_qkv_b);
+        let qi    = (qkv_i >> slice(0, a.q_dim))
+                        >> rmsnorm(b.q_norm, eps=a.rms_eps, head_dim=a.head_dim)
+                        >> rope_2d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                   in_h=a.grid_h, in_w=a.grid_w);
+        let ki    = (qkv_i >> slice(a.q_dim, a.kv_dim))
+                        >> rmsnorm(b.k_norm, eps=a.rms_eps, head_dim=a.head_dim)
+                        >> rope_2d(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=a.rope_base,
+                                   in_h=a.grid_h, in_w=a.grid_w);
+        let vi    = qkv_i >> slice(a.q_dim + a.kv_dim, a.kv_dim);
+
+        let h_cap = cap >> rmsnorm(b.attn_norm1, eps=a.rms_eps);
+        let qkv_c = h_cap >> linear(b.attn_qkv, b.attn_qkv_b);
+        let qc    = (qkv_c >> slice(0, a.q_dim))
+                        >> rmsnorm(b.q_norm, eps=a.rms_eps, head_dim=a.head_dim);
+        let kc    = (qkv_c >> slice(a.q_dim, a.kv_dim))
+                        >> rmsnorm(b.k_norm, eps=a.rms_eps, head_dim=a.head_dim);
+        let vc    = qkv_c >> slice(a.q_dim + a.kv_dim, a.kv_dim);
+
+        let k_joint  = kc >> concat(ki, axis=-2);
+        let v_joint  = vc >> concat(vi, axis=-2);
+        let attn_img = qi >> cross_attention(k_joint, v_joint, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+                          >> linear(b.attn_out, b.attn_out_b)
+                          >> rmsnorm(b.attn_norm2, eps=a.rms_eps);
+        let attn_cap = qc >> cross_attention(k_joint, v_joint, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+                          >> linear(b.attn_out, b.attn_out_b)
+                          >> rmsnorm(b.attn_norm2, eps=a.rms_eps);
+
+        img = img + attn_img * gate_msa;
+        cap = cap + attn_cap;
+
+        // 2. Sandwich RMSNorm + SwiGLU FFN + tanh-gated AdaLN-Zero residual
+        let h_ffn_i  = (img >> rmsnorm(b.ffn_norm1, eps=a.rms_eps)) * (scale_mlp + 1.0);
+        let gate_i   = h_ffn_i >> linear(b.ffn_w1);
+        let up_i     = h_ffn_i >> linear(b.ffn_w3);
+        let ffn_img  = up_i >> swiglu(gate_i) >> linear(b.ffn_w2) >> rmsnorm(b.ffn_norm2, eps=a.rms_eps);
+        img = img + ffn_img * gate_mlp;
+
+        let h_ffn_c  = cap >> rmsnorm(b.ffn_norm1, eps=a.rms_eps);
+        let gate_c   = h_ffn_c >> linear(b.ffn_w1);
+        let up_c     = h_ffn_c >> linear(b.ffn_w3);
+        let ffn_cap  = up_c >> swiglu(gate_c) >> linear(b.ffn_w2) >> rmsnorm(b.ffn_norm2, eps=a.rms_eps);
+        cap = cap + ffn_cap;
+    }
+
+    let fm      = t_vec >> linear(a.final_mod, a.final_mod_b);
+    let f_shift = fm >> slice(0, a.n_embd);
+    let f_scale = fm >> slice(a.n_embd, a.n_embd);
+    let img_out = (img >> rmsnorm(a.final_norm, eps=a.rms_eps)) * (f_scale + 1.0) + f_shift;
+    return img_out >> linear(a.final_lin, a.final_lin_b);
+}

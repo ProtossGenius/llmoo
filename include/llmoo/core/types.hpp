@@ -1,6 +1,7 @@
 // FILE_PATH: /home/fakename/workspace/llmoo/include/llmoo/core/types.hpp
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -480,9 +481,14 @@ inline void normalize_hf_config(ModelConfig& cfg, const nlohmann::json& root, in
     cfg.clear();
     if (!root.is_object()) return;
 
-    const nlohmann::json& tc = (root.contains("text_config") && root.at("text_config").is_object())
-                                   ? root.at("text_config")
-                                   : root;
+    const nlohmann::json* tc_ptr = &root;
+    for (const char* sub_k : {"text_config", "llm_config", "language_config"}) {
+        if (root.contains(sub_k) && root.at(sub_k).is_object()) {
+            tc_ptr = &root.at(sub_k);
+            break;
+        }
+    }
+    const nlohmann::json& tc = *tc_ptr;
 
     // 保留全部原始字段（先 root 后 text_config 覆盖）
     cfg.merge_json(root, true);
@@ -490,14 +496,258 @@ inline void normalize_hf_config(ModelConfig& cfg, const nlohmann::json& root, in
         cfg.merge_json(tc, true);
     }
 
-    std::string arch;
+    auto norm_tok = [](const std::string& s) -> std::string {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            if (c >= 'A' && c <= 'Z') {
+                out.push_back(static_cast<char>(c + ('a' - 'A')));
+            } else if (c == '-' || c == ' ') {
+                out.push_back('_');
+            } else {
+                out.push_back(c);
+            }
+        }
+        return out;
+    };
+
+    auto get_int_from = [&](std::initializer_list<const char*> keys, int def_val = 0) -> int {
+        for (const char* k : keys) {
+            if (tc.contains(k) && tc.at(k).is_number_integer()) return tc.at(k).get<int>();
+            if (root.contains(k) && root.at(k).is_number_integer()) return root.at(k).get<int>();
+        }
+        return def_val;
+    };
+
+    const int n_local_exp  = get_int_from({"num_local_experts"}, 0);
+    const int n_routed_exp = get_int_from({"n_routed_experts", "num_experts", "moe_num_experts"}, 0);
+    const int total_exp    = (n_local_exp > 0) ? n_local_exp : n_routed_exp;
+    const bool has_ltx_audio_cfg =
+        root.contains("audio_num_attention_heads") || root.contains("audio_inner_dim") ||
+        root.contains("audio_in_channels") || root.contains("audio_attention_head_dim");
+
+    std::string raw_model_type;
     if (root.contains("model_type") && root.at("model_type").is_string()) {
-        arch = root.at("model_type").get<std::string>();
+        raw_model_type = root.at("model_type").get<std::string>();
     }
-    if (arch.empty() && tc.contains("model_type") && tc.at("model_type").is_string()) {
-        arch = tc.at("model_type").get<std::string>();
+    if (raw_model_type.empty() && tc.contains("model_type") && tc.at("model_type").is_string()) {
+        raw_model_type = tc.at("model_type").get<std::string>();
     }
-    if (arch == "qwen4_moe_text") arch = "qwen4_moe";
+
+    std::string raw_class_name;
+    if (root.contains("_class_name") && root.at("_class_name").is_string()) {
+        raw_class_name = root.at("_class_name").get<std::string>();
+    }
+
+    std::string raw_arch0;
+    if (root.contains("architectures") && root.at("architectures").is_array() &&
+        !root.at("architectures").empty() && root.at("architectures")[0].is_string()) {
+        raw_arch0 = root.at("architectures")[0].get<std::string>();
+    } else if (tc.contains("architectures") && tc.at("architectures").is_array() &&
+               !tc.at("architectures").empty() && tc.at("architectures")[0].is_string()) {
+        raw_arch0 = tc.at("architectures")[0].get<std::string>();
+    }
+
+    const std::string low_cls = norm_tok(raw_class_name);
+
+    auto map_hf_arch_token = [&](const std::string& raw_s, bool& matched) -> std::string {
+        matched = true;
+        if (raw_s.empty()) {
+            matched = false;
+            return {};
+        }
+        const std::string t = norm_tok(raw_s);
+
+        // 1. Frontier Sparse-MoE & MLA LLMs
+        if (t == "deepseek_v3" || t == "deepseek3" || t == "deepseekv3forcausallm") {
+            return (total_exp > 0) ? "deepseek_v3_moe" : "deepseek_v3";
+        }
+        if (t == "deepseek_v3_moe" || t == "deepseek_r1" || t == "deepseek_v3_2" ||
+            t == "deepseekv32forcausallm") {
+            return (t == "deepseek_r1" || t == "deepseek_v3_2") ? t : "deepseek_v3_moe";
+        }
+        if (t == "deepseek_v2" || t == "deepseek2" || t == "deepseekv2forcausallm") {
+            return (total_exp > 0) ? "deepseek_v3_moe" : "deepseek2";
+        }
+        if (t == "kimi_k2" || t == "kimik2forcausallm") return "kimi_k2";
+        if (t == "kimi_vl" || t == "kimi_vl_text" || t == "kimivlforconditionalgeneration") return "kimi_vl_text";
+
+        if (t == "llama4" || t == "llama4_text" || t == "llama4forconditionalgeneration" ||
+            t == "llama4forcausallm") {
+            return (n_local_exp > 1 || total_exp > 1) ? "llama4_moe" : "llama4";
+        }
+        if (t == "llama4_moe" || t == "llama4_maverick" || t == "llama4_scout") return "llama4_moe";
+
+        if (t == "mixtral" || t == "mixtralforcausallm") return "mixtral";
+        if (t == "qwen2_moe" || t == "qwen2moe" || t == "qwen2moeforcausallm") return "qwen2moe";
+        if (t == "qwen3_moe" || t == "qwen3moe" || t == "qwen3moeforcausallm") return "qwen3_moe";
+        if (t == "qwen4_moe" || t == "qwen4_moe_text" || t == "qwen4moeforcausallm") return "qwen4_moe";
+        if (t == "olmoe" || t == "olmoeforcausallm") return "olmoe";
+        if (t == "phimoe" || t == "phimoeforcausallm") return "phimoe";
+        if (t == "dbrx" || t == "dbrxforcausallm") return "dbrx";
+        if (t == "arctic" || t == "arcticforcausallm") return "arctic";
+        if (t == "hunyuan_moe" || t == "hunyuan_v1_moe" || t == "hunyuanmoev1forcausallm") return "hunyuan_moe";
+
+        if (t == "glm4_moe" || t == "glm4moe" || t == "glm4moeforcausallm") return "glm4_moe";
+        if (t == "glm_moe_dsa" || t == "glm_dsa") return "glm_moe_dsa";
+        if (t == "glm4_5") return "glm4_5";
+        if (t == "ernie4_5_moe" || t == "ernie4_5_moeforcausallm") return "ernie4_5_moe";
+        if (t == "dots1" || t == "dots1forcausallm") return "dots1";
+        if (t == "bailingmoe2" || t == "bailing_moe" || t == "bailingmoeforcausallm") return "bailingmoe2";
+
+        if (t == "minimax" || t == "minimaxforcausallm") return "minimax";
+        if (t == "minimax_text_01" || t == "minimax_01" || t == "minimaxtext01forcausallm") return "minimax_text_01";
+        if (t == "minimax_m1" || t == "minimaxm1forcausallm") return "minimax_m1";
+        if (t == "minimax_m2" || t == "minimaxm2forcausallm") return "minimax_m2";
+        if (t == "qwen3_next" || t == "qwen3next" || t == "qwen3nextforcausallm") return "qwen3_next";
+        if (t == "gpt_oss" || t == "gpt_oss_moe" || t == "openai_moe" || t == "gptossforcausallm") return "gpt_oss";
+
+        // 2. Dense & Hybrid-Norm LLMs
+        if (t == "llama" || t == "llamaforcausallm") return "llama";
+        if (t == "mistral" || t == "mistralforcausallm") return "mistral";
+        if (t == "ministral" || t == "ministralforcausallm") return "ministral";
+        if (t == "qwen2" || t == "qwen2forcausallm") return "qwen2";
+        if (t == "qwen3" || t == "qwen3forcausallm") return "qwen3";
+        if (t == "qwen3_5" || t == "qwen3_5_text" || t == "qwen3_5forcausallm") return "qwen3_5";
+        if (t == "gemma2" || t == "gemma2forcausallm") return "gemma2";
+        if (t == "gemma3" || t == "gemma3_text" || t == "gemma3forcausallm" ||
+            t == "gemma3forconditionalgeneration") return "gemma3";
+        if (t == "gemma4" || t == "gemma4_text" || t == "gemma4forcausallm" ||
+            t == "gemma4forconditionalgeneration") return "gemma4";
+        if (t == "hunyuan_v1_dense" || t == "hunyuandensev1forcausallm") return "hunyuan_v1_dense";
+
+        if (t == "phi3" || t == "phi3forcausallm" || t == "phi3smallforcausallm") return "phi3";
+        if (t == "phi4" || t == "phi4forcausallm") return "phi4";
+        if (t == "phi2") return "phi2";
+        if (t == "phi" || t == "phiforcausallm") return "phi";
+
+        if (t == "cohere" || t == "cohereforcausallm") return "cohere";
+        if (t == "cohere2" || t == "cohere2forcausallm") return "cohere2";
+        if (t == "command_r") return "command-r";
+
+        if (t == "glm4" || t == "glm4_0414" || t == "glm4forcausallm") return "glm4";
+        if (t == "chatglm" || t == "chatglmmodel" || t == "chatglmforconditionalgeneration" ||
+            t == "chatglmforcausallm") return "chatglm";
+
+        if (t == "internlm2" || t == "internlm2forcausallm") return "internlm2";
+        if (t == "internlm3" || t == "internlm3forcausallm") return "internlm3";
+        if (t == "baichuan" || t == "baichuanforcausallm") return "baichuan";
+        if (t == "yi" || t == "yiforcausallm") return "yi";
+
+        if (t == "starcoder2" || t == "starcoder2forcausallm") return "starcoder2";
+        if (t == "granite" || t == "graniteforcausallm") return "granite";
+        if (t == "granite_hybrid" || t == "granitehybrid" || t == "granitemoehybridforcausallm") return "granite_hybrid";
+        if (t == "nemotron" || t == "nemotronforcausallm") return "nemotron";
+        if (t == "falcon" || t == "falconforcausallm") return "falcon";
+        if (t == "stablelm" || t == "stablelmforcausallm") return "stablelm";
+        if (t == "orion" || t == "orionforcausallm") return "orion";
+
+        if (t == "olmo2" || t == "olmo2forcausallm") return "olmo2";
+        if (t == "olmo3" || t == "olmo3forcausallm") return "olmo3";
+        if (t == "olmo" || t == "olmoforcausallm") return "olmo";
+        if (t == "exaone" || t == "exaoneforcausallm") return "exaone";
+        if (t == "exaone4" || t == "exaone4forcausallm") return "exaone4";
+        if (t == "smollm3" || t == "smollm3forcausallm") return "smollm3";
+
+        // 3. Multimodal VLMs & Conditioning Encoders
+        if (t == "qwen3_vl" || t == "qwen3_vl_text" || t == "qwen3vlforconditionalgeneration") return "qwen3_vl";
+        if (t == "qwen2_5_vl" || t == "qwen2_5_vl_text" || t == "qwen2_5_vlforconditionalgeneration") return "qwen2_5_vl";
+        if (t == "qwen2_vl" || t == "qwen2_vl_text" || t == "qwen2vlforconditionalgeneration") return "qwen2_vl";
+        if (t == "pixtral" || t == "mistral3forconditionalgeneration") return "pixtral";
+        if (t == "llava" || t == "llavaforconditionalgeneration" || t == "llavanextforconditionalgeneration") return "llava";
+
+        if (t == "qwen3_vl_vision" || t == "qwen3vlvisionmodel" ||
+            t == "qwen3vlvisiontransformerpretrainedmodel") return "qwen3_vl_vision";
+        if (t == "qwen2_5_vl_vision" || t == "qwen2_5_visiontransformerpretrainedmodel") return "qwen2_5_vl_vision";
+        if (t == "pixtral_vision" || t == "pixtralvisionmodel") return "pixtral_vision";
+        if (t == "siglip" || t == "siglip_vision_model" || t == "siglipvisionmodel" ||
+            t == "siglipmodel") return "siglip";
+        if (t == "siglip2" || t == "siglip2_vision_model" || t == "siglip2visionmodel") return "siglip2";
+        if (t == "internvit" || t == "intern_vit_6b" || t == "internvisionmodel") return "internvit";
+
+        if (t == "umt5" || t == "umt5_xxl" || t == "umt5encodermodel" ||
+            t == "umt5forconditionalgeneration" || t == "umt5model") return "umt5";
+        if (t == "t5" || t == "t5encodermodel" || t == "t5forconditionalgeneration" || t == "t5model") return "t5";
+        if (t == "t5encoder") return "t5encoder";
+        if (t == "flan_t5") return "flan_t5";
+
+        // 4. Video DiTs
+        if (t == "ltx2" || t == "ltx_2" || t == "ltx2_5" || t == "ltx_2_5" ||
+            t == "ltx2videotransformer3dmodel" || t == "ltx25videotransformer3dmodel") {
+            return "ltx2_5";
+        }
+        if (t == "ltx_video" || t == "ltxv" || t == "ltx" || t == "ltxvideotransformer3dmodel") {
+            if (has_ltx_audio_cfg || low_cls.find("ltx2") != std::string::npos) return "ltx2_5";
+            return "ltx_video";
+        }
+        if (t == "minimax_h3" || t == "hailuo_h3" || t == "minimax_video" || t == "h3_video" ||
+            t == "minimaxh3transformer3dmodel" || t == "hailuoh3transformer3dmodel") {
+            return "minimax_h3";
+        }
+        if (t == "hunyuan_video" || t == "hunyuan_t2v" || t == "hunyuanvideotransformer3dmodel") {
+            return "hunyuan_video";
+        }
+        if (t == "cogvideox" || t == "cogvideox_5b" || t == "cogvideoxtransformer3dmodel" ||
+            t == "mochi" || t == "mochi_1" || t == "mochitransformer3dmodel") {
+            return "cogvideox";
+        }
+        if (t == "wan" || t == "wan2.1" || t == "wan2_1" || t == "wan21" || t == "wan_t2v" ||
+            t == "wantransformer3dmodel") {
+            return "wan_t2v";
+        }
+
+        // 5. Image DiTs
+        if (t == "flux" || t == "flux1" || t == "flux_dev" || t == "flux_schnell" ||
+            t == "fluxtransformer2dmodel" || t == "chromatransformer2dmodel") {
+            return "flux";
+        }
+        if (t == "chroma") return "chroma";
+        if (t == "sd3" || t == "sd3_5" || t == "sd3.5" || t == "mmdit" || t == "sd3transformer2dmodel") {
+            return "sd3_5";
+        }
+        if (t == "lumina2" || t == "lumina_image" || t == "next_dit" || t == "nextdit" ||
+            t == "z_image" || t == "luminanextdit2dmodel" || t == "lumina2transformer2dmodel") {
+            return "lumina2";
+        }
+        if (t == "sana" || t == "sanatransformer2dmodel") return "sana";
+        if (t == "pixart" || t == "pixart_sigma" || t == "pixarttransformer2dmodel") return "pixart_sigma";
+
+        // 6. Speech ASR & TTS
+        if (t == "whisper" || t == "whisperforconditionalgeneration") return "whisper";
+        if (t == "sensevoice" || t == "sensevoice_small" || t == "sensevoicesmall") return "sensevoice";
+        if (t == "paraformer") return "paraformer";
+        if (t == "conformer_asr" || t == "funasr") return t;
+        if (t == "moonshine" || t == "moonshineforconditionalgeneration") return "moonshine";
+        if (t == "parakeet" || t == "parakeetforctc") return "parakeet";
+        if (t == "wav2vec2" || t == "wav2vec2forctc" || t == "wav2vec2model") return "wav2vec2";
+        if (t == "hubert" || t == "hubertforctc") return "hubert";
+        if (t == "zipformer") return "zipformer";
+
+        if (t == "cosyvoice2") return "cosyvoice2";
+        if (t == "cosyvoice") return "cosyvoice";
+        if (t == "spark_tts" || t == "sparktts") return "spark_tts";
+        if (t == "llasa") return "llasa";
+        if (t == "orpheus_tts" || t == "orpheus") return "orpheus_tts";
+        if (t == "fish_speech") return "fish_speech";
+        if (t == "indextts") return "indextts";
+        if (t == "f5_tts" || t == "f5tts") return "f5_tts";
+        if (t == "e2_tts" || t == "e2tts") return "e2_tts";
+        if (t == "dia_tts" || t == "dia" || t == "diaforconditionalgeneration") return "dia_tts";
+        if (t == "kokoro") return "kokoro";
+        if (t == "zipvoice") return "zipvoice";
+        if (t == "outetts") return "outetts";
+
+        matched = false;
+        return {};
+    };
+
+    bool arch_matched = false;
+    std::string arch = map_hf_arch_token(raw_model_type, arch_matched);
+    if (!arch_matched) arch = map_hf_arch_token(raw_class_name, arch_matched);
+    if (!arch_matched) arch = map_hf_arch_token(raw_arch0, arch_matched);
+    if (!arch_matched) {
+        arch = !raw_model_type.empty() ? raw_model_type : norm_tok(raw_class_name.empty() ? raw_arch0 : raw_class_name);
+    }
     cfg.arch = arch;
     cfg.data["arch"] = arch;
 
@@ -514,40 +764,121 @@ inline void normalize_hf_config(ModelConfig& cfg, const nlohmann::json& root, in
             }
         }
     };
-    alias("n_embd",    {"hidden_size"});
-    alias("n_ff",      {"intermediate_size"});
-    alias("n_layer",   {"num_hidden_layers"});
-    alias("n_head",    {"num_attention_heads"});
-    alias("n_head_kv", {"num_key_value_heads"});
-    alias("head_dim",  {"head_dim"});
-    alias("n_vocab",   {"vocab_size"});
-    alias("rms_eps",   {"rms_norm_eps"});
+
+    // Core Transformer / DiT dimensions
+    alias("n_embd",    {"hidden_size", "d_model", "dim", "inner_dim"});
+    alias("n_ff",      {"intermediate_size", "ffn_dim", "d_ff", "ffn_hidden_size"});
+    alias("n_layer",   {"num_hidden_layers", "num_layers", "n_layers", "depth"});
+    alias("n_head",    {"num_attention_heads", "n_heads", "num_heads"});
+    alias("n_head_kv", {"num_key_value_heads", "num_kv_heads", "n_kv_heads"});
+    alias("head_dim",  {"head_dim", "attention_head_dim", "kv_channels"});
+    alias("n_vocab",   {"vocab_size", "padded_vocab_size"});
+    alias("rms_eps",   {"rms_norm_eps", "layer_norm_eps", "layer_norm_epsilon", "norm_eps"});
     alias("bos_id",    {"bos_token_id"});
-    alias("eos_id",    {"eos_token_id"});
     alias("ple_seed",  {"seed"});
 
-    if (tc.contains("rope_parameters") && tc.at("rope_parameters").is_object()) {
-        const auto& rp = tc.at("rope_parameters");
-        if (rp.contains("rope_theta") && !rp.at("rope_theta").is_null()) {
-            cfg.data["rope_base"] = rp.at("rope_theta");
-        }
-        if (rp.contains("partial_rotary_factor") && !rp.at("partial_rotary_factor").is_null()) {
-            cfg.data["partial_rotary_factor"] = rp.at("partial_rotary_factor");
+    // Diffusers DiT configs often specify num_attention_heads + attention_head_dim instead of hidden_size
+    if (cfg.get_int("n_embd", 0) <= 0) {
+        const int nh = cfg.get_int("n_head", 0);
+        const int hd = cfg.get_int("head_dim", 0);
+        if (nh > 0 && hd > 0) {
+            cfg.set("n_embd", nh * hd);
         }
     }
+
+    // Sparse-MoE canonical hyperparameter aliases
+    alias("n_experts",             {"num_local_experts", "n_routed_experts", "num_experts", "moe_num_experts"});
+    alias("n_experts_used",        {"num_experts_per_tok", "num_selected_experts", "moe_top_k", "top_k"});
+    alias("moe_intermediate_size", {"moe_intermediate_size", "expert_ffn_hidden_size"});
+    alias("n_ff_exp",              {"moe_intermediate_size", "expert_ffn_hidden_size"});
+    if (!cfg.has("n_ff") && cfg.has("n_ff_exp")) {
+        cfg.data["n_ff"] = cfg.data.at("n_ff_exp");
+    }
+    alias("n_shared_experts",      {"n_shared_experts", "num_shared_experts", "moe_num_shared_experts"});
+    alias("n_expert_shared",       {"n_shared_experts", "num_shared_experts", "moe_num_shared_experts"});
+    if (!cfg.has("n_ff_shexp")) {
+        const int sh_inter = get_int_from({"shared_expert_intermediate_size", "moe_shared_expert_intermediate_size"}, 0);
+        const int n_sh     = cfg.get_int("n_shared_experts", 0);
+        if (sh_inter > 0) {
+            cfg.set("n_ff_shexp", sh_inter);
+        } else if (n_sh > 0) {
+            const int base_exp_ff = cfg.get_int("n_ff_exp", cfg.get_int("n_ff", 0));
+            cfg.set("n_ff_shexp", (base_exp_ff > 0) ? (n_sh * base_exp_ff) : n_sh);
+        }
+    }
+    alias("n_layer_dense_lead",        {"first_k_dense_replace", "moe_layer_start_index", "leading_dense_block_count"});
+    alias("routed_scaling_factor",     {"routed_scaling_factor"});
+    alias("interleave_moe_layer_step", {"interleave_moe_layer_step", "moe_layer_freq"});
+
+    // Multi-head Latent Attention (MLA) & Sliding-Window canonical aliases
+    alias("attention.kv_lora_rank",   {"kv_lora_rank"});
+    alias("attention.q_lora_rank",    {"q_lora_rank"});
+    alias("attention.key_length_mla", {"qk_nope_head_dim"});
+    alias("attention.value_length_mla", {"v_head_dim"});
+    alias("rope.dimension_count",     {"qk_rope_head_dim", "rotary_dim"});
+    alias("sliding_window",           {"sliding_window", "sliding_window_size"});
+
+    // Granite / StarCoder2 / Cohere multipliers & Audio-Video DiT conditioning aliases
+    alias("embedding_scale", {"embedding_multiplier"});
+    alias("residual_scale",  {"residual_multiplier"});
+    alias("attention_scale", {"attention_multiplier"});
+    alias("logit_scale",     {"logit_scale", "logits_scaling"});
+    alias("text_dim",        {"caption_channels", "cross_attention_dim", "joint_attention_dim", "text_hidden_size"});
+    alias("audio_embd",      {"audio_inner_dim", "audio_hidden_size"});
+    alias("audio_n_head",    {"audio_num_attention_heads"});
+    alias("audio_head_dim",  {"audio_attention_head_dim"});
+    alias("audio_n_ff",      {"audio_ffn_dim", "audio_intermediate_size"});
+    if (cfg.get_int("audio_embd", 0) <= 0) {
+        const int anh = cfg.get_int("audio_n_head", 0);
+        const int ahd = cfg.get_int("audio_head_dim", 0);
+        if (anh > 0 && ahd > 0) {
+            cfg.set("audio_embd", anh * ahd);
+        }
+    }
+
+    // RoPE & Qwen3-VL / Qwen2.5-VL M-RoPE scaling parameters
+    auto extract_rope_obj = [&](const nlohmann::json& ro) {
+        if (!ro.is_object()) return;
+        if (ro.contains("rope_theta") && !ro.at("rope_theta").is_null()) {
+            cfg.data["rope_base"] = ro.at("rope_theta");
+        }
+        if (ro.contains("partial_rotary_factor") && !ro.at("partial_rotary_factor").is_null()) {
+            cfg.data["partial_rotary_factor"] = ro.at("partial_rotary_factor");
+        }
+        if (ro.contains("mrope_interleaved") && !ro.at("mrope_interleaved").is_null()) {
+            cfg.data["mrope_interleaved"] = ro.at("mrope_interleaved");
+        }
+        if (ro.contains("mrope_section") && ro.at("mrope_section").is_array()) {
+            cfg.data["mrope_section"]           = ro.at("mrope_section");
+            cfg.data["rope.dimension_sections"] = ro.at("mrope_section");
+        }
+        if (ro.contains("factor") && ro.at("factor").is_number() && !cfg.has("rope_scale")) {
+            cfg.data["rope_scale"] = ro.at("factor");
+        }
+    };
+    if (root.contains("rope_scaling"))    extract_rope_obj(root.at("rope_scaling"));
+    if (tc.contains("rope_scaling"))      extract_rope_obj(tc.at("rope_scaling"));
+    if (root.contains("rope_parameters")) extract_rope_obj(root.at("rope_parameters"));
+    if (tc.contains("rope_parameters"))   extract_rope_obj(tc.at("rope_parameters"));
     alias("rope_base", {"rope_theta"});
 
-    // eos_ids 兼容标量或数组
+    // eos_id & eos_ids 兼容标量或数组
     std::vector<int> eos_ids;
-    if (root.contains("eos_token_id")) {
-        const auto& e = root.at("eos_token_id");
-        if (e.is_array()) {
-            for (const auto& v : e) {
+    const nlohmann::json* eos_src = tc.contains("eos_token_id") ? &tc.at("eos_token_id")
+                                  : (root.contains("eos_token_id") ? &root.at("eos_token_id") : nullptr);
+    if (eos_src) {
+        if (eos_src->is_array()) {
+            for (const auto& v : *eos_src) {
                 if (v.is_number_integer()) eos_ids.push_back(v.get<int>());
             }
-        } else if (e.is_number_integer()) {
-            eos_ids.push_back(e.get<int>());
+        } else if (eos_src->is_number_integer()) {
+            eos_ids.push_back(eos_src->get<int>());
         }
+    }
+    if (!cfg.has("eos_id") && !eos_ids.empty()) {
+        cfg.set("eos_id", eos_ids.front());
+    } else if (cfg.data.contains("eos_id") && cfg.data.at("eos_id").is_array() && !eos_ids.empty()) {
+        cfg.set("eos_id", eos_ids.front());
     }
     if (eos_ids.empty() && cfg.has("eos_id")) {
         eos_ids.push_back(cfg.get_int("eos_id"));
@@ -558,6 +889,35 @@ inline void normalize_hf_config(ModelConfig& cfg, const nlohmann::json& root, in
         cfg.set("n_ctx", max_ctx_padded);
     } else if (!cfg.has("n_ctx")) {
         cfg.set("n_ctx", 512);
+    }
+}
+
+inline void parse_hf_config_json(ModelConfig& out_cfg, const nlohmann::json& root, int max_ctx_padded = 0) {
+    normalize_hf_config(out_cfg, root, max_ctx_padded);
+}
+
+inline ModelConfig parse_hf_config_json(const nlohmann::json& root, int max_ctx_padded = 0) {
+    ModelConfig cfg;
+    normalize_hf_config(cfg, root, max_ctx_padded);
+    return cfg;
+}
+
+inline ModelConfig parse_hf_config_json(const std::string& json_text, int max_ctx_padded = 0) {
+    return parse_hf_config_json(nlohmann::json::parse(json_text), max_ctx_padded);
+}
+
+inline ModelConfig parse_hf_config_json(const char* json_text, int max_ctx_padded = 0) {
+    return parse_hf_config_json(nlohmann::json::parse(json_text ? json_text : "{}"), max_ctx_padded);
+}
+
+inline bool parse_hf_config_json(const std::string& json_text, ModelConfig& out_cfg, int max_ctx_padded = 0) {
+    try {
+        nlohmann::json j = nlohmann::json::parse(json_text);
+        if (!j.is_object()) return false;
+        normalize_hf_config(out_cfg, j, max_ctx_padded);
+        return true;
+    } catch (...) {
+        return false;
     }
 }
 

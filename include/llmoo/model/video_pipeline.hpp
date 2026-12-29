@@ -3,6 +3,7 @@
 #include "llmoo/backend/backend.hpp"
 #include "llmoo/core/types.hpp"
 #include "llmoo/ir/pass.hpp"
+#include "llmoo/model/tokenizer.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -14,10 +15,14 @@ namespace llmoo {
 
 #define LLMOO_HAS_VIDEO_PIPELINE 1
 
-// Modular architecture registry for Phase 1 (Wan2.1-T2V-1.3B / 14B) & Phase 2 (LTX-Video-2B)
+// Modular architecture registry for Video DiT backbones
 enum class VideoArchKind : uint8_t {
-    Wan21_T2V = 0, // 16ch latent, 4x8x8 Causal 3D VAE, 1x2x2 patch, UMT5-XXL 4096
-    LtxVideo  = 1, // Phase 2 ready: 128ch latent, 8x32x32 VAE, 1x1x1 patch, T5-XXL 4096
+    Wan21_T2V    = 0, // 16ch latent, 4x8x8 Causal 3D VAE, 1x2x2 patch, UMT5-XXL 4096
+    LtxVideo     = 1, // LTX-Video-2B: 128ch latent, 8x32x32 VAE, 1x1x1 patch, T5-XXL 4096
+    Ltx2_5       = 2, // LTX-2 / LTX-2.5 ~22B Dual-Stream Audio-Video DiT: 128ch, 8x32x32 VAE, Gemma-12B 3840
+    MiniMaxH3    = 3, // MiniMax H3 / Hailuo ~33B Omni-DiT: 24ch, 4x8x8 VAE, 1x2x2 patch, Qwen3-VL-32B 5120
+    HunyuanVideo = 4, // Tencent HunyuanVideo: 16ch, 4x8x8 VAE, 1x2x2 patch, LLM 4096
+    CogVideoX    = 5, // CogVideoX-5B / Mochi-1: 16ch, 4x8x8 VAE, 1x2x2 patch, T5-XXL 4096
 };
 
 enum class FlowSchedulerKind : uint8_t {
@@ -43,6 +48,10 @@ struct VideoArchSpec {
     int           default_fps         = 16;
     bool          use_fractional_rope = false;
 
+    bool is_ltx_family() const noexcept {
+        return kind == VideoArchKind::LtxVideo || kind == VideoArchKind::Ltx2_5;
+    }
+
     static VideoArchSpec wan21_t2v() { return VideoArchSpec{}; }
     static VideoArchSpec ltx_video() {
         VideoArchSpec s;
@@ -63,15 +72,112 @@ struct VideoArchSpec {
         s.use_fractional_rope = true;
         return s;
     }
+    static VideoArchSpec ltx2_5() {
+        VideoArchSpec s       = ltx_video();
+        s.kind                = VideoArchKind::Ltx2_5;
+        s.oom_arch            = "ltx2_5";
+        s.text_dim            = 3840; // Gemma-12B default; auto-inferred from caption_projection.linear_1.weight
+        return s;
+    }
+    static VideoArchSpec minimax_h3() {
+        VideoArchSpec s;
+        s.kind                = VideoArchKind::MiniMaxH3;
+        s.oom_arch            = "minimax_h3";
+        s.latent_channels     = 24;
+        s.patch_t             = 1;
+        s.patch_h             = 2;
+        s.patch_w             = 2;
+        s.vae_stride_t        = 4;
+        s.vae_stride_h        = 8;
+        s.vae_stride_w        = 8;
+        s.time_dim            = 256;
+        s.text_dim            = 5120; // Qwen3-VL-32B hidden_size = 5120
+        s.default_shift       = 5.0f;
+        s.default_cfg         = 4.5f;
+        s.default_fps         = 24;
+        s.use_fractional_rope = false;
+        return s;
+    }
+    static VideoArchSpec hunyuan_video() {
+        VideoArchSpec s;
+        s.kind                = VideoArchKind::HunyuanVideo;
+        s.oom_arch            = "hunyuan_video";
+        s.latent_channels     = 16;
+        s.patch_t             = 1;
+        s.patch_h             = 2;
+        s.patch_w             = 2;
+        s.vae_stride_t        = 4;
+        s.vae_stride_h        = 8;
+        s.vae_stride_w        = 8;
+        s.time_dim            = 256;
+        s.text_dim            = 4096;
+        s.default_shift       = 7.0f;
+        s.default_cfg         = 6.0f;
+        s.default_fps         = 24;
+        s.use_fractional_rope = false;
+        return s;
+    }
+    static VideoArchSpec cogvideox() {
+        VideoArchSpec s;
+        s.kind                = VideoArchKind::CogVideoX;
+        s.oom_arch            = "cogvideox";
+        s.latent_channels     = 16;
+        s.patch_t             = 1;
+        s.patch_h             = 2;
+        s.patch_w             = 2;
+        s.vae_stride_t        = 4;
+        s.vae_stride_h        = 8;
+        s.vae_stride_w        = 8;
+        s.time_dim            = 256;
+        s.text_dim            = 4096;
+        s.default_shift       = 3.0f;
+        s.default_cfg         = 6.0f;
+        s.default_fps         = 16;
+        s.use_fractional_rope = false;
+        return s;
+    }
+
+    static bool is_ltx2_5_arch_name(const std::string& name) noexcept {
+        return name == "ltx2_5" || name == "ltx_2_5" || name == "ltx2" ||
+               name == "ltx_2" || name == "ltx-2.5" || name == "ltx-2" ||
+               name.find("ltx2_5") != std::string::npos || name.find("ltx-2.5") != std::string::npos ||
+               name.find("ltx_2_5") != std::string::npos || name.find("LTX-2") != std::string::npos ||
+               name.find("ltx-2") != std::string::npos;
+    }
 
     static bool is_ltx_arch_name(const std::string& name) noexcept {
+        if (is_ltx2_5_arch_name(name)) return false;
         return name == "ltx_video" || name == "ltxv" || name == "ltx" ||
                name == "ltx-video" || name == "ltx-video-2b" || name == "ltx2b" ||
                name.find("ltx") != std::string::npos || name.find("LTX") != std::string::npos;
     }
 
+    static bool is_minimax_h3_arch_name(const std::string& name) noexcept {
+        return name == "minimax_h3" || name == "hailuo_h3" || name == "minimax_video" ||
+               name == "h3_video" || name.find("minimax_h3") != std::string::npos ||
+               name.find("hailuo") != std::string::npos || name.find("Hailuo") != std::string::npos ||
+               name.find("MiniMax-H3") != std::string::npos;
+    }
+
+    static bool is_hunyuan_video_arch_name(const std::string& name) noexcept {
+        return name == "hunyuan_video" || name == "hunyuan_t2v" ||
+               name.find("hunyuan_video") != std::string::npos ||
+               name.find("HunyuanVideo") != std::string::npos;
+    }
+
+    static bool is_cogvideox_arch_name(const std::string& name) noexcept {
+        return name == "cogvideox" || name == "cogvideox_5b" ||
+               name == "mochi" || name == "mochi_1" ||
+               name.find("cogvideo") != std::string::npos || name.find("CogVideo") != std::string::npos ||
+               name.find("mochi") != std::string::npos || name.find("Mochi") != std::string::npos;
+    }
+
     static VideoArchSpec from_arch_name(const std::string& name) {
-        if (is_ltx_arch_name(name)) return ltx_video();
+        if (is_ltx2_5_arch_name(name))        return ltx2_5();
+        if (is_ltx_arch_name(name))           return ltx_video();
+        if (is_minimax_h3_arch_name(name))    return minimax_h3();
+        if (is_hunyuan_video_arch_name(name)) return hunyuan_video();
+        if (is_cogvideox_arch_name(name))     return cogvideox();
         return wan21_t2v();
     }
 };
@@ -226,6 +332,71 @@ private:
 
     std::vector<int32_t> tokenize_prompt(const std::string& prompt, int seq_len) const;
     std::vector<float>   encode_deterministic_fallback(const std::string& prompt, int seq_len, int target_dim) const;
+};
+
+// ============================================================================
+// Decoder LLM / VLM Hidden-State Conditioner (Qwen3-VL-32B / Gemma-12B / Llama)
+// Extracts pre-LM-head normalized hidden states [seq_len, hidden_dim] on MLX/GPU/CPU
+// ============================================================================
+class LlmHiddenStateConditioner {
+public:
+    bool load(const std::string& model_path,
+              const std::string& preferred_backend = "",
+              int                extract_layer     = -1,
+              std::string*       out_err           = nullptr);
+
+    bool init_synthetic(const ModelConfig& cfg,
+                        uint64_t           seed              = 42,
+                        const std::string& preferred_backend = "",
+                        int                extract_layer     = -1,
+                        std::string*       out_err           = nullptr);
+
+    void unload();
+    bool is_loaded() const noexcept { return loaded_; }
+    int  hidden_dim() const noexcept { return hidden_dim_; }
+    const ModelConfig& config() const noexcept { return cfg_; }
+
+    int count_tokens(const std::string& prompt, int max_len = 4096) const;
+
+    std::vector<float> encode(const std::string& prompt,
+                              int                seq_len,
+                              int                target_dim,
+                              int*               out_active_tokens = nullptr);
+
+private:
+    bool compile_hidden_ir(int extract_layer, std::string* out_err);
+    std::vector<int32_t> tokenize_ids(const std::string& prompt, int max_tokens) const;
+
+    bool                     loaded_          = false;
+    int                      hidden_dim_      = 0;
+    int                      hidden_op_end_   = 0;
+    std::string              hidden_out_slot_;
+    std::unique_ptr<Backend> backend_;
+    ModelConfig              cfg_;
+    VocabData                vocab_;
+    ByteBpeTokenizer         tokenizer_;
+    TensorShapeMap           weight_shapes_;
+    CompiledIR               compiled_;
+    std::unordered_map<std::string, std::pair<std::vector<float>, int>> cache_;
+};
+
+// ============================================================================
+// Binary Conditioning Bundle ("LMC1") for Split Local-Encoder <-> Remote-GPU
+// ============================================================================
+struct VideoConditioningBundle {
+    int                             text_dim = 0;
+    int                             l_txt    = 0;
+    bool                            use_cfg  = false;
+    bool                            use_fp16 = true; // Compact FP16 wire format (~10-20 MB for Qwen3-VL-32B)
+    std::vector<float>              ctx_pos;         // [l_txt * text_dim]
+    std::vector<float>              ctx_neg;         // [l_txt * text_dim] when use_cfg
+    std::vector<std::vector<float>> hop_ctx_pos;     // Per-hop beat conditioning [n_hops][l_txt * text_dim]
+    std::vector<std::vector<float>> hop_valid_lens;  // Optional active key lengths per hop
+    int                             latent_h = 0;
+    int                             latent_w = 0;
+    int                             latent_c = 0;
+    std::vector<float>              first_latent;    // Optional pre-encoded t=0..P-1 keyframe latent
+    std::vector<float>              last_latent;     // Optional pre-encoded t=T-1 keyframe latent
 };
 
 // ============================================================================
@@ -502,6 +673,15 @@ struct VideoGenerationRequest {
     std::vector<std::vector<float>> reference_latents;
     float                           ref_guide_strength = 1.0f;
 
+    // Split Local-Encoder (Apple M5 Max) <-> Remote-GPU (G4 Blackwell) Pre-Computed Conditioning
+    std::vector<float>              precomputed_ctx_pos;
+    std::vector<float>              precomputed_ctx_neg;
+    std::vector<std::vector<float>> precomputed_hop_ctx_pos;
+    std::string                     export_cond_path;
+    std::string                     import_cond_path;
+    bool                            encode_only      = false;
+    bool                            export_cond_fp16 = true;
+
     std::function<void(int step, int total_steps, bool skipped, double step_ms)> on_progress;
 };
 
@@ -524,6 +704,10 @@ struct VideoGenStats {
     bool        used_first_latent_lock = false;
     bool        used_last_latent_lock  = false;
     bool        used_per_token_cond_t  = false;
+    bool        used_llm_conditioner   = false;
+    bool        used_precomputed_cond  = false;
+    bool        exported_cond_bundle   = false;
+    bool        encode_only            = false;
     int         num_reference_guides   = 0;
     int         resolved_text_seq_len  = 0;
 };
@@ -541,6 +725,10 @@ struct VideoGenerationResult {
     std::vector<float>                first_latent_slice; // [H_lat * W_lat * C_lat] at t_lat = 0
     std::vector<float>                last_latent_slice;  // [H_lat * W_lat * C_lat] at t_lat = T_lat - 1
     std::vector<float>                final_latents;      // Full denoised [T_lat * H_lat * W_lat * C_lat] pre-VAE latents
+    std::vector<float>                audio_latents;      // Optional denoised audio stream latents (LTX-2.5 / MiniMax H3)
+    std::vector<float>                exported_ctx_pos;
+    std::vector<float>                exported_ctx_neg;
+    std::vector<std::vector<float>>   exported_hop_ctx_pos;
     VideoGenStats                     stats;
 };
 
@@ -559,8 +747,14 @@ public:
                             const std::string& preferred_backend = "",
                             std::string*       out_err           = nullptr);
 
-    // Optional real UMT5-XXL text encoder & Wan2.1/LTX 3D Causal VAE weights
+    // Optional real UMT5-XXL / LLM / VLM text encoder & Wan2.1/LTX 3D Causal VAE weights
     bool init_t5(const std::string& t5_path, std::string* out_err = nullptr);
+    bool init_llm_conditioner_synthetic(const ModelConfig& llm_cfg,
+                                        uint64_t           seed              = 42,
+                                        const std::string& preferred_backend = "",
+                                        std::string*       out_err           = nullptr);
+    bool has_llm_conditioner() const noexcept { return llm_cond_.is_loaded(); }
+    const LlmHiddenStateConditioner& llm_conditioner() const noexcept { return llm_cond_; }
     bool init_vae(const std::string& vae_path, std::string* out_err = nullptr);
     bool init_vae_encoder(const std::string& vae_path, std::string* out_err = nullptr);
     const LtxCausal3DVaeEncoder& ltx_vae_encoder() const noexcept { return ltx_vae_enc_; }
@@ -627,6 +821,25 @@ public:
                                        int* out_c = nullptr,
                                        std::string* out_err = nullptr);
 
+    // Compact "LMC1" conditioning bundle persistence (FP16/FP32 text/VLM hidden states + optional boundary latents)
+    static bool save_conditioning_bundle(const std::string&             path,
+                                         const VideoConditioningBundle& bundle,
+                                         std::string*                   out_err = nullptr);
+    static bool save_conditioning_bundle(const std::string&                     path,
+                                         int                                    text_dim,
+                                         int                                    l_txt,
+                                         bool                                   use_cfg,
+                                         const std::vector<float>&              ctx_pos,
+                                         const std::vector<float>&              ctx_neg      = {},
+                                         const std::vector<std::vector<float>>& hop_ctx_pos  = {},
+                                         const std::vector<float>&              first_latent = {},
+                                         const std::vector<float>&              last_latent  = {},
+                                         bool                                   store_fp16   = true,
+                                         std::string*                           out_err      = nullptr);
+    static bool load_conditioning_bundle(const std::string&       path,
+                                         VideoConditioningBundle& out_bundle,
+                                         std::string*             out_err = nullptr);
+
     // Euclidean (L2) distance between two latent slices (returns +inf on size mismatch)
     static double latent_l2_distance(const std::vector<float>& a, const std::vector<float>& b) noexcept;
 
@@ -653,8 +866,9 @@ private:
     TensorShapeMap           dit_weight_shapes_;
     CompiledIR               compiled_ir_;
     IrSplitInfo              split_info_;
-    Umt5TextEncoder          t5_;
-    Causal3DVaeDecoder       vae_;
+    Umt5TextEncoder           t5_;
+    LlmHiddenStateConditioner llm_cond_;
+    Causal3DVaeDecoder        vae_;
     LtxCausal3DVaeDecoder    ltx_vae_;
     LtxCausal3DVaeEncoder    ltx_vae_enc_;
     std::string              t5_path_;

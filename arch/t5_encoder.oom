@@ -1,0 +1,100 @@
+#!/usr/bin/env llmoo
+
+@arch("t5encoder", "umt5", "umt5_xxl", "t5", "flan_t5")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd     = cfg.int("n_embd", 4096);
+    let n_layer    = cfg.int("n_layer", 24);
+    let n_head     = cfg.int("n_head", 64);
+    let head_dim   = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim      = n_head * head_dim;
+    let n_ff       = cfg.int("n_ff", 10240);
+    let n_vocab    = cfg.int("n_vocab", 256384);
+    let rms_eps    = cfg.float("rms_eps", 1e-6);
+    let attn_scale = cfg.float("attn_scale", 1.0);
+    let use_relu   = cfg.bool("use_relu", false);
+
+    weight token_embd("token_embd.weight"):            f32[n_embd, n_vocab];
+    weight shared_embd("shared.weight"):               f32[n_embd, _] optional;
+    weight hf_enc_embd("encoder.embed_tokens.weight"): f32[n_embd, _] optional;
+    weight output_norm("output_norm.weight"):          f32[n_embd];
+    weight enc_output_norm("enc.output_norm.weight"):  f32[_]         optional;
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"):     f32[n_embd];
+        weight attn_q("attn_q.weight"):           f32[n_embd, q_dim];
+        weight attn_k("attn_k.weight"):           f32[n_embd, q_dim];
+        weight attn_v("attn_v.weight"):           f32[n_embd, q_dim];
+        weight attn_output("attn_output.weight"): f32[q_dim, n_embd];
+        weight attn_o("attn_o.weight"):           f32[_, n_embd]    optional;
+        weight ffn_norm("ffn_norm.weight"):       f32[n_embd];
+        weight ffn_gate("ffn_gate.weight"):       f32[n_embd, n_ff] optional;
+        weight ffn_up("ffn_up.weight"):           f32[n_embd, n_ff];
+        weight ffn_down("ffn_down.weight"):       f32[n_ff, n_embd];
+    }
+
+    // Support llama.cpp `t5encoder` GGUF `enc.blk.{l}.*` layout seamlessly alongside `blk.{l}.*`
+    layer enc_blk[n_layer]("enc.blk.{l}.") {
+        weight attn_norm("attn_norm.weight"):     f32[_]         optional;
+        weight attn_q("attn_q.weight"):           f32[n_embd, _] optional;
+        weight attn_k("attn_k.weight"):           f32[n_embd, _] optional;
+        weight attn_v("attn_v.weight"):           f32[n_embd, _] optional;
+        weight attn_o("attn_o.weight"):           f32[_, n_embd] optional;
+        weight attn_output("attn_output.weight"): f32[_, n_embd] optional;
+        weight ffn_norm("ffn_norm.weight"):       f32[_]         optional;
+        weight ffn_gate("ffn_gate.weight"):       f32[n_embd, _] optional;
+        weight ffn_up("ffn_up.weight"):           f32[n_embd, _] optional;
+        weight ffn_down("ffn_down.weight"):       f32[_, n_embd] optional;
+    }
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_embd] {
+    let mut x = (!exists(a.token_embd) && exists(a.shared_embd))
+        ? (tokens >> embedding(a.shared_embd))
+        : ((!exists(a.token_embd) && exists(a.hf_enc_embd))
+            ? (tokens >> embedding(a.hf_enc_embd))
+            : (tokens >> embedding(a.token_embd)));
+
+    for l in 0..a.n_layer {
+        let b  = a.blk[l];
+        let eb = a.enc_blk[l];
+
+        if !exists(b.attn_q) && exists(eb.attn_q) {
+            let h = x >> rmsnorm(eb.attn_norm, eps=a.rms_eps);
+            let q = h >> linear(eb.attn_q);
+            let k = h >> linear(eb.attn_k);
+            let v = h >> linear(eb.attn_v);
+
+            let attn_y = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim, scale=a.attn_scale);
+            let attn_p = exists(eb.attn_o) ? (attn_y >> linear(eb.attn_o)) : (attn_y >> linear(eb.attn_output));
+            x = attn_p >> add(x);
+
+            let fh = x >> rmsnorm(eb.ffn_norm, eps=a.rms_eps);
+            let up = fh >> linear(eb.ffn_up);
+            let act = (!a.use_relu && exists(eb.ffn_gate))
+                ? (up >> geglu(fh >> linear(eb.ffn_gate)))
+                : (up >> relu());
+            x = act >> linear(eb.ffn_down) >> add(x);
+        } else {
+            let h = x >> rmsnorm(b.attn_norm, eps=a.rms_eps);
+            let q = h >> linear(b.attn_q);
+            let k = h >> linear(b.attn_k);
+            let v = h >> linear(b.attn_v);
+
+            let attn_y = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim, scale=a.attn_scale);
+            let attn_p = exists(b.attn_o) ? (attn_y >> linear(b.attn_o)) : (attn_y >> linear(b.attn_output));
+            x = attn_p >> add(x);
+
+            let fh = x >> rmsnorm(b.ffn_norm, eps=a.rms_eps);
+            let up = fh >> linear(b.ffn_up);
+            let act = (!a.use_relu && exists(b.ffn_gate))
+                ? (up >> geglu(fh >> linear(b.ffn_gate)))
+                : (up >> relu());
+            x = act >> linear(b.ffn_down) >> add(x);
+        }
+    }
+
+    return (!exists(a.output_norm) && exists(a.enc_output_norm))
+        ? (x >> rmsnorm(a.enc_output_norm, eps=a.rms_eps))
+        : (x >> rmsnorm(a.output_norm, eps=a.rms_eps));
+}

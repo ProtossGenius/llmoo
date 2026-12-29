@@ -1,0 +1,123 @@
+#!/usr/bin/env llmoo
+
+@arch("gpt_oss", "gpt_oss_moe", "gpt-oss")
+@config(llm_end_flag, "<|return|>", "<|end|>", "<|endoftext|>", "</s>")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd         = cfg.int("n_embd", 2880);
+    let n_layer        = cfg.int("n_layer", 24);
+    let n_head         = cfg.int("n_head", 64);
+    let n_head_kv      = cfg.int("n_head_kv", 8);
+    let head_dim       = cfg.int("head_dim", 64);
+    let q_dim          = n_head * head_dim;
+    let kv_dim         = n_head_kv * head_dim;
+    let n_ff           = cfg.int("n_ff", 2880);
+    let n_experts      = cfg.int("n_experts", 32);
+    let n_experts_used = cfg.int("n_experts_used", 4);
+    let n_ff_exp       = cfg.int("n_ff_exp", n_ff);
+    let sliding_window = cfg.int("sliding_window", 128);
+    let swa_interval   = cfg.int("swa_interval", 2);
+    let rope_freq_base = cfg.float("rope_base", 150000.0);
+    let swa_rope_base  = cfg.float("swa_rope_base", rope_freq_base);
+    let rms_norm_eps   = cfg.float("rms_eps", 1e-05);
+    let routed_scale   = cfg.float("routed_scaling_factor", 1.0);
+    let norm_topk_prob = cfg.bool("norm_topk_prob", true);
+    let layer_types    = cfg.str_list("layer_types");
+    let n_vocab        = cfg.int("n_vocab", 201088);
+
+    weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
+    weight output_norm("output_norm.weight"): f32[n_embd];
+    weight output("output.weight"):           f32[n_embd, n_vocab] fallback(token_embd);
+
+    cache k_swa_cache:    Ring<f16>[max(1, sliding_window), kv_dim];
+    cache v_swa_cache:    Ring<f16>[max(1, sliding_window), kv_dim];
+    cache k_global_cache: Append<f16>[0, kv_dim];
+    cache v_global_cache: Append<f16>[0, kv_dim];
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"):                     f32[n_embd];
+        weight attn_q("attn_q.weight"):                           f32[n_embd, q_dim];
+        weight attn_q_b("attn_q.bias"):                           f32[_]                           optional;
+        weight attn_k("attn_k.weight"):                           f32[n_embd, kv_dim];
+        weight attn_k_b("attn_k.bias"):                           f32[_]                           optional;
+        weight attn_v("attn_v.weight"):                           f32[n_embd, kv_dim];
+        weight attn_v_b("attn_v.bias"):                           f32[_]                           optional;
+        weight attn_q_norm("attn_q_norm.weight"):                 f32[head_dim]                    optional;
+        weight attn_k_norm("attn_k_norm.weight"):                 f32[head_dim]                    optional;
+        weight attn_output("attn_output.weight"):                 f32[q_dim, n_embd];
+        weight attn_output_b("attn_output.bias"):                 f32[_]                           optional;
+        weight ffn_norm("ffn_norm.weight"):                       f32[n_embd]                      optional;
+        weight post_attention_norm("post_attention_norm.weight"): f32[_]                           optional;
+        weight ffn_gate_inp("ffn_gate_inp.weight"):               f32[n_embd, n_experts];
+        weight ffn_gate_inp_b("ffn_gate_inp.bias"):               f32[_]                           optional;
+        weight ffn_gate_exps("ffn_gate_exps.weight"):             f32[n_experts, n_embd, n_ff_exp];
+        weight ffn_up_exps("ffn_up_exps.weight"):                 f32[n_experts, n_embd, n_ff_exp];
+        weight ffn_down_exps("ffn_down_exps.weight"):             f32[n_experts, n_ff_exp, n_embd];
+    }
+}
+
+fn moe_ffn(a: Arch, b: Layer<blk>, fh: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    let scores = fh >> linear(b.ffn_gate_inp, b.ffn_gate_inp_b) >> softmax(-1);
+    let (probs, idx) = scores >> topk(k=a.n_experts_used, normalize=a.norm_topk_prob, scale=a.routed_scale);
+    return fh >> dispatch_experts(idx, probs, b.ffn_gate_exps, b.ffn_up_exps, b.ffn_down_exps, act="swiglu");
+}
+
+@optimize(moe_ffn)
+fn tune_moe(s: MoeSchedule, a: Arch) {
+    s.strategy("dropless_grouped_gemm");
+    s.tile_align(block_m=64);
+    s.fuse_router_topk(true);
+    s.fuse_gate_up_act(true);
+    s.combine_epilogue("weighted_reduce");
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let is_global = (l < a.layer_types.len())
+            ? (a.layer_types[l] == "full_attention" || a.layer_types[l] == "global")
+            : (a.sliding_window <= 0 || a.swa_interval <= 1 || ((l + 1) % a.swa_interval == 0));
+        let r_base = is_global ? a.rope_freq_base : a.swa_rope_base;
+
+        let h     = x >> rmsnorm(b.attn_norm, eps=a.rms_norm_eps);
+        let q_raw = h >> linear(b.attn_q, b.attn_q_b);
+        let k_raw = h >> linear(b.attn_k, b.attn_k_b);
+        let v_raw = h >> linear(b.attn_v, b.attn_v_b);
+
+        let q_n = exists(b.attn_q_norm) ? (q_raw >> rmsnorm(b.attn_q_norm, eps=a.rms_norm_eps, head_dim=a.head_dim)) : q_raw;
+        let k_n = exists(b.attn_k_norm) ? (k_raw >> rmsnorm(b.attn_k_norm, eps=a.rms_norm_eps, head_dim=a.head_dim)) : k_raw;
+
+        let swa_win = max(1, a.sliding_window);
+        let q = q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=r_base);
+        let k = is_global
+            ? (k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=r_base) >> cache_append(a.k_global_cache))
+            : (k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=r_base) >> cache_ring(a.k_swa_cache, swa_win));
+        let v = is_global
+            ? (v_raw >> cache_append(a.v_global_cache))
+            : (v_raw >> cache_ring(a.v_swa_cache, swa_win));
+
+        let ring_l = is_global ? 0 : swa_win;
+        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv,
+                               head_dim=a.head_dim, ring_len=ring_l)
+              >> linear(b.attn_output, b.attn_output_b)
+              >> add(x);
+
+        let fh = (exists(b.post_attention_norm) && !exists(b.ffn_norm))
+            ? (x >> rmsnorm(b.post_attention_norm, eps=a.rms_norm_eps))
+            : (x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps));
+        x = fh >> moe_ffn(a, b) >> add(x);
+    }
+
+    return x >> rmsnorm(a.output_norm, eps=a.rms_norm_eps) >> linear(a.output);
+}
+
+@optimize(forward)
+fn tune_local(s: ComputeSchedule, a: Arch) {
+    s.kv_precision("f16");
+    s.prefill_last_token_only(true);
+    s.fuse_projections(true);
+    s.fuse_epilogues(true);
+    s.flash_attention(true, block_k=64);
+}

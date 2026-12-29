@@ -1,0 +1,234 @@
+#!/usr/bin/env llmoo
+
+@arch("minimax_h3", "hailuo_h3", "minimax_video", "h3_video")
+
+fn arch(cfg: Config) -> Arch {
+    // MiniMax H3 (Hailuo ~33B Dense Omni-DiT conditioned by Qwen3-VL-32B hidden states)
+    let n_embd           = cfg.int("n_embd", 5120);
+    let n_layer          = cfg.int("n_layer", 48);
+    let n_head           = cfg.int("n_head", 40);
+    let head_dim         = cfg.int("head_dim", n_embd / max(1, n_head));
+    let n_ff             = cfg.int("n_ff", 13824);
+    let patch_in_dim     = cfg.int("patch_in_dim", 96);
+    let patch_out_dim    = cfg.int("patch_out_dim", 96);
+    let time_dim         = cfg.int("time_dim", 256);
+    let text_dim         = cfg.int("text_dim", 5120);
+    let audio_patch_dim  = cfg.int("audio_patch_dim", 0);
+    let has_audio_stream = cfg.bool("has_audio_stream", false);
+    let aud_flag         = min(1, max(0, audio_patch_dim));
+    let eff_aud_dim      = aud_flag * audio_patch_dim;
+    let rope_base        = cfg.float("rope_base", 10000.0);
+    let grid_t           = cfg.int("grid_t", 1);
+    let grid_h           = cfg.int("grid_h", 0);
+    let grid_w           = cfg.int("grid_w", 0);
+
+    // Visual 24ch 3D patchify projection
+    weight patch_embed("patch_embed.weight"):                  f32[patch_in_dim, n_embd];
+    weight patch_embed_b("patch_embed.bias"):                  f32[n_embd] optional init(zeros);
+    weight patch_embed_alt("patch_embed.proj.weight"):         f32[patch_in_dim, n_embd] optional;
+    weight patch_embed_alt_b("patch_embed.proj.bias"):         f32[n_embd] optional;
+
+    // Optional Stereo Audio 32ch VAE latent projection & output head
+    weight audio_patch_embed("audio_patch_embed.weight"):      f32[eff_aud_dim, n_embd] optional;
+    weight audio_patch_embed_b("audio_patch_embed.bias"):      f32[_] optional;
+    weight audio_norm_out("audio_norm_out.weight"):            f32[_] optional;
+    weight audio_proj_out("audio_proj_out.weight"):            f32[n_embd, eff_aud_dim] optional;
+    weight audio_proj_out_b("audio_proj_out.bias"):            f32[eff_aud_dim] optional init(zeros);
+
+    // Timestep & Modality AdaLN Embedder
+    weight time_embed_0("time_embed.0.weight"):                f32[time_dim, n_embd];
+    weight time_embed_0_b("time_embed.0.bias"):                f32[n_embd] optional init(zeros);
+    weight time_embed_2("time_embed.2.weight"):                f32[n_embd, n_embd];
+    weight time_embed_2_b("time_embed.2.bias"):                f32[n_embd] optional init(zeros);
+    weight adaln_proj("adaln_proj.weight"):                    f32[n_embd, 6 * n_embd];
+    weight adaln_proj_b("adaln_proj.bias"):                    f32[6 * n_embd] optional init(zeros);
+
+    // Unified Qwen3-VL-32B Omni-Conditioning Projector ([B, L_txt, text_dim=5120] -> [B, L_txt, n_embd])
+    weight context_embed_0("text_embedding.0.weight"):         f32[text_dim, n_embd];
+    weight context_embed_0_b("text_embedding.0.bias"):         f32[n_embd] optional init(zeros);
+    weight context_embed_2("text_embedding.2.weight"):         f32[n_embd, n_embd];
+    weight context_embed_2_b("text_embedding.2.bias"):         f32[n_embd] optional init(zeros);
+    weight context_direct("context_embedder.weight"):          f32[text_dim, n_embd] optional;
+    weight context_direct_b("context_embedder.bias"):          f32[n_embd] optional;
+
+    // Final AdaLN Output Head
+    weight head_modulation("head.modulation"):                 f32[n_embd + n_embd] init(zeros);
+    weight norm_out("norm_out.weight"):                        f32[n_embd] optional init(ones);
+    weight proj_out("proj_out.weight"):                        f32[n_embd, patch_out_dim];
+    weight proj_out_b("proj_out.bias"):                        f32[patch_out_dim] optional init(zeros);
+
+    layer blocks[n_layer]("blocks.{l}.") {
+        weight modulation("modulation"):                       f32[6 * n_embd] init(zeros);
+        weight block_adaln("adaln_proj.linear.weight"):        f32[n_embd, 6 * n_embd] optional;
+        weight block_adaln_b("adaln_proj.linear.bias"):        f32[6 * n_embd] optional;
+
+        weight norm1("norm1.weight"):                          f32[n_embd] optional init(ones);
+        weight sa_qkv("attn.qkv.weight"):                      f32[n_embd, 3 * n_embd] optional;
+        weight sa_qkv_b("attn.qkv.bias"):                      f32[3 * n_embd] optional;
+        weight sa_q("attn.q_proj.weight"):                     f32[n_embd, n_embd];
+        weight sa_q_b("attn.q_proj.bias"):                     f32[n_embd] optional init(zeros);
+        weight sa_k("attn.k_proj.weight"):                     f32[n_embd, n_embd];
+        weight sa_k_b("attn.k_proj.bias"):                     f32[n_embd] optional init(zeros);
+        weight sa_v("attn.v_proj.weight"):                     f32[n_embd, n_embd];
+        weight sa_v_b("attn.v_proj.bias"):                     f32[n_embd] optional init(zeros);
+        weight sa_o("attn.proj.weight"):                       f32[n_embd, n_embd];
+        weight sa_o_b("attn.proj.bias"):                       f32[n_embd] optional init(zeros);
+        weight sa_q_norm("attn.q_norm.weight"):                f32[n_embd] init(ones);
+        weight sa_k_norm("attn.k_norm.weight"):                f32[n_embd] init(ones);
+
+        weight norm_cross("norm_cross.weight"):                f32[n_embd] init(ones);
+        weight ca_q("cross_attn.q_proj.weight"):               f32[n_embd, n_embd];
+        weight ca_q_b("cross_attn.q_proj.bias"):               f32[n_embd] optional init(zeros);
+        weight ca_k("cross_attn.k_proj.weight"):               f32[n_embd, n_embd];
+        weight ca_k_b("cross_attn.k_proj.bias"):               f32[n_embd] optional init(zeros);
+        weight ca_v("cross_attn.v_proj.weight"):               f32[n_embd, n_embd];
+        weight ca_v_b("cross_attn.v_proj.bias"):               f32[n_embd] optional init(zeros);
+        weight ca_o("cross_attn.proj.weight"):                 f32[n_embd, n_embd];
+        weight ca_o_b("cross_attn.proj.bias"):                 f32[n_embd] optional init(zeros);
+        weight ca_q_norm("cross_attn.q_norm.weight"):          f32[n_embd] init(ones);
+        weight ca_k_norm("cross_attn.k_norm.weight"):          f32[n_embd] init(ones);
+
+        weight norm2("norm2.weight"):                          f32[n_embd] optional init(ones);
+        // Primary SwiGLU FFN + optional GELU FFN fallback (mlp.fc1 / mlp.fc2)
+        weight ffn_gate("mlp.gate_proj.weight"):               f32[n_embd, n_ff];
+        weight ffn_gate_b("mlp.gate_proj.bias"):               f32[n_ff] optional init(zeros);
+        weight ffn_up("mlp.up_proj.weight"):                   f32[n_embd, n_ff];
+        weight ffn_up_b("mlp.up_proj.bias"):                   f32[n_ff] optional init(zeros);
+        weight ffn_down("mlp.down_proj.weight"):               f32[n_ff, n_embd];
+        weight ffn_down_b("mlp.down_proj.bias"):               f32[n_embd] optional init(zeros);
+        weight mlp_fc1("mlp.fc1.weight"):                      f32[n_embd, n_ff] optional;
+        weight mlp_fc1_b("mlp.fc1.bias"):                      f32[n_ff] optional;
+        weight mlp_fc2("mlp.fc2.weight"):                      f32[n_ff, n_embd] optional;
+        weight mlp_fc2_b("mlp.fc2.bias"):                      f32[n_embd] optional;
+    }
+}
+
+fn forward(a: Arch,
+           latents: f32[B, L, a.patch_in_dim],
+           cond_t:  f32[B, L, a.time_dim],
+           context: f32[B, L_txt, a.text_dim]) -> f32[B, L, _] {
+    let t_emb  = cond_t  >> linear(a.time_embed_0, a.time_embed_0_b) >> silu()
+                         >> linear(a.time_embed_2, a.time_embed_2_b);
+    let e_proj = t_emb   >> silu() >> linear(a.adaln_proj, a.adaln_proj_b);
+    let ctx    = exists(a.context_direct)
+        ? (context >> linear(a.context_direct, a.context_direct_b))
+        : (context >> linear(a.context_embed_0, a.context_embed_0_b) >> silu()
+                   >> linear(a.context_embed_2, a.context_embed_2_b));
+
+    let mut x = exists(a.patch_embed_alt)
+        ? (latents >> linear(a.patch_embed_alt, a.patch_embed_alt_b))
+        : (latents >> linear(a.patch_embed, a.patch_embed_b));
+
+    let use_audio = (a.audio_patch_dim > 0) && exists(a.audio_patch_embed) && (a.audio_patch_dim <= a.patch_in_dim);
+    let mut x_aud: f32[B, L, a.n_embd] = uninit();
+    if use_audio {
+        let aud_raw = latents >> slice(0, a.eff_aud_dim);
+        x_aud = exists(a.audio_patch_embed_b)
+            ? (aud_raw >> linear(a.audio_patch_embed, a.audio_patch_embed_b))
+            : (aud_raw >> linear(a.audio_patch_embed));
+    }
+
+    for l in 0..a.n_layer {
+        let b = a.blocks[l];
+        let mod_e = exists(b.block_adaln)
+            ? ((t_emb >> silu() >> linear(b.block_adaln, b.block_adaln_b)) + b.modulation)
+            : (e_proj + b.modulation);
+
+        let shift_msa = mod_e >> slice(0, a.n_embd);
+        let scale_msa = mod_e >> slice(a.n_embd, a.n_embd);
+        let gate_msa  = mod_e >> slice(2 * a.n_embd, a.n_embd);
+        let shift_mlp = mod_e >> slice(3 * a.n_embd, a.n_embd);
+        let scale_mlp = mod_e >> slice(4 * a.n_embd, a.n_embd);
+        let gate_mlp  = mod_e >> slice(5 * a.n_embd, a.n_embd);
+
+        // 1. 3D Spatiotemporal RoPE Self-Attention with QK-RMSNorm
+        let h_sa = (x >> rmsnorm(b.norm1, eps=1e-6)) * (scale_msa + 1.0) + shift_msa;
+        let mut q_raw: f32[B, L, a.n_embd] = uninit();
+        let mut k_raw: f32[B, L, a.n_embd] = uninit();
+        let mut v_sa:  f32[B, L, a.n_embd] = uninit();
+        if exists(b.sa_qkv) {
+            let (q0, k0, v0) = h_sa >> linear(b.sa_qkv, b.sa_qkv_b) >> slice_qkv();
+            q_raw = q0;
+            k_raw = k0;
+            v_sa  = v0;
+        } else {
+            q_raw = h_sa >> linear(b.sa_q, b.sa_q_b);
+            k_raw = h_sa >> linear(b.sa_k, b.sa_k_b);
+            v_sa  = h_sa >> linear(b.sa_v, b.sa_v_b);
+        }
+
+        let q_n = (dim(b.sa_q_norm, 0, a.n_embd) == a.head_dim)
+            ? (q_raw >> rmsnorm(b.sa_q_norm, head_dim=a.head_dim, eps=1e-6))
+            : (q_raw >> rmsnorm(b.sa_q_norm, eps=1e-6));
+        let k_n = (dim(b.sa_k_norm, 0, a.n_embd) == a.head_dim)
+            ? (k_raw >> rmsnorm(b.sa_k_norm, head_dim=a.head_dim, eps=1e-6))
+            : (k_raw >> rmsnorm(b.sa_k_norm, eps=1e-6));
+        let q_sa = q_n >> rope_3d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                  in_t=a.grid_t, in_h=a.grid_h, in_w=a.grid_w, interleaved=true);
+        let k_sa = k_n >> rope_3d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                  in_t=a.grid_t, in_h=a.grid_h, in_w=a.grid_w, interleaved=true);
+        let y_sa = q_sa >> bidir_attention(k_sa, v_sa, n_head=a.n_head, head_dim=a.head_dim)
+                        >> linear(b.sa_o, b.sa_o_b);
+        x = x + y_sa * gate_msa;
+
+        // 2. QK-RMSNorm Cross-Attention to Qwen3-VL-32B Omni Context
+        let h_ca = x >> rmsnorm(b.norm_cross, eps=1e-6);
+        let q_ca_in = h_ca >> linear(b.ca_q, b.ca_q_b);
+        let k_ca_in = ctx  >> linear(b.ca_k, b.ca_k_b);
+        let q_ca = (dim(b.ca_q_norm, 0, a.n_embd) == a.head_dim)
+            ? (q_ca_in >> rmsnorm(b.ca_q_norm, head_dim=a.head_dim, eps=1e-6))
+            : (q_ca_in >> rmsnorm(b.ca_q_norm, eps=1e-6));
+        let k_ca = (dim(b.ca_k_norm, 0, a.n_embd) == a.head_dim)
+            ? (k_ca_in >> rmsnorm(b.ca_k_norm, head_dim=a.head_dim, eps=1e-6))
+            : (k_ca_in >> rmsnorm(b.ca_k_norm, eps=1e-6));
+        let v_ca = ctx >> linear(b.ca_v, b.ca_v_b);
+        let y_ca = q_ca >> cross_attention(k_ca, v_ca, n_head=a.n_head, n_head_kv=a.n_head, head_dim=a.head_dim)
+                        >> linear(b.ca_o, b.ca_o_b);
+        x = x + y_ca;
+
+        // 3. Modulated SwiGLU FFN (with optional GELU FFN fallback)
+        let h_ff = (x >> rmsnorm(b.norm2, eps=1e-6)) * (scale_mlp + 1.0) + shift_mlp;
+        let y_ff = exists(b.mlp_fc1)
+            ? (h_ff >> linear(b.mlp_fc1, b.mlp_fc1_b) >> gelu() >> linear(b.mlp_fc2, b.mlp_fc2_b))
+            : ((h_ff >> linear(b.ffn_up, b.ffn_up_b))
+                   >> swiglu(h_ff >> linear(b.ffn_gate, b.ffn_gate_b))
+                   >> linear(b.ffn_down, b.ffn_down_b));
+        x = x + y_ff * gate_mlp;
+
+        // 4. Shared Omni-DiT Stereo Audio Synchronization Pathway
+        if use_audio {
+            let ha = (x_aud >> rmsnorm(b.norm1, eps=1e-6)) * (scale_msa + 1.0) + shift_msa;
+            let qa = ha >> linear(b.sa_q, b.sa_q_b) >> rmsnorm(b.sa_q_norm, eps=1e-6)
+                        >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base, interleaved=true);
+            let ka = x  >> linear(b.sa_k, b.sa_k_b) >> rmsnorm(b.sa_k_norm, eps=1e-6);
+            let va = x  >> linear(b.sa_v, b.sa_v_b);
+            let ya = qa >> cross_attention(ka, va, n_head=a.n_head, n_head_kv=a.n_head, head_dim=a.head_dim)
+                        >> linear(b.sa_o, b.sa_o_b);
+            x_aud = x_aud + ya * gate_msa;
+            let h_aff = (x_aud >> rmsnorm(b.norm2, eps=1e-6)) * (scale_mlp + 1.0) + shift_mlp;
+            let y_aff = exists(b.mlp_fc1)
+                ? (h_aff >> linear(b.mlp_fc1, b.mlp_fc1_b) >> gelu() >> linear(b.mlp_fc2, b.mlp_fc2_b))
+                : ((h_aff >> linear(b.ffn_up, b.ffn_up_b))
+                       >> swiglu(h_aff >> linear(b.ffn_gate, b.ffn_gate_b))
+                       >> linear(b.ffn_down, b.ffn_down_b));
+            x_aud = x_aud + y_aff * gate_mlp;
+        }
+    }
+
+    let head_mod   = (t_emb >> concat(t_emb, axis=-1)) + a.head_modulation;
+    let head_shift = head_mod >> slice(0, a.n_embd);
+    let head_scale = head_mod >> slice(a.n_embd, a.n_embd);
+    let x_out      = (x >> rmsnorm(a.norm_out, eps=1e-6)) * (head_scale + 1.0) + head_shift;
+    let vid_out    = x_out >> linear(a.proj_out, a.proj_out_b);
+
+    if use_audio && exists(a.audio_proj_out) {
+        let a_normed = exists(a.audio_norm_out)
+            ? (x_aud >> rmsnorm(a.audio_norm_out, eps=1e-6))
+            : (x_aud >> rmsnorm(a.norm_out, eps=1e-6));
+        let aud_out  = ((a_normed * (head_scale + 1.0)) + head_shift)
+                       >> linear(a.audio_proj_out, a.audio_proj_out_b);
+        return vid_out >> concat(aud_out, axis=-1);
+    }
+
+    return vid_out;
+}

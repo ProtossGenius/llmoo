@@ -205,6 +205,37 @@ inline float f16_to_f32_scalar(uint16_t h) noexcept {
     return out;
 }
 
+inline uint16_t f32_to_f16_scalar(float val) noexcept {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &val, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const int32_t  exp  = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t       mant = bits & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        const int shift = 14 - exp;
+        const uint32_t half_bit = 1u << (shift - 1);
+        const uint32_t odd_bit  = (mant >> shift) & 1u;
+        const uint32_t rounded  = (mant + half_bit - 1u + odd_bit) >> shift;
+        return static_cast<uint16_t>(sign | (rounded & 0x03FFu));
+    }
+    if (exp >= 31) {
+        if (((bits >> 23) & 0xFFu) == 0xFFu && mant != 0u) {
+            return static_cast<uint16_t>(sign | 0x7E00u); // quiet NaN
+        }
+        return static_cast<uint16_t>(sign | 0x7C00u); // +/- Inf
+    }
+    const uint32_t odd_bit = (mant >> 13) & 1u;
+    mant += 0x00000FFFu + odd_bit;
+    if (mant & 0x00800000u) {
+        mant = 0u;
+        if (exp + 1 >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 1) << 10));
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant >> 13) & 0x03FFu));
+}
+
 inline float bf16_to_f32_scalar(uint16_t h) noexcept {
     const uint32_t bits = static_cast<uint32_t>(h) << 16;
     float out = 0.0f;
@@ -3557,7 +3588,378 @@ bool LtxCausal3DVaeEncoder::encode_rgb_frames(const std::vector<std::vector<uint
 }
 
 // ============================================================================
-// VideoPipeline (Unified Wan2.1-T2V + Single-Frame Text-to-Image Engine)
+// LlmHiddenStateConditioner (Qwen3-VL-32B / Gemma-12B / Llama Pre-LM-Head Extractor)
+// ============================================================================
+
+namespace {
+
+bool peek_is_llm_vlm_conditioner_path(const std::string& path) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path fs_p(path);
+    if (std::filesystem::is_directory(fs_p, ec)) {
+        const auto cfg_p = fs_p / "config.json";
+        if (std::filesystem::exists(cfg_p, ec)) {
+            std::ifstream ifs(cfg_p);
+            std::string js((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            std::string low = js;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (low.find("\"umt5\"") != std::string::npos ||
+                low.find("\"mt5\"") != std::string::npos ||
+                low.find("\"t5config\"") != std::string::npos ||
+                low.find("\"t5encoder") != std::string::npos ||
+                low.find("\"model_type\": \"t5\"") != std::string::npos ||
+                low.find("\"model_type\":\"t5\"") != std::string::npos) {
+                return false;
+            }
+            return true;
+        }
+    }
+
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    char magic[8] = {};
+    ifs.read(magic, 8);
+    if (ifs.gcount() < 8) return false;
+
+    if (std::memcmp(magic, "GGUF", 4) == 0) {
+        std::string head(65536, '\0');
+        ifs.seekg(0, std::ios::beg);
+        ifs.read(head.data(), static_cast<std::streamsize>(head.size()));
+        head.resize(static_cast<size_t>(std::max<std::streamsize>(0, ifs.gcount())));
+        if (head.find("enc.blk.") != std::string::npos ||
+            head.find("encoder.block.") != std::string::npos ||
+            head.find("t5encoder") != std::string::npos) {
+            return false;
+        }
+        if (head.find("blk.0.") != std::string::npos ||
+            head.find("qwen") != std::string::npos ||
+            head.find("gemma") != std::string::npos ||
+            head.find("llama") != std::string::npos ||
+            head.find("pixtral") != std::string::npos ||
+            head.find("mistral") != std::string::npos ||
+            head.find("hunyuan") != std::string::npos ||
+            head.find("phi") != std::string::npos) {
+            return true;
+        }
+        return false;
+    }
+
+    uint64_t st_hlen = 0;
+    std::memcpy(&st_hlen, magic, 8);
+    if (st_hlen > 2 && st_hlen <= (32ULL << 20)) {
+        std::string hdr(static_cast<size_t>(st_hlen), '\0');
+        ifs.read(hdr.data(), static_cast<std::streamsize>(st_hlen));
+        if (static_cast<uint64_t>(ifs.gcount()) == st_hlen && !hdr.empty() && hdr[0] == '{') {
+            if (hdr.find("encoder.block.") != std::string::npos ||
+                hdr.find("enc.blk.") != std::string::npos) {
+                return false;
+            }
+            if (hdr.find("model.layers.") != std::string::npos ||
+                hdr.find("language_model.") != std::string::npos ||
+                hdr.find("blk.0.") != std::string::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::unique_ptr<Backend> make_video_compute_backend(const std::string& preferred_backend) {
+    auto be = preferred_backend.empty() ? create_backend() : create_backend(preferred_backend);
+    if (!be) be = create_cpu_backend();
+    if (preferred_backend.empty()) {
+        const std::string n = be->name();
+        if (n.find("WebGPU") != std::string::npos || n.find("WGPU") != std::string::npos) {
+            if (auto mlx_try = create_backend("mlx")) be = std::move(mlx_try);
+            else                                      be = create_cpu_backend();
+        }
+    }
+    return be;
+}
+
+} // namespace
+
+void LlmHiddenStateConditioner::unload() {
+    loaded_          = false;
+    hidden_dim_      = 0;
+    hidden_op_end_   = 0;
+    hidden_out_slot_.clear();
+    backend_.reset();
+    cfg_             = ModelConfig{};
+    vocab_           = VocabData{};
+    tokenizer_       = ByteBpeTokenizer{};
+    weight_shapes_.clear();
+    compiled_        = CompiledIR{};
+    cache_.clear();
+}
+
+bool LlmHiddenStateConditioner::compile_hidden_ir(int extract_layer, std::string* out_err) {
+    if (cfg_.arch.empty()) {
+        if (out_err) *out_err = "LLM/VLM conditioner ModelConfig has empty arch";
+        return false;
+    }
+    ModelIR ir;
+    if (!ArchRegistry::instance().build(cfg_.arch, cfg_, weight_shapes_, ir)) {
+        if (out_err) *out_err = "Failed to build .oom IR for LLM/VLM conditioner arch '" + cfg_.arch + "'";
+        return false;
+    }
+    ArchRegistry::apply_ir_config(ir, cfg_);
+    if (ir.ops.empty()) {
+        if (out_err) *out_err = "Empty IR ops for LLM/VLM conditioner arch '" + cfg_.arch + "'";
+        return false;
+    }
+
+    int cut_idx = static_cast<int>(ir.ops.size());
+    if (extract_layer >= 0) {
+        int last_l_op = -1;
+        for (int i = 0; i < static_cast<int>(ir.ops.size()); ++i) {
+            if (ir.ops[static_cast<size_t>(i)].layer_idx >= 0 &&
+                ir.ops[static_cast<size_t>(i)].layer_idx <= extract_layer) {
+                last_l_op = i;
+            }
+        }
+        if (last_l_op >= 0) cut_idx = last_l_op + 1;
+    } else {
+        const int n_vocab = cfg_.get_int("n_vocab", 0);
+        const int n_embd  = cfg_.get_int("n_embd", 0);
+        for (int i = static_cast<int>(ir.ops.size()) - 1; i >= 1; --i) {
+            const auto& nd = ir.ops[static_cast<size_t>(i)];
+            if (nd.op != OpType::LINEAR) continue;
+            const bool is_lm_head_name =
+                (nd.weight == "output.weight" || nd.weight == "lm_head.weight" ||
+                 nd.weight == "token_embd.weight" || nd.weight == "model.embed_tokens.weight" ||
+                 nd.weight == "language_model.lm_head.weight");
+            bool is_vocab_proj = false;
+            if (auto wit = weight_shapes_.find(nd.weight); wit != weight_shapes_.end()) {
+                const int64_t out_f = wit->second.out_features();
+                if (n_vocab > 0 && n_vocab != n_embd && out_f == n_vocab) {
+                    is_vocab_proj = true;
+                }
+            }
+            if (is_lm_head_name || is_vocab_proj) {
+                cut_idx = i;
+                break;
+            }
+        }
+    }
+
+    ir.ops.resize(static_cast<size_t>(std::max(1, cut_idx)));
+    hidden_out_slot_ = ir.ops.back().out;
+    if (hidden_out_slot_.empty() || hidden_out_slot_ == "logits") {
+        hidden_out_slot_   = "__llm_cond_hidden";
+        ir.ops.back().out  = hidden_out_slot_;
+    }
+
+    hidden_dim_ = cfg_.get_int("n_embd", 0);
+    if (hidden_dim_ <= 0) {
+        const auto& last_w = ir.ops.back().weight;
+        if (auto wit = weight_shapes_.find(last_w); wit != weight_shapes_.end()) {
+            hidden_dim_ = static_cast<int>(wit->second.out_features());
+        }
+    }
+    if (hidden_dim_ <= 0) hidden_dim_ = 4096;
+
+    // Append a lightweight sentinel SCALE(1.0) -> "logits" op at index hidden_op_end_ so that
+    // execute_subgraph(compiled_, 0, hidden_op_end_, ...) has op_end < n_ops and exports ALL
+    // [L_txt, hidden_dim_] rows cleanly across CPU, MLX, CUDA, ROCm, and base Backend!
+    hidden_op_end_ = static_cast<int>(ir.ops.size());
+    OpNode sentinel{};
+    sentinel.op         = OpType::SCALE;
+    sentinel.layer_idx  = -1;
+    sentinel.in0        = hidden_out_slot_;
+    sentinel.out        = "logits";
+    sentinel.attr.scale = 1.0f;
+    ir.ops.push_back(std::move(sentinel));
+    ir.output_feature_dim = hidden_dim_;
+
+    TargetCapabilities caps = backend_ ? backend_->capabilities() : TargetCapabilities{};
+    std::string comp_err;
+    if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &comp_err)) {
+        if (out_err) *out_err = "Failed to compile LLM/VLM conditioner IR: " + comp_err;
+        return false;
+    }
+    compiled_.prefill_last_token_slice_op = -1;
+    if (auto sit = compiled_.slot_feature_dims.find(hidden_out_slot_);
+        sit != compiled_.slot_feature_dims.end() && sit->second > 0) {
+        hidden_dim_ = sit->second;
+    }
+    return true;
+}
+
+bool LlmHiddenStateConditioner::load(const std::string& model_path,
+                                     const std::string& preferred_backend,
+                                     int                extract_layer,
+                                     std::string*       out_err) {
+    unload();
+    backend_ = make_video_compute_backend(preferred_backend);
+
+    const int max_ctx = 4096;
+    std::error_code ec;
+    bool loaded_ok = false;
+    if (std::filesystem::exists(model_path, ec) && !std::filesystem::is_directory(model_path, ec)) {
+        loaded_ok = backend_->load_gguf(model_path.c_str(), max_ctx, cfg_, vocab_, weight_shapes_);
+    }
+    if (!loaded_ok) {
+        io::ParsedModel parsed;
+        std::string io_err;
+        if (!io::load_model_file(model_path, max_ctx, parsed, &io_err)) {
+            if (out_err) *out_err = "Failed to load LLM/VLM conditioner '" + model_path + "': " + io_err;
+            unload();
+            return false;
+        }
+        if (!backend_->load_parsed_model(parsed, cfg_, vocab_, weight_shapes_)) {
+            if (out_err) *out_err = "Backend failed to load LLM/VLM conditioner '" + model_path + "'";
+            unload();
+            return false;
+        }
+    }
+
+    if (!vocab_.tokens.empty()) {
+        tokenizer_.init(vocab_);
+    }
+    if (tokenizer_.empty()) {
+        const std::filesystem::path mp(model_path);
+        const std::filesystem::path dir = std::filesystem::is_directory(mp, ec) ? mp : mp.parent_path();
+        if (!dir.empty()) {
+            if (!tokenizer_.load_hf_tokenizer_json(dir.string())) {
+                const auto sidecar = dir / (mp.stem().string() + ".tokenizer.json");
+                if (std::filesystem::exists(sidecar, ec)) {
+                    (void)tokenizer_.load_hf_tokenizer_json(sidecar.string());
+                } else {
+                    (void)tokenizer_.load_tiktoken(dir.string());
+                }
+            }
+        }
+    }
+
+    if (!compile_hidden_ir(extract_layer, out_err)) {
+        unload();
+        return false;
+    }
+    loaded_ = true;
+    return true;
+}
+
+bool LlmHiddenStateConditioner::init_synthetic(const ModelConfig& cfg,
+                                               uint64_t           seed,
+                                               const std::string& preferred_backend,
+                                               int                extract_layer,
+                                               std::string*       out_err) {
+    unload();
+    cfg_     = cfg;
+    backend_ = make_video_compute_backend(preferred_backend);
+    std::vector<ParamSpec> params;
+    std::string p_err;
+    if (!ArchRegistry::instance().extract_param_specs(cfg_.arch, cfg_, params, &p_err)) {
+        if (out_err) *out_err = "Failed to extract ParamSpecs for LLM conditioner '" + cfg_.arch + "': " + p_err;
+        unload();
+        return false;
+    }
+    if (!backend_->init_empty(cfg_, params, seed, weight_shapes_)) {
+        if (out_err) *out_err = "Backend failed init_empty for LLM conditioner '" + cfg_.arch + "'";
+        unload();
+        return false;
+    }
+    if (!compile_hidden_ir(extract_layer, out_err)) {
+        unload();
+        return false;
+    }
+    loaded_ = true;
+    return true;
+}
+
+std::vector<int32_t> LlmHiddenStateConditioner::tokenize_ids(const std::string& prompt, int max_tokens) const {
+    const int cap = std::max(1, max_tokens);
+    std::vector<int32_t> ids;
+    if (!tokenizer_.empty()) {
+        ids = tokenizer_.encode(String(prompt), /*add_bos=*/true);
+    } else {
+        const int n_vocab = std::max(4, cfg_.get_int("n_vocab", 256));
+        const int bos_id  = std::clamp(cfg_.get_int("bos_id", 1), 0, n_vocab - 1);
+        ids.push_back(bos_id);
+        for (size_t i = 0; i < prompt.size() && static_cast<int>(ids.size()) < cap; ++i) {
+            const uint32_t b = static_cast<unsigned char>(prompt[i]);
+            ids.push_back(static_cast<int32_t>(1 + ((b * 131u + static_cast<uint32_t>(i) * 17u) %
+                                                    static_cast<uint32_t>(std::max(1, n_vocab - 2)))));
+        }
+    }
+    if (ids.empty()) {
+        ids.push_back(std::clamp(cfg_.get_int("bos_id", 1), 0, std::max(1, cfg_.get_int("n_vocab", 256) - 1)));
+    }
+    if (static_cast<int>(ids.size()) > cap) {
+        ids.resize(static_cast<size_t>(cap));
+    }
+    return ids;
+}
+
+int LlmHiddenStateConditioner::count_tokens(const std::string& prompt, int max_len) const {
+    if (!loaded_) return 1;
+    return static_cast<int>(tokenize_ids(prompt, std::max(1, max_len)).size());
+}
+
+std::vector<float> LlmHiddenStateConditioner::encode(const std::string& prompt,
+                                                     int                seq_len,
+                                                     int                target_dim,
+                                                     int*               out_active_tokens) {
+    const int L = std::max(1, seq_len);
+    const int D = std::max(1, target_dim);
+    std::vector<float> out(static_cast<size_t>(L) * static_cast<size_t>(D), 0.0f);
+    if (!loaded_ || !backend_ || hidden_dim_ <= 0) {
+        if (out_active_tokens) *out_active_tokens = 0;
+        return out;
+    }
+
+    const std::string ckey = std::to_string(L) + ":" + std::to_string(D) + ":" + prompt;
+    if (auto cit = cache_.find(ckey); cit != cache_.end()) {
+        if (out_active_tokens) *out_active_tokens = cit->second.second;
+        return cit->second.first;
+    }
+
+    const int n_ctx = std::max(64, cfg_.get_int("n_ctx", 4096));
+    std::vector<int32_t> ids = tokenize_ids(prompt, std::min(L, n_ctx));
+    const int act = static_cast<int>(ids.size());
+    if (out_active_tokens) *out_active_tokens = act;
+
+    backend_->reset_caches();
+    std::unordered_map<std::string, std::vector<float>> out_slots;
+    if (!backend_->execute_subgraph(compiled_, 0, hidden_op_end_, ids, /*n_past=*/0, {}, out_slots)) {
+        return out;
+    }
+    const std::vector<float>* h_vec = nullptr;
+    if (auto hit = out_slots.find(hidden_out_slot_); hit != out_slots.end() && !hit->second.empty()) {
+        h_vec = &hit->second;
+    } else if (!out_slots.empty() && !out_slots.begin()->second.empty()) {
+        h_vec = &out_slots.begin()->second;
+    }
+    if (!h_vec || h_vec->size() < static_cast<size_t>(hidden_dim_)) {
+        return out;
+    }
+
+    const int got_rows = std::min(act, static_cast<int>(h_vec->size() / static_cast<size_t>(hidden_dim_)));
+    for (int t = 0; t < got_rows; ++t) {
+        const float* src = h_vec->data() + static_cast<size_t>(t) * static_cast<size_t>(hidden_dim_);
+        float*       dst = out.data() + static_cast<size_t>(t) * static_cast<size_t>(D);
+        if (hidden_dim_ == D) {
+            std::memcpy(dst, src, static_cast<size_t>(D) * sizeof(float));
+        } else if (hidden_dim_ > D) {
+            const float scale = std::sqrt(static_cast<float>(D) / static_cast<float>(hidden_dim_));
+            for (int i = 0; i < hidden_dim_; ++i) {
+                dst[i % D] += src[i] * scale;
+            }
+        } else {
+            for (int d = 0; d < D; ++d) {
+                dst[d] = src[d % hidden_dim_];
+            }
+        }
+    }
+
+    cache_[ckey] = {out, got_rows};
+    return out;
+}
+
+// ============================================================================
+// VideoPipeline (Unified Wan2.1 / LTX / LTX-2.5 / MiniMax H3 / Hunyuan / CogVideoX)
 // ============================================================================
 
 VideoPipeline::VideoPipeline(VideoArchSpec spec) : spec_(std::move(spec)) {}
@@ -3661,11 +4063,32 @@ void VideoPipeline::discover_ir_splits() {
         if (nd.weight == "time_projection.1.weight") split_info_.e_proj_slot = nd.out;
         if (nd.weight == "time_embedding.2.weight") split_info_.t_emb_slot = nd.out;
         if (nd.weight == "text_embedding.2.weight") split_info_.ctx_slot = nd.out;
-        // LTX-Video-2B pre-stage slots
+        // LTX-Video-2B & LTX-2.5 pre-stage slots
         if (nd.weight == "patchify_proj.weight") split_info_.x_before_slot = nd.out;
         if (nd.weight == "adaln_single.linear.weight") split_info_.e_proj_slot = nd.out;
         if (nd.weight == "adaln_single.emb.timestep_embedder.linear_2.weight") split_info_.t_emb_slot = nd.out;
         if (nd.weight == "caption_projection.linear_2.weight") split_info_.ctx_slot = nd.out;
+        // MiniMax H3 pre-stage slots
+        if ((nd.weight == "patch_embed.weight" || nd.weight == "patch_embed.proj.weight") &&
+            split_info_.x_before_slot.empty()) {
+            split_info_.x_before_slot = nd.out;
+        }
+        if (nd.weight == "adaln_proj.weight") split_info_.e_proj_slot = nd.out;
+        if (nd.weight == "time_embed.2.weight") split_info_.t_emb_slot = nd.out;
+        if (nd.weight == "context_embedder.2.weight" || nd.weight == "context_embedder.weight") {
+            split_info_.ctx_slot = nd.out;
+        }
+        // HunyuanVideo pre-stage slots
+        if (nd.weight == "img_in.proj.weight") split_info_.x_before_slot = nd.out;
+        if (nd.weight == "time_in.mod.weight") split_info_.e_proj_slot = nd.out;
+        if (nd.weight == "time_in.mlp.2.weight") split_info_.t_emb_slot = nd.out;
+        if (nd.weight == "txt_in.c_embedder.linear_2.weight") split_info_.ctx_slot = nd.out;
+        // CogVideoX / Mochi-1 pre-stage slots
+        if (nd.weight == "patch_embed.proj.weight") split_info_.x_before_slot = nd.out;
+        if (nd.weight == "time_embedding.adaln.weight") split_info_.e_proj_slot = nd.out;
+        if (nd.weight == "time_embedding.linear_2.weight") split_info_.t_emb_slot = nd.out;
+        if (nd.weight == "patch_embed.text_proj.weight") split_info_.ctx_slot = nd.out;
+
         if (split_info_.blocks_begin < 0 && nd.layer_idx == 0) {
             split_info_.blocks_begin = i;
         }
@@ -3675,15 +4098,48 @@ void VideoPipeline::discover_ir_splits() {
     }
     if (split_info_.blocks_begin > 0 && split_info_.blocks_end > split_info_.blocks_begin &&
         split_info_.blocks_end < n_ops) {
-        // Find the hidden state slot fed into the final head LayerNorm
+        // Find the hidden state slot fed into the final head LayerNorm or RMSNorm
         for (int i = split_info_.blocks_end; i < n_ops; ++i) {
             const auto& nd = ops[static_cast<size_t>(i)];
-            if (nd.op == OpType::LAYER_NORM) {
+            if (nd.op == OpType::LAYER_NORM || nd.op == OpType::RMS_NORM) {
                 split_info_.x_after_slot = nd.in0;
                 break;
             }
         }
-        split_info_.valid = !split_info_.x_before_slot.empty() &&
+        // Verify strictly 1 live tensor slot crosses from [blocks_begin, blocks_end) into [blocks_end, n_ops)
+        // (automatically disables single-stream residual skip when dual-stream audio is active!)
+        std::unordered_set<std::string> blk_produced;
+        for (int i = split_info_.blocks_begin; i < split_info_.blocks_end; ++i) {
+            const auto& nd = ops[static_cast<size_t>(i)];
+            if (!nd.out.empty()) blk_produced.insert(nd.out);
+            if (!nd.out2.empty()) blk_produced.insert(nd.out2);
+        }
+        std::unordered_set<std::string> head_consumed_from_blk;
+        for (int i = split_info_.blocks_end; i < n_ops; ++i) {
+            const auto& nd = ops[static_cast<size_t>(i)];
+            if (blk_produced.count(nd.in0)) head_consumed_from_blk.insert(nd.in0);
+            if (blk_produced.count(nd.in1)) head_consumed_from_blk.insert(nd.in1);
+            if (blk_produced.count(nd.in2)) head_consumed_from_blk.insert(nd.in2);
+        }
+        // Also ensure blocks only consume pre-stage {x_before_slot, e_proj_slot, ctx_slot}
+        std::unordered_set<std::string> pre_produced;
+        for (int i = 0; i < split_info_.blocks_begin; ++i) {
+            if (!ops[static_cast<size_t>(i)].out.empty()) pre_produced.insert(ops[static_cast<size_t>(i)].out);
+        }
+        bool blocks_inputs_clean = true;
+        for (int i = split_info_.blocks_begin; i < split_info_.blocks_end; ++i) {
+            const auto& nd = ops[static_cast<size_t>(i)];
+            for (const std::string& s : {nd.in0, nd.in1, nd.in2}) {
+                if (!s.empty() && pre_produced.count(s) &&
+                    s != split_info_.x_before_slot && s != split_info_.e_proj_slot && s != split_info_.ctx_slot) {
+                    blocks_inputs_clean = false;
+                }
+            }
+        }
+        split_info_.valid = blocks_inputs_clean &&
+                            head_consumed_from_blk.size() == 1 &&
+                            head_consumed_from_blk.count(split_info_.x_after_slot) == 1 &&
+                            !split_info_.x_before_slot.empty() &&
                             !split_info_.x_after_slot.empty() &&
                             !split_info_.e_proj_slot.empty() &&
                             !split_info_.t_emb_slot.empty() &&
@@ -3753,14 +4209,57 @@ bool VideoPipeline::init_dit(const std::string& dit_path,
         if (out_err) *out_err = std::string("Backend '") + backend_->name() + "' failed to load DiT weights";
         return false;
     }
-    if (dit_cfg_.arch.empty()) {
+    // Auto-detect dual-stream LTX-2.5 weights even if loader tagged generic ltx_video
+    const bool has_ltx25_audio_weights =
+        (dit_weight_shapes_.count("audio_patchify_proj.weight") > 0 ||
+         dit_weight_shapes_.count("transformer_blocks.0.audio_attn1.to_q.weight") > 0 ||
+         dit_weight_shapes_.count("transformer_blocks.0.audio_to_video_attn.to_q.weight") > 0);
+    if (has_ltx25_audio_weights) {
+        dit_cfg_.arch = "ltx2_5";
+        dit_cfg_.set("arch", "ltx2_5");
+        spec_ = VideoArchSpec::ltx2_5();
+    } else if (dit_cfg_.arch.empty()) {
         dit_cfg_.arch = spec_.oom_arch;
         dit_cfg_.set("arch", spec_.oom_arch);
-    } else if (VideoArchSpec::is_ltx_arch_name(dit_cfg_.arch)) {
-        spec_ = VideoArchSpec::ltx_video();
-    } else if (dit_cfg_.arch == "wan_t2v" || dit_cfg_.arch == "wan" ||
-               dit_cfg_.arch == "wan2.1" || dit_cfg_.arch == "wan21") {
-        spec_ = VideoArchSpec::wan21_t2v();
+    } else {
+        spec_ = VideoArchSpec::from_arch_name(dit_cfg_.arch);
+    }
+
+    // Auto-infer text_dim & dual-stream audio dimensions directly from loaded checkpoint shapes
+    for (const char* tk : {"caption_projection.linear_1.weight", "context_embedder.weight",
+                           "context_embedder.0.weight", "context_proj.weight",
+                           "txt_in.input_embedder.weight", "patch_embed.text_proj.weight",
+                           "text_embedding.0.weight"}) {
+        if (auto it = dit_weight_shapes_.find(tk); it != dit_weight_shapes_.end() && it->second.dims.size() == 2) {
+            const int inferred_td = static_cast<int>(it->second.dims[0]);
+            if (inferred_td > 0) {
+                dit_cfg_.set("text_dim", inferred_td);
+                spec_.text_dim = inferred_td;
+            }
+            break;
+        }
+    }
+    if (auto it = dit_weight_shapes_.find("audio_patchify_proj.weight");
+        it != dit_weight_shapes_.end() && it->second.dims.size() == 2) {
+        dit_cfg_.set("audio_patch_in_dim", static_cast<int>(it->second.dims[0]));
+        dit_cfg_.set("audio_embd", static_cast<int>(it->second.dims[1]));
+        dit_cfg_.set("has_audio_stream", true);
+    }
+    if (auto it = dit_weight_shapes_.find("transformer_blocks.0.audio_ff.net.0.proj.weight");
+        it != dit_weight_shapes_.end() && it->second.dims.size() == 2) {
+        dit_cfg_.set("audio_n_ff", static_cast<int>(it->second.dims[1]));
+        if (dit_cfg_.get_int("audio_embd", 0) <= 0) {
+            dit_cfg_.set("audio_embd", static_cast<int>(it->second.dims[0]));
+        }
+    }
+    if (auto it = dit_weight_shapes_.find("audio_proj_out.weight");
+        it != dit_weight_shapes_.end() && it->second.dims.size() == 2) {
+        if (spec_.kind == VideoArchKind::MiniMaxH3) {
+            dit_cfg_.set("audio_patch_dim", static_cast<int>(it->second.dims[1]));
+            dit_cfg_.set("has_audio_stream", true);
+        } else {
+            dit_cfg_.set("audio_patch_out_dim", static_cast<int>(it->second.dims[1]));
+        }
     }
     if (!compile_dit_ir(out_err)) return false;
     dit_ready_     = true;
@@ -3778,11 +4277,25 @@ bool VideoPipeline::init_dit_synthetic(const ModelConfig& cfg,
     if (dit_cfg_.arch.empty()) {
         dit_cfg_.arch = spec_.oom_arch;
         dit_cfg_.set("arch", spec_.oom_arch);
-    } else if (VideoArchSpec::is_ltx_arch_name(dit_cfg_.arch)) {
-        spec_ = VideoArchSpec::ltx_video();
-    } else if (dit_cfg_.arch == "wan_t2v" || dit_cfg_.arch == "wan" ||
-               dit_cfg_.arch == "wan2.1" || dit_cfg_.arch == "wan21") {
-        spec_ = VideoArchSpec::wan21_t2v();
+    } else {
+        spec_ = VideoArchSpec::from_arch_name(dit_cfg_.arch);
+    }
+    if (dit_cfg_.has("text_dim") && dit_cfg_.get_int("text_dim", 0) > 0) {
+        spec_.text_dim = dit_cfg_.get_int("text_dim", spec_.text_dim);
+    }
+    if (dit_cfg_.get_bool("has_audio_stream", false)) {
+        if (spec_.kind == VideoArchKind::Ltx2_5 && dit_cfg_.get_int("audio_embd", 0) <= 0) {
+            const int v_embd = std::max(16, dit_cfg_.get_int("n_embd", 64));
+            const int a_embd = std::max(16, v_embd / 2);
+            const int a_nh   = std::max(1, dit_cfg_.get_int("audio_n_head", std::max(1, dit_cfg_.get_int("n_head", 4) / 2)));
+            dit_cfg_.set("audio_embd", a_embd);
+            dit_cfg_.set("audio_n_head", a_nh);
+            dit_cfg_.set("audio_head_dim", std::max(1, a_embd / a_nh));
+            dit_cfg_.set("audio_n_ff", std::max(32, a_embd * 2));
+        } else if (spec_.kind == VideoArchKind::MiniMaxH3 && dit_cfg_.get_int("audio_patch_dim", 0) <= 0) {
+            const int p_in = std::max(8, dit_cfg_.get_int("patch_in_dim", 96));
+            dit_cfg_.set("audio_patch_dim", std::min(32, p_in));
+        }
     }
 
     backend_ = preferred_backend.empty() ? create_backend() : create_backend(preferred_backend);
@@ -3813,12 +4326,45 @@ bool VideoPipeline::init_dit_synthetic(const ModelConfig& cfg,
 
 bool VideoPipeline::init_t5(const std::string& t5_path, std::string* out_err) {
     t5_path_ = t5_path;
-    return t5_.load(t5_path, out_err);
+    t5_.unload();
+    llm_cond_.unload();
+    const std::string pref_be = backend_ ? backend_->name() : "";
+    if (peek_is_llm_vlm_conditioner_path(t5_path)) {
+        std::string llm_err;
+        if (llm_cond_.load(t5_path, pref_be, /*extract_layer=*/-1, &llm_err)) {
+            return true;
+        }
+        std::string t5_err;
+        if (t5_.load(t5_path, &t5_err)) {
+            return true;
+        }
+        if (out_err) *out_err = !llm_err.empty() ? llm_err : t5_err;
+        return false;
+    }
+    std::string t5_err;
+    if (t5_.load(t5_path, &t5_err)) {
+        return true;
+    }
+    std::string llm_err;
+    if (llm_cond_.load(t5_path, pref_be, /*extract_layer=*/-1, &llm_err)) {
+        return true;
+    }
+    if (out_err) *out_err = !t5_err.empty() ? t5_err : llm_err;
+    return false;
+}
+
+bool VideoPipeline::init_llm_conditioner_synthetic(const ModelConfig& llm_cfg,
+                                                   uint64_t           seed,
+                                                   const std::string& preferred_backend,
+                                                   std::string*       out_err) {
+    t5_.unload();
+    const std::string pref_be = !preferred_backend.empty() ? preferred_backend : (backend_ ? backend_->name() : "");
+    return llm_cond_.init_synthetic(llm_cfg, seed, pref_be, /*extract_layer=*/-1, out_err);
 }
 
 bool VideoPipeline::init_vae(const std::string& vae_path, std::string* out_err) {
     vae_path_ = vae_path;
-    if (spec_.kind == VideoArchKind::LtxVideo) {
+    if (spec_.is_ltx_family()) {
         return ltx_vae_.load(vae_path, out_err);
     }
     return vae_.load(vae_path, out_err);
@@ -3894,7 +4440,7 @@ bool VideoPipeline::encode_image_to_latent(const std::vector<uint8_t>& rgb,
                                          spec_.latent_channels * spec_.patch_t * spec_.patch_h * spec_.patch_w);
     const int c_lat   = std::max(1, patch_d / std::max(1, spec_.patch_t * spec_.patch_h * spec_.patch_w));
 
-    if (spec_.kind == VideoArchKind::LtxVideo && c_lat == 128) {
+    if (spec_.is_ltx_family() && c_lat == 128) {
         if (!ltx_vae_enc_.is_loaded() && !vae_path_.empty()) {
             std::string e_err;
             if (!ltx_vae_enc_.load(vae_path_, &e_err)) {
@@ -3929,7 +4475,7 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                              VideoGenerationResult&        out_result,
                              std::string*                  out_err) {
     out_result = VideoGenerationResult{};
-    if (!dit_ready_ || !backend_) {
+    if (!req.encode_only && (!dit_ready_ || !backend_)) {
         if (out_err) *out_err = "VideoPipeline DiT model is not initialized";
         return false;
     }
@@ -3937,7 +4483,7 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     const auto t_total_0 = std::chrono::steady_clock::now();
 
     const int n_frames = std::max(1, req.frames);
-    // Align width/height to multiple of (vae_stride * patch) = 16 for Wan2.1
+    // Align width/height to multiple of (vae_stride * patch)
     const int align_h = std::max(1, spec_.vae_stride_h * spec_.patch_h);
     const int align_w = std::max(1, spec_.vae_stride_w * spec_.patch_w);
     const int out_w   = std::max(align_w, ((req.width + align_w / 2) / align_w) * align_w);
@@ -3953,7 +4499,12 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     const int grid_w = std::max(1, w_lat / spec_.patch_w);
     const int l_vid  = grid_t * grid_h * grid_w;
     const int time_dim = dit_cfg_.get_int("time_dim", spec_.time_dim);
-    const int text_dim = dit_cfg_.get_int("text_dim", spec_.text_dim);
+    int text_dim = dit_cfg_.get_int("text_dim", 0);
+    if (text_dim <= 0) {
+        text_dim = (!dit_ready_ && llm_cond_.is_loaded() && llm_cond_.hidden_dim() > 0)
+                       ? llm_cond_.hidden_dim()
+                       : spec_.text_dim;
+    }
     const int steps    = std::max(1, req.steps);
     const bool use_cfg = (req.cfg_scale > 1.0001f);
 
@@ -3964,9 +4515,7 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         : std::string();
 
     // Dynamic model-adaptive prompt token budget:
-    // - Relative-position-bucket encoders (T5-v1.1 / UMT5) have no hard cap -> allow up to max_text_seq_len (default 4096)
-    // - Encoders with a smaller hard positional embedding cap clamp effective_max to that cap
-    // - When req.text_seq_len <= 0: round max(pos, neg) tokens up to multiple of 16 in [64, effective_max]
+    // - Relative-position-bucket encoders (T5-v1.1 / UMT5) & RoPE LLM/VLM conditioners scale up to max_text_seq_len
     int effective_max = std::max(64, req.max_text_seq_len > 0 ? req.max_text_seq_len : 4096);
     if (t5_.is_loaded() && t5_.hard_max_positions() > 0) {
         effective_max = std::min(effective_max, t5_.hard_max_positions());
@@ -3974,22 +4523,32 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     int l_txt = req.text_seq_len;
     const std::vector<std::string> beat_prompts_eff =
         !req.chunk_prompts.empty() ? req.chunk_prompts : std::vector<std::string>{req.prompt};
+    auto count_active_prompt_tokens = [&](const std::string& p) -> int {
+        if (llm_cond_.is_loaded()) return llm_cond_.count_tokens(p, effective_max);
+        return t5_.count_tokens(p, effective_max);
+    };
     if (l_txt <= 0) {
-        int max_tok = t5_.count_tokens(req.prompt, effective_max);
+        int max_tok = count_active_prompt_tokens(req.prompt);
         for (const auto& bp : beat_prompts_eff) {
-            max_tok = std::max(max_tok, t5_.count_tokens(bp, effective_max));
+            max_tok = std::max(max_tok, count_active_prompt_tokens(bp));
         }
         if (use_cfg) {
-            max_tok = std::max(max_tok, t5_.count_tokens(neg_prompt_eff, effective_max));
+            max_tok = std::max(max_tok, count_active_prompt_tokens(neg_prompt_eff));
         }
         l_txt = std::clamp(((max_tok + 15) / 16) * 16, 64, effective_max);
     } else {
         l_txt = std::clamp(l_txt, 4, effective_max);
     }
 
-    // 1. Text Conditioning Encoder (Static built-in default or Arch-bound Dynamic Codec Plugin)
+    // 1. Text / VLM Conditioning (Pre-computed Bundle / LLM Hidden States / Codec Plugin / UMT5)
     const auto t_t5_0 = std::chrono::steady_clock::now();
-    bool synth_t5 = false;
+    bool synth_t5             = false;
+    bool used_llm_cond        = false;
+    bool used_precomputed     = false;
+    bool exported_cond_bundle = false;
+    std::vector<float> eff_first_latent = req.init_first_latent;
+    std::vector<float> eff_last_latent  = req.init_last_latent;
+
     const std::string arch_key = dit_cfg_.arch.empty() ? spec_.oom_arch : dit_cfg_.arch;
     const std::string enc_spec = !encoder_plugin_override_.empty()
                                      ? encoder_plugin_override_
@@ -3998,46 +4557,124 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                                      ? decoder_plugin_override_
                                      : dit_cfg_.get_str("decoder_plugin", "");
 
-    CodecPluginInfo enc_info;
-    const bool have_enc_plugin = resolve_codec_for_arch(
-        arch_key, LLMOO_CODEC_ROLE_ENCODER, LLMOO_CODEC_MODALITY_TEXT_COND, enc_spec, enc_info, nullptr);
-    if (have_enc_plugin) resolved_encoder_plugin_id_ = enc_info.plugin_id;
-    const bool use_external_enc =
-        have_enc_plugin &&
-        (!enc_info.is_static ||
-         (enc_info.plugin_id != "builtin_ltx_t5_encoder" && enc_info.plugin_id != "builtin_wan_t5_encoder"));
-
-    auto run_encoder_prompt = [&](const std::string& p_txt, bool* out_synth) -> std::vector<float> {
-        if (use_external_enc) {
-            std::string perr;
-            auto inst = create_codec_instance(enc_info, "", backend_.get(), &perr);
-            if (inst) {
-                if (!t5_path_.empty()) (void)inst->load_weights(t5_path_, {}, nullptr);
-                nlohmann::json pj = {{"prompt", p_txt}, {"seq_len", l_txt}, {"target_dim", text_dim}};
-                std::vector<CodecTensor> outs;
-                if (inst->process({}, pj.dump(), outs, &perr) && !outs.empty()) {
-                    auto vec = outs.front().to_f32_vec();
-                    if (vec.size() == static_cast<size_t>(l_txt) * static_cast<size_t>(text_dim)) {
-                        if (out_synth) *out_synth = false;
-                        return vec;
-                    }
-                }
-            }
-        }
-        return t5_.encode(p_txt, l_txt, text_dim, out_synth);
-    };
-
     std::vector<float> ctx_pos;
     std::vector<float> ctx_neg;
     std::vector<std::vector<float>> hop_ctx_pos;
     std::vector<std::vector<float>> hop_valid_lens;
-    const int l_act_neg = (!use_external_enc && t5_.is_loaded() && use_cfg)
-                              ? std::clamp(t5_.count_tokens(neg_prompt_eff, l_txt), 1, l_txt)
-                              : l_txt;
-    if (use_cfg) {
-        ctx_neg = run_encoder_prompt(neg_prompt_eff, nullptr);
-    }
-    {
+
+    if (!req.import_cond_path.empty()) {
+        VideoConditioningBundle bundle;
+        if (!load_conditioning_bundle(req.import_cond_path, bundle, out_err)) {
+            return false;
+        }
+        if (bundle.text_dim != text_dim) {
+            if (out_err) {
+                *out_err = "Conditioning bundle text_dim mismatch: bundle has " +
+                           std::to_string(bundle.text_dim) + ", DiT expects " + std::to_string(text_dim);
+            }
+            return false;
+        }
+        l_txt            = bundle.l_txt;
+        ctx_pos          = std::move(bundle.ctx_pos);
+        ctx_neg          = std::move(bundle.ctx_neg);
+        hop_ctx_pos      = std::move(bundle.hop_ctx_pos);
+        hop_valid_lens   = std::move(bundle.hop_valid_lens);
+        used_precomputed = true;
+        const size_t need_el = static_cast<size_t>(l_txt) * static_cast<size_t>(text_dim);
+        if (hop_ctx_pos.empty()) {
+            hop_ctx_pos.push_back(ctx_pos);
+        }
+        if (hop_valid_lens.size() < hop_ctx_pos.size()) {
+            hop_valid_lens.resize(hop_ctx_pos.size());
+        }
+        if (use_cfg && ctx_neg.size() != need_el) {
+            ctx_neg.assign(need_el, 0.0f);
+        }
+        if (eff_first_latent.empty() && !bundle.first_latent.empty()) {
+            eff_first_latent = std::move(bundle.first_latent);
+        }
+        if (eff_last_latent.empty() && !bundle.last_latent.empty()) {
+            eff_last_latent = std::move(bundle.last_latent);
+        }
+    } else if (!req.precomputed_ctx_pos.empty()) {
+        if (text_dim <= 0 || (req.precomputed_ctx_pos.size() % static_cast<size_t>(text_dim)) != 0u) {
+            if (out_err) {
+                *out_err = "precomputed_ctx_pos size (" + std::to_string(req.precomputed_ctx_pos.size()) +
+                           ") is not divisible by text_dim (" + std::to_string(text_dim) + ")";
+            }
+            return false;
+        }
+        l_txt            = static_cast<int>(req.precomputed_ctx_pos.size() / static_cast<size_t>(text_dim));
+        const size_t need_el = static_cast<size_t>(l_txt) * static_cast<size_t>(text_dim);
+        ctx_pos          = req.precomputed_ctx_pos;
+        used_precomputed = true;
+        if (use_cfg) {
+            if (!req.precomputed_ctx_neg.empty()) {
+                if (req.precomputed_ctx_neg.size() != need_el) {
+                    if (out_err) *out_err = "precomputed_ctx_neg size must match precomputed_ctx_pos";
+                    return false;
+                }
+                ctx_neg = req.precomputed_ctx_neg;
+            } else {
+                ctx_neg.assign(need_el, 0.0f);
+            }
+        }
+        if (!req.precomputed_hop_ctx_pos.empty()) {
+            for (const auto& hc : req.precomputed_hop_ctx_pos) {
+                if (hc.size() != need_el) {
+                    if (out_err) *out_err = "precomputed_hop_ctx_pos entry size mismatch";
+                    return false;
+                }
+                hop_ctx_pos.push_back(hc);
+                hop_valid_lens.emplace_back();
+            }
+        } else {
+            hop_ctx_pos.push_back(ctx_pos);
+            hop_valid_lens.emplace_back();
+        }
+    } else {
+        CodecPluginInfo enc_info;
+        const bool have_enc_plugin = resolve_codec_for_arch(
+            arch_key, LLMOO_CODEC_ROLE_ENCODER, LLMOO_CODEC_MODALITY_TEXT_COND, enc_spec, enc_info, nullptr);
+        if (have_enc_plugin) resolved_encoder_plugin_id_ = enc_info.plugin_id;
+        const bool use_external_enc =
+            have_enc_plugin &&
+            (!enc_info.is_static ||
+             (enc_info.plugin_id != "builtin_ltx_t5_encoder" && enc_info.plugin_id != "builtin_wan_t5_encoder"));
+
+        auto run_encoder_prompt = [&](const std::string& p_txt, bool* out_synth, int* out_act_tok) -> std::vector<float> {
+            if (use_external_enc) {
+                std::string perr;
+                auto inst = create_codec_instance(enc_info, "", backend_.get(), &perr);
+                if (inst) {
+                    if (!t5_path_.empty()) (void)inst->load_weights(t5_path_, {}, nullptr);
+                    nlohmann::json pj = {{"prompt", p_txt}, {"seq_len", l_txt}, {"target_dim", text_dim}};
+                    std::vector<CodecTensor> outs;
+                    if (inst->process({}, pj.dump(), outs, &perr) && !outs.empty()) {
+                        auto vec = outs.front().to_f32_vec();
+                        if (vec.size() == static_cast<size_t>(l_txt) * static_cast<size_t>(text_dim)) {
+                            if (out_synth) *out_synth = false;
+                            if (out_act_tok) *out_act_tok = l_txt;
+                            return vec;
+                        }
+                    }
+                }
+            }
+            if (llm_cond_.is_loaded()) {
+                used_llm_cond = true;
+                if (out_synth) *out_synth = false;
+                return llm_cond_.encode(p_txt, l_txt, text_dim, out_act_tok);
+            }
+            if (out_act_tok) {
+                *out_act_tok = t5_.is_loaded() ? std::clamp(t5_.count_tokens(p_txt, l_txt), 1, l_txt) : l_txt;
+            }
+            return t5_.encode(p_txt, l_txt, text_dim, out_synth);
+        };
+
+        int l_act_neg = l_txt;
+        if (use_cfg) {
+            ctx_neg = run_encoder_prompt(neg_prompt_eff, nullptr, &l_act_neg);
+        }
         std::unordered_map<std::string, size_t> enc_idx;
         for (const auto& bp : beat_prompts_eff) {
             auto it = enc_idx.find(bp);
@@ -4047,14 +4684,16 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                 continue;
             }
             bool bp_synth = false;
-            std::vector<float> emb = run_encoder_prompt(bp, &bp_synth);
+            int  l_act_pos = l_txt;
+            std::vector<float> emb = run_encoder_prompt(bp, &bp_synth, &l_act_pos);
             if (hop_ctx_pos.empty()) synth_t5 = bp_synth;
             std::vector<float> vlens;
-            if (!bp_synth && !use_external_enc && t5_.is_loaded()) {
-                const int l_act_pos = std::clamp(t5_.count_tokens(bp, l_txt), 1, l_txt);
+            if (!bp_synth && !use_external_enc && (t5_.is_loaded() || llm_cond_.is_loaded())) {
+                l_act_pos = std::clamp(l_act_pos, 1, l_txt);
+                const int eff_neg = std::clamp(l_act_neg, 1, l_txt);
                 if (use_cfg) {
-                    if (l_act_pos < l_txt || l_act_neg < l_txt) {
-                        vlens = {static_cast<float>(l_act_pos), static_cast<float>(l_act_neg)};
+                    if (l_act_pos < l_txt || eff_neg < l_txt) {
+                        vlens = {static_cast<float>(l_act_pos), static_cast<float>(eff_neg)};
                     }
                 } else if (l_act_pos < l_txt) {
                     vlens = {static_cast<float>(l_act_pos)};
@@ -4064,11 +4703,37 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
             hop_ctx_pos.push_back(std::move(emb));
             hop_valid_lens.push_back(std::move(vlens));
         }
+        ctx_pos = hop_ctx_pos.front();
     }
-    ctx_pos = hop_ctx_pos.front();
+
+    out_result.exported_ctx_pos     = ctx_pos;
+    out_result.exported_ctx_neg     = ctx_neg;
+    out_result.exported_hop_ctx_pos = hop_ctx_pos;
+
+    if (!req.export_cond_path.empty()) {
+        VideoConditioningBundle bundle;
+        bundle.text_dim       = text_dim;
+        bundle.l_txt          = l_txt;
+        bundle.use_cfg        = use_cfg;
+        bundle.use_fp16       = req.export_cond_fp16;
+        bundle.ctx_pos        = ctx_pos;
+        bundle.ctx_neg        = ctx_neg;
+        bundle.hop_ctx_pos    = hop_ctx_pos;
+        bundle.hop_valid_lens = hop_valid_lens;
+        bundle.latent_h       = h_lat;
+        bundle.latent_w       = w_lat;
+        bundle.latent_c       = c_lat;
+        bundle.first_latent   = eff_first_latent;
+        bundle.last_latent    = eff_last_latent;
+        if (!save_conditioning_bundle(req.export_cond_path, bundle, out_err)) {
+            return false;
+        }
+        exported_cond_bundle = true;
+    }
+
     const bool debug_parity = (std::getenv("LLMOO_DEBUG_VIDEO_PARITY") != nullptr);
-    if (debug_parity) {
-        const int n_tok_dbg = t5_.count_tokens(beat_prompts_eff.front(), l_txt);
+    if (debug_parity && !ctx_pos.empty() && text_dim >= 5) {
+        const int n_tok_dbg = count_active_prompt_tokens(beat_prompts_eff.front());
         double n0 = 0.0, n1 = 0.0;
         for (int c = 0; c < text_dim; ++c) {
             n0 += static_cast<double>(ctx_pos[static_cast<size_t>(c)]) * ctx_pos[static_cast<size_t>(c)];
@@ -4081,41 +4746,73 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                      "[PARITY_T5] l_txt=%d n_tok=%d emb0[:5]=[%.5f,%.5f,%.5f,%.5f,%.5f] emb1[:5]=[%.5f,%.5f,%.5f,%.5f,%.5f] norm0=%.4f norm1=%.4f\n",
                      l_txt, n_tok_dbg,
                      ctx_pos[0], ctx_pos[1], ctx_pos[2], ctx_pos[3], ctx_pos[4],
-                     ctx_pos[text_dim + 0], ctx_pos[text_dim + 1], ctx_pos[text_dim + 2], ctx_pos[text_dim + 3], ctx_pos[text_dim + 4],
+                     ctx_pos[static_cast<size_t>(l_txt > 1 ? text_dim : 0) + 0],
+                     ctx_pos[static_cast<size_t>(l_txt > 1 ? text_dim : 0) + 1],
+                     ctx_pos[static_cast<size_t>(l_txt > 1 ? text_dim : 0) + 2],
+                     ctx_pos[static_cast<size_t>(l_txt > 1 ? text_dim : 0) + 3],
+                     ctx_pos[static_cast<size_t>(l_txt > 1 ? text_dim : 0) + 4],
                      std::sqrt(n0), std::sqrt(n1));
     }
-    std::vector<float> cross_attn_valid_lens = hop_valid_lens.front();
-    if (req.unload_t5_after_encode && t5_.is_loaded()) {
-        t5_.unload();
+    std::vector<float> cross_attn_valid_lens = !hop_valid_lens.empty() ? hop_valid_lens.front() : std::vector<float>{};
+    if (req.unload_t5_after_encode) {
+        if (t5_.is_loaded()) t5_.unload();
+        if (llm_cond_.is_loaded()) llm_cond_.unload();
     }
     const auto t_t5_1 = std::chrono::steady_clock::now();
+
+    if (req.encode_only) {
+        out_result.width    = out_w;
+        out_result.height   = out_h;
+        out_result.fps      = std::max(1, req.fps);
+        out_result.latent_t = t_lat;
+        out_result.latent_h = h_lat;
+        out_result.latent_w = w_lat;
+        out_result.latent_c = c_lat;
+        out_result.first_latent_slice = eff_first_latent;
+        out_result.last_latent_slice  = eff_last_latent;
+        auto& st                  = out_result.stats;
+        st.t5_encode_ms           = std::chrono::duration<double, std::milli>(t_t5_1 - t_t5_0).count();
+        st.total_ms               = std::chrono::duration<double, std::milli>(t_t5_1 - t_total_0).count();
+        st.arch_name              = arch_key;
+        st.backend_name           = backend_ ? backend_->name() : "encode_only";
+        st.used_cfg_batch2        = use_cfg;
+        st.used_synthetic_t5      = synth_t5;
+        st.used_llm_conditioner   = used_llm_cond;
+        st.used_precomputed_cond  = used_precomputed;
+        st.exported_cond_bundle   = exported_cond_bundle;
+        st.encode_only            = true;
+        st.used_first_latent_lock = !eff_first_latent.empty();
+        st.used_last_latent_lock  = !eff_last_latent.empty();
+        st.resolved_text_seq_len  = l_txt;
+        return true;
+    }
 
     // 2. Collect & encode Multi-Reference Image Guides (appended clean latent frames with denoise_mask = 0)
     const size_t slice_elems = static_cast<size_t>(h_lat) * static_cast<size_t>(w_lat) * static_cast<size_t>(c_lat);
     const float lock_strength    = std::clamp(req.boundary_lock_strength, 0.0f, 1.0f);
     const float feather_strength = std::clamp(req.boundary_feather_strength, 0.0f, 1.0f);
     const float ref_strength     = std::clamp(req.ref_guide_strength, 0.0f, 1.0f);
-    const bool  use_first        = !req.init_first_latent.empty() && lock_strength > 0.0f;
-    const bool  use_last         = !req.init_last_latent.empty() && lock_strength > 0.0f && t_lat >= 2;
-    const bool  use_last_as_only = !req.init_last_latent.empty() && !use_first && lock_strength > 0.0f && t_lat == 1;
+    const bool  use_first        = !eff_first_latent.empty() && lock_strength > 0.0f;
+    const bool  use_last         = !eff_last_latent.empty() && lock_strength > 0.0f && t_lat >= 2;
+    const bool  use_last_as_only = !eff_last_latent.empty() && !use_first && lock_strength > 0.0f && t_lat == 1;
 
     const int ext_prefix_frames =
-        (!req.init_first_latent.empty() && slice_elems > 0 && (req.init_first_latent.size() % slice_elems) == 0)
-            ? static_cast<int>(req.init_first_latent.size() / slice_elems)
+        (!eff_first_latent.empty() && slice_elems > 0 && (eff_first_latent.size() % slice_elems) == 0)
+            ? static_cast<int>(eff_first_latent.size() / slice_elems)
             : 0;
-    if (!req.init_first_latent.empty() && ext_prefix_frames <= 0) {
+    if (!eff_first_latent.empty() && ext_prefix_frames <= 0) {
         if (out_err) {
             *out_err = "init_first_latent size mismatch: expected multiple of " + std::to_string(slice_elems) +
                        " (" + std::to_string(h_lat) + "x" + std::to_string(w_lat) + "x" +
-                       std::to_string(c_lat) + "), got " + std::to_string(req.init_first_latent.size());
+                       std::to_string(c_lat) + "), got " + std::to_string(eff_first_latent.size());
         }
         return false;
     }
-    if (!req.init_last_latent.empty() && req.init_last_latent.size() != slice_elems) {
+    if (!eff_last_latent.empty() && eff_last_latent.size() != slice_elems) {
         if (out_err) {
             *out_err = "init_last_latent size mismatch: expected " + std::to_string(slice_elems) +
                        " (" + std::to_string(h_lat) + "x" + std::to_string(w_lat) + "x" +
-                       std::to_string(c_lat) + "), got " + std::to_string(req.init_last_latent.size());
+                       std::to_string(c_lat) + "), got " + std::to_string(eff_last_latent.size());
         }
         return false;
     }
@@ -4153,27 +4850,31 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
 
     const int n_ref             = static_cast<int>(guide_latents.size());
     const float prefix_aug      = std::clamp(req.prefix_noise_aug, 0.0f, 0.45f);
-    const bool use_rolling      = (spec_.kind == VideoArchKind::LtxVideo) &&
+    const bool supports_per_tok = spec_.is_ltx_family() || spec_.kind == VideoArchKind::MiniMaxH3 ||
+                                  spec_.kind == VideoArchKind::HunyuanVideo || spec_.kind == VideoArchKind::CogVideoX;
+    const bool use_rolling      = supports_per_tok &&
                                   (req.rolling_init_latents > 0) &&
                                   (t_lat > req.rolling_init_latents || ext_prefix_frames >= 2);
     const bool use_distilled    = (req.scheduler == FlowSchedulerKind::LtxDistilled) ||
-                                  (req.distilled && spec_.kind == VideoArchKind::LtxVideo);
+                                  (req.distilled && spec_.is_ltx_family());
     const FlowSchedulerKind eff_sched = use_distilled ? FlowSchedulerKind::LtxDistilled : req.scheduler;
     const int t_exec            = t_lat + n_ref;
     const int grid_t_exec       = std::max(1, t_exec / spec_.patch_t);
     const int l_vid_exec        = grid_t_exec * grid_h * grid_w;
     const int tokens_per_frame  = grid_h * grid_w;
-    const bool use_per_token_t  = (spec_.kind == VideoArchKind::LtxVideo) &&
-                                  (use_first || use_last || use_last_as_only || n_ref > 0 || use_rolling);
+    const bool use_per_token_t  = (spec_.is_ltx_family() &&
+                                   (use_first || use_last || use_last_as_only || n_ref > 0 || use_rolling)) ||
+                                  (supports_per_tok && use_rolling);
 
     std::vector<float> latents;
+    std::vector<float> audio_latents;
     int total_steps_reported = steps;
     int teacache_skipped_total = 0;
     const auto t_dit_0 = std::chrono::steady_clock::now();
 
     if (use_rolling) {
         // =========================================================================
-        // Native Rolling Latent-Prefix Sliding-Window Continuation (LTX-Video 24fps)
+        // Native Rolling Latent-Prefix Sliding-Window Continuation (LTX / LTX-2.5 / MiniMax H3)
         // Reuses last P VAE latent frames (prefix_noise_aug) to extend +E new frames per hop!
         // =========================================================================
         const int init_lat = std::max(2, req.rolling_init_latents);
@@ -4214,23 +4915,29 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
             const auto& hp = hop_plan[static_cast<size_t>(h)];
             const int t_win = hp.p_k + hp.e_k;
             const int t_win_exec = t_win + n_ref;
-            const int l_vid_win = t_win * grid_h * grid_w;
-            const int l_vid_win_exec = t_win_exec * grid_h * grid_w;
+            const int grid_t_win = std::max(1, t_win / spec_.patch_t);
+            const int grid_t_win_exec = std::max(1, t_win_exec / spec_.patch_t);
+            const int l_vid_win = grid_t_win * grid_h * grid_w;
+            const int l_vid_win_exec = grid_t_win_exec * grid_h * grid_w;
 
-            auto it_ir = ir_cache.find(t_win_exec);
+            auto it_ir = ir_cache.find(grid_t_win_exec);
             if (it_ir == ir_cache.end()) {
                 it_ir = ir_cache.emplace(
-                    t_win_exec,
-                    make_grid_compiled_ir(t_win_exec, grid_h, grid_w, std::max(1, req.fps), out_h, out_w)).first;
+                    grid_t_win_exec,
+                    make_grid_compiled_ir(grid_t_win_exec, grid_h, grid_w, std::max(1, req.fps), out_h, out_w)).first;
             }
             const CompiledIR& win_ir = it_ir->second;
             const int win_n_ops = static_cast<int>(win_ir.ir.ops.size());
 
             FlowMatchingScheduler win_sched;
-            if (!use_distilled) {
+            if (spec_.is_ltx_family() && !use_distilled) {
                 win_sched.configure_ltx_stretched(steps, l_vid_win, req.flow_shift, 0.1f, eff_sched);
             } else {
-                const float eff_sh = (req.flow_shift > 0.0f) ? req.flow_shift : FlowMatchingScheduler::ltx_dynamic_shift(l_vid_win);
+                const float eff_sh = (req.flow_shift > 0.0f)
+                                         ? req.flow_shift
+                                         : (spec_.is_ltx_family()
+                                                ? FlowMatchingScheduler::ltx_dynamic_shift(l_vid_win)
+                                                : spec_.default_shift);
                 win_sched.configure(steps, eff_sh, eff_sched);
             }
 
@@ -4259,7 +4966,7 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
             if (hp.kind == 1) {
                 const size_t src_base = static_cast<size_t>(ext_prefix_frames - hp.p_k) * slice_elems;
                 for (int pf = 0; pf < hp.p_k; ++pf) {
-                    set_clean_frame(pf, req.init_first_latent.data() + src_base + static_cast<size_t>(pf) * slice_elems, prefix_aug);
+                    set_clean_frame(pf, eff_first_latent.data() + src_base + static_cast<size_t>(pf) * slice_elems, prefix_aug);
                 }
             } else if (hp.kind == 2) {
                 const int cur_t = static_cast<int>(accum_latents.size() / slice_elems);
@@ -4268,7 +4975,7 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                     set_clean_frame(pf, accum_latents.data() + src_base + static_cast<size_t>(pf) * slice_elems, prefix_aug);
                 }
             } else if (hp.kind == 0 && use_first && ext_prefix_frames == 1) {
-                set_clean_frame(0, req.init_first_latent.data(), 0.0f);
+                set_clean_frame(0, eff_first_latent.data(), 0.0f);
             }
 
             const float guide_mask = (ref_strength >= 0.9999f) ? 0.0f : (1.0f - ref_strength);
@@ -4298,8 +5005,8 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                 std::vector<float> p1 = patchify_3d(win_lat, t_win_exec, h_lat, w_lat, c_lat,
                                                     spec_.patch_t, spec_.patch_h, spec_.patch_w);
                 std::vector<float> cond_one(static_cast<size_t>(l_vid_win_exec) * static_cast<size_t>(time_dim));
-                for (int ft = 0; ft < t_win_exec; ++ft) {
-                    const float m = win_mask[static_cast<size_t>(ft)];
+                for (int ft = 0; ft < grid_t_win_exec; ++ft) {
+                    const float m = win_mask[static_cast<size_t>(std::min(ft * spec_.patch_t, t_win_exec - 1))];
                     const std::vector<float>* src_t = &t_sin;
                     std::vector<float> t_partial;
                     if (m <= 1e-6f) {
@@ -4337,6 +5044,19 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                     return false;
                 }
                 std::vector<float> raw_out = std::move(out_slots["logits"]);
+                const int batch_B = use_cfg ? 2 : 1;
+                const size_t total_tok = static_cast<size_t>(batch_B) * static_cast<size_t>(l_vid_win_exec);
+                if (total_tok > 0 && raw_out.size() > total_tok * static_cast<size_t>(patch_out_dim) &&
+                    (raw_out.size() % total_tok) == 0u) {
+                    const size_t actual_out_d = raw_out.size() / total_tok;
+                    std::vector<float> vid_only(total_tok * static_cast<size_t>(patch_out_dim));
+                    for (size_t ti = 0; ti < total_tok; ++ti) {
+                        std::memcpy(vid_only.data() + ti * static_cast<size_t>(patch_out_dim),
+                                    raw_out.data() + ti * actual_out_d,
+                                    static_cast<size_t>(patch_out_dim) * sizeof(float));
+                    }
+                    raw_out = std::move(vid_only);
+                }
                 if (use_cfg && raw_out.size() >= one_batch_elems * 2u) {
                     v_pred_patches.resize(one_batch_elems);
                     const float* v_cond   = raw_out.data();
@@ -4416,7 +5136,7 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
             const size_t src_base = static_cast<size_t>(ext_prefix_frames - p_pin) * slice_elems;
             for (int pf = 0; pf < p_pin; ++pf) {
                 frame_denoise_mask[static_cast<size_t>(pf)] = pm;
-                frame_clean_ptr[static_cast<size_t>(pf)]    = req.init_first_latent.data() + src_base + static_cast<size_t>(pf) * slice_elems;
+                frame_clean_ptr[static_cast<size_t>(pf)]    = eff_first_latent.data() + src_base + static_cast<size_t>(pf) * slice_elems;
                 if (pm <= 1e-6f) {
                     std::memcpy(latents.data() + static_cast<size_t>(pf) * slice_elems,
                                 frame_clean_ptr[static_cast<size_t>(pf)], slice_elems * sizeof(float));
@@ -4424,15 +5144,15 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
             }
         } else if (use_last_as_only) {
             frame_denoise_mask[0] = 0.0f;
-            frame_clean_ptr[0]    = req.init_last_latent.data();
-            std::memcpy(latents.data(), req.init_last_latent.data(), slice_elems * sizeof(float));
+            frame_clean_ptr[0]    = eff_last_latent.data();
+            std::memcpy(latents.data(), eff_last_latent.data(), slice_elems * sizeof(float));
         }
         if (use_last) {
             const size_t last_idx = static_cast<size_t>(t_lat - 1);
             frame_denoise_mask[last_idx] = 0.0f;
-            frame_clean_ptr[last_idx]    = req.init_last_latent.data();
+            frame_clean_ptr[last_idx]    = eff_last_latent.data();
             std::memcpy(latents.data() + last_idx * slice_elems,
-                        req.init_last_latent.data(), slice_elems * sizeof(float));
+                        eff_last_latent.data(), slice_elems * sizeof(float));
         }
         const float guide_mask = (ref_strength >= 0.9999f) ? 0.0f : (1.0f - ref_strength);
         for (int g = 0; g < n_ref; ++g) {
@@ -4480,12 +5200,12 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     // 3. Configure Shifted Flow-Matching / LTX-Distilled Scheduler & TeaCache Controller
     float eff_shift = req.flow_shift;
     if (eff_shift <= 0.0f) {
-        eff_shift = (spec_.kind == VideoArchKind::LtxVideo)
+        eff_shift = spec_.is_ltx_family()
                         ? FlowMatchingScheduler::ltx_dynamic_shift(l_vid)
                         : spec_.default_shift;
     }
     FlowMatchingScheduler scheduler;
-    if (spec_.kind == VideoArchKind::LtxVideo && !use_distilled) {
+    if (spec_.is_ltx_family() && !use_distilled) {
         scheduler.configure_ltx_stretched(steps, l_vid, req.flow_shift, 0.1f, eff_sched);
     } else {
         scheduler.configure(steps, eff_shift, eff_sched);
@@ -4514,13 +5234,13 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         if (is_final_step) {
             // Pin exact clean boundary latent z_0 at sigma = 0 before 3D Causal VAE decode
             if (use_first) {
-                std::memcpy(latents.data(), req.init_first_latent.data(), slice_elems * sizeof(float));
+                std::memcpy(latents.data(), eff_first_latent.data(), slice_elems * sizeof(float));
             } else if (use_last_as_only) {
-                std::memcpy(latents.data(), req.init_last_latent.data(), slice_elems * sizeof(float));
+                std::memcpy(latents.data(), eff_last_latent.data(), slice_elems * sizeof(float));
             }
             if (use_last) {
                 std::memcpy(latents.data() + static_cast<size_t>(t_lat - 1) * slice_elems,
-                            req.init_last_latent.data(), slice_elems * sizeof(float));
+                            eff_last_latent.data(), slice_elems * sizeof(float));
             }
             return;
         }
@@ -4528,33 +5248,33 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         if (use_first) {
             float* dst0 = latents.data();
             for (size_t i = 0; i < slice_elems; ++i) {
-                const float target = one_m_sig * req.init_first_latent[i] + sig * eps_first[i];
+                const float target = one_m_sig * eff_first_latent[i] + sig * eps_first[i];
                 dst0[i] = (1.0f - lock_strength) * dst0[i] + lock_strength * target;
             }
             if (t_lat >= 2 && w_f > 1e-6f && !(use_last && t_lat == 2)) {
                 float* dst1 = latents.data() + slice_elems;
                 for (size_t i = 0; i < slice_elems; ++i) {
-                    const float target = one_m_sig * req.init_first_latent[i] + sig * eps_first_adj[i];
+                    const float target = one_m_sig * eff_first_latent[i] + sig * eps_first_adj[i];
                     dst1[i] = (1.0f - w_f) * dst1[i] + w_f * target;
                 }
             }
         } else if (use_last_as_only) {
             float* dst0 = latents.data();
             for (size_t i = 0; i < slice_elems; ++i) {
-                const float target = one_m_sig * req.init_last_latent[i] + sig * eps_first[i];
+                const float target = one_m_sig * eff_last_latent[i] + sig * eps_first[i];
                 dst0[i] = (1.0f - lock_strength) * dst0[i] + lock_strength * target;
             }
         }
         if (use_last) {
             float* dst_last = latents.data() + static_cast<size_t>(t_lat - 1) * slice_elems;
             for (size_t i = 0; i < slice_elems; ++i) {
-                const float target = one_m_sig * req.init_last_latent[i] + sig * eps_last[i];
+                const float target = one_m_sig * eff_last_latent[i] + sig * eps_last[i];
                 dst_last[i] = (1.0f - lock_strength) * dst_last[i] + lock_strength * target;
             }
             if (t_lat >= 3 && w_f > 1e-6f) {
                 float* dst_prev = latents.data() + static_cast<size_t>(t_lat - 2) * slice_elems;
                 for (size_t i = 0; i < slice_elems; ++i) {
-                    const float target = one_m_sig * req.init_last_latent[i] + sig * eps_last_adj[i];
+                    const float target = one_m_sig * eff_last_latent[i] + sig * eps_last_adj[i];
                     dst_prev[i] = (1.0f - w_f) * dst_prev[i] + w_f * target;
                 }
             }
@@ -4569,7 +5289,7 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     TeaCacheController teacache;
     const bool is_14b = (dit_cfg_.get_int("n_embd", 1536) >= 4096);
     const bool use_wan_poly = !dit_synthetic_ && (spec_.kind == VideoArchKind::Wan21_T2V);
-    const bool use_ltx_cal  = !dit_synthetic_ && (spec_.kind == VideoArchKind::LtxVideo);
+    const bool use_ltx_cal  = !dit_synthetic_ && spec_.is_ltx_family();
     teacache.reset(req.teacache_threshold, steps, use_wan_poly, is_14b, use_ltx_cal);
 
     // Note: Lightricks 3D RoPE uses fixed max_pos=[20, 2048, 2048] (not normalized by grid_t),
@@ -4781,8 +5501,47 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
             raw_out = std::move(out_slots["logits"]);
         }
 
-        // Combine CFG Batch=2 prediction: v = v_uncond + cfg_scale * (v_cond - v_uncond)
+        // Split optional dual-stream Audio-Video velocity output [B, L, patch_out_dim + audio_out_dim]
         const int patch_out_dim = dit_cfg_.get_int("patch_out_dim", patch_in_dim);
+        const int batch_B       = use_cfg ? 2 : 1;
+        const size_t total_tok  = static_cast<size_t>(batch_B) * static_cast<size_t>(l_vid_exec);
+        if (total_tok > 0 && raw_out.size() > total_tok * static_cast<size_t>(patch_out_dim) &&
+            (raw_out.size() % total_tok) == 0u) {
+            const size_t actual_out_d = raw_out.size() / total_tok;
+            const size_t aud_out_d    = actual_out_d - static_cast<size_t>(patch_out_dim);
+            std::vector<float> vid_only(total_tok * static_cast<size_t>(patch_out_dim));
+            std::vector<float> aud_only(total_tok * aud_out_d);
+            for (size_t ti = 0; ti < total_tok; ++ti) {
+                const float* sp = raw_out.data() + ti * actual_out_d;
+                std::memcpy(vid_only.data() + ti * static_cast<size_t>(patch_out_dim),
+                            sp, static_cast<size_t>(patch_out_dim) * sizeof(float));
+                std::memcpy(aud_only.data() + ti * aud_out_d,
+                            sp + patch_out_dim, aud_out_d * sizeof(float));
+            }
+            raw_out = std::move(vid_only);
+            const size_t one_aud_elems = static_cast<size_t>(l_vid_exec) * aud_out_d;
+            if (audio_latents.size() != one_aud_elems) {
+                std::mt19937_64 arng(req.seed ^ 0xA0D105EEDULL);
+                std::normal_distribution<float> adist(0.0f, 1.0f);
+                audio_latents.resize(one_aud_elems);
+                for (float& av : audio_latents) av = adist(arng);
+            }
+            const float dt_aud = scheduler.sigma_at(s + 1) - scheduler.sigma_at(s);
+            if (use_cfg && aud_only.size() >= one_aud_elems * 2u) {
+                const float* a_cond   = aud_only.data();
+                const float* a_uncond = aud_only.data() + one_aud_elems;
+                for (size_t i = 0; i < one_aud_elems; ++i) {
+                    const float va = a_uncond[i] + req.cfg_scale * (a_cond[i] - a_uncond[i]);
+                    audio_latents[i] += dt_aud * va;
+                }
+            } else {
+                for (size_t i = 0; i < one_aud_elems; ++i) {
+                    audio_latents[i] += dt_aud * aud_only[i];
+                }
+            }
+        }
+
+        // Combine CFG Batch=2 prediction: v = v_uncond + cfg_scale * (v_cond - v_uncond)
         const size_t one_batch_elems = static_cast<size_t>(l_vid_exec) * static_cast<size_t>(patch_out_dim);
         if (use_cfg && raw_out.size() >= one_batch_elems * 2u) {
             v_pred_patches.resize(one_batch_elems);
@@ -4863,6 +5622,13 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     out_result.latent_w = w_lat;
     out_result.latent_c = c_lat;
     out_result.final_latents = latents;
+    if (!audio_latents.empty() && n_ref > 0 && t_exec > 0) {
+        const size_t per_t = audio_latents.size() / static_cast<size_t>(t_exec);
+        if (per_t > 0 && static_cast<size_t>(t_lat) * per_t <= audio_latents.size()) {
+            audio_latents.resize(static_cast<size_t>(t_lat) * per_t);
+        }
+    }
+    out_result.audio_latents = std::move(audio_latents);
     out_result.first_latent_slice.assign(latents.begin(), latents.begin() + static_cast<std::ptrdiff_t>(slice_elems));
     const int tail_k = std::clamp(req.tail_latent_frames, 1, t_lat);
     out_result.last_latent_slice.assign(
@@ -4920,7 +5686,7 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     }
 
     if (!vae_ok) {
-        if (spec_.kind == VideoArchKind::LtxVideo) {
+        if (spec_.is_ltx_family()) {
             vae_ok = ltx_vae_.decode(latents, t_lat, h_lat, w_lat, c_lat, n_frames, out_w, out_h,
                                      out_result.frames_rgb, &synth_vae);
         } else {
@@ -4959,6 +5725,10 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     st.used_first_latent_lock = use_first;
     st.used_last_latent_lock  = use_last || use_last_as_only;
     st.used_per_token_cond_t  = use_per_token_t;
+    st.used_llm_conditioner   = used_llm_cond;
+    st.used_precomputed_cond  = used_precomputed;
+    st.exported_cond_bundle   = exported_cond_bundle;
+    st.encode_only            = false;
     st.num_reference_guides   = n_ref;
     st.resolved_text_seq_len  = l_txt;
     return true;
@@ -5324,6 +6094,258 @@ bool VideoPipeline::load_latent_slice_file(const std::string&  path,
     return ifs.good() && !out_slice.empty();
 }
 
+bool VideoPipeline::save_conditioning_bundle(const std::string&             path,
+                                             const VideoConditioningBundle& bundle,
+                                             std::string*                   out_err) {
+    if (bundle.text_dim <= 0 || bundle.l_txt <= 0) {
+        if (out_err) *out_err = "Invalid VideoConditioningBundle dimensions (text_dim/l_txt <= 0)";
+        return false;
+    }
+    const size_t cond_elems = static_cast<size_t>(bundle.l_txt) * static_cast<size_t>(bundle.text_dim);
+    if (bundle.ctx_pos.size() != cond_elems) {
+        if (out_err) *out_err = "VideoConditioningBundle ctx_pos size does not match l_txt * text_dim";
+        return false;
+    }
+    const bool has_neg = !bundle.ctx_neg.empty();
+    if (has_neg && bundle.ctx_neg.size() != cond_elems) {
+        if (out_err) *out_err = "VideoConditioningBundle ctx_neg size does not match l_txt * text_dim";
+        return false;
+    }
+    for (const auto& hc : bundle.hop_ctx_pos) {
+        if (hc.size() != cond_elems) {
+            if (out_err) *out_err = "VideoConditioningBundle hop_ctx_pos entry size does not match l_txt * text_dim";
+            return false;
+        }
+    }
+
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) {
+        if (out_err) *out_err = "Cannot open conditioning bundle file for writing: " + path;
+        return false;
+    }
+
+    const bool has_vlens = !bundle.hop_valid_lens.empty();
+    uint32_t flags = 0u;
+    if (bundle.use_cfg)               flags |= (1u << 0);
+    if (!bundle.ctx_pos.empty())      flags |= (1u << 1);
+    if (has_neg)                      flags |= (1u << 2);
+    if (!bundle.first_latent.empty()) flags |= (1u << 3);
+    if (!bundle.last_latent.empty())  flags |= (1u << 4);
+    if (has_vlens)                    flags |= (1u << 5);
+
+    const char magic[4] = {'L', 'M', 'C', '1'};
+    const uint32_t hdr_u32[9] = {
+        1u, // format version
+        bundle.use_fp16 ? 1u : 0u,
+        static_cast<uint32_t>(bundle.text_dim),
+        static_cast<uint32_t>(bundle.l_txt),
+        flags,
+        static_cast<uint32_t>(bundle.hop_ctx_pos.size()),
+        static_cast<uint32_t>(std::max(0, bundle.latent_h)),
+        static_cast<uint32_t>(std::max(0, bundle.latent_w)),
+        static_cast<uint32_t>(std::max(0, bundle.latent_c)),
+    };
+    const uint64_t hdr_u64[2] = {
+        static_cast<uint64_t>(bundle.first_latent.size()),
+        static_cast<uint64_t>(bundle.last_latent.size()),
+    };
+
+    ofs.write(magic, 4);
+    ofs.write(reinterpret_cast<const char*>(hdr_u32), sizeof(hdr_u32));
+    ofs.write(reinterpret_cast<const char*>(hdr_u64), sizeof(hdr_u64));
+
+    std::vector<uint16_t> fp16_buf;
+    auto write_cond_tensor = [&](const std::vector<float>& vec) {
+        if (bundle.use_fp16) {
+            fp16_buf.resize(vec.size());
+            for (size_t i = 0; i < vec.size(); ++i) {
+                fp16_buf[i] = f32_to_f16_scalar(vec[i]);
+            }
+            ofs.write(reinterpret_cast<const char*>(fp16_buf.data()),
+                      static_cast<std::streamsize>(fp16_buf.size() * sizeof(uint16_t)));
+        } else {
+            ofs.write(reinterpret_cast<const char*>(vec.data()),
+                      static_cast<std::streamsize>(vec.size() * sizeof(float)));
+        }
+    };
+
+    write_cond_tensor(bundle.ctx_pos);
+    if (has_neg) write_cond_tensor(bundle.ctx_neg);
+    for (const auto& hc : bundle.hop_ctx_pos) write_cond_tensor(hc);
+
+    if (has_vlens) {
+        const uint32_t n_v = static_cast<uint32_t>(bundle.hop_valid_lens.size());
+        ofs.write(reinterpret_cast<const char*>(&n_v), sizeof(n_v));
+        for (const auto& vl : bundle.hop_valid_lens) {
+            const uint32_t k = static_cast<uint32_t>(vl.size());
+            ofs.write(reinterpret_cast<const char*>(&k), sizeof(k));
+            if (k > 0) {
+                ofs.write(reinterpret_cast<const char*>(vl.data()),
+                          static_cast<std::streamsize>(vl.size() * sizeof(float)));
+            }
+        }
+    }
+
+    if (!bundle.first_latent.empty()) {
+        ofs.write(reinterpret_cast<const char*>(bundle.first_latent.data()),
+                  static_cast<std::streamsize>(bundle.first_latent.size() * sizeof(float)));
+    }
+    if (!bundle.last_latent.empty()) {
+        ofs.write(reinterpret_cast<const char*>(bundle.last_latent.data()),
+                  static_cast<std::streamsize>(bundle.last_latent.size() * sizeof(float)));
+    }
+
+    if (!ofs.good()) {
+        if (out_err) *out_err = "Failed writing conditioning bundle file: " + path;
+        return false;
+    }
+    return true;
+}
+
+bool VideoPipeline::save_conditioning_bundle(const std::string&                     path,
+                                             int                                    text_dim,
+                                             int                                    l_txt,
+                                             bool                                   use_cfg,
+                                             const std::vector<float>&              ctx_pos,
+                                             const std::vector<float>&              ctx_neg,
+                                             const std::vector<std::vector<float>>& hop_ctx_pos,
+                                             const std::vector<float>&              first_latent,
+                                             const std::vector<float>&              last_latent,
+                                             bool                                   store_fp16,
+                                             std::string*                           out_err) {
+    VideoConditioningBundle b;
+    b.text_dim     = text_dim;
+    b.l_txt        = l_txt;
+    b.use_cfg      = use_cfg;
+    b.use_fp16     = store_fp16;
+    b.ctx_pos      = ctx_pos;
+    b.ctx_neg      = ctx_neg;
+    b.hop_ctx_pos  = hop_ctx_pos;
+    b.first_latent = first_latent;
+    b.last_latent  = last_latent;
+    return save_conditioning_bundle(path, b, out_err);
+}
+
+bool VideoPipeline::load_conditioning_bundle(const std::string&       path,
+                                             VideoConditioningBundle& out_bundle,
+                                             std::string*             out_err) {
+    out_bundle = VideoConditioningBundle{};
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        if (out_err) *out_err = "Cannot open conditioning bundle file: " + path;
+        return false;
+    }
+    char magic[4] = {};
+    uint32_t hdr_u32[9] = {};
+    uint64_t hdr_u64[2] = {};
+    ifs.read(magic, 4);
+    ifs.read(reinterpret_cast<char*>(hdr_u32), sizeof(hdr_u32));
+    ifs.read(reinterpret_cast<char*>(hdr_u64), sizeof(hdr_u64));
+    if (!ifs.good() || std::memcmp(magic, "LMC1", 4) != 0) {
+        if (out_err) *out_err = "Invalid LMC1 magic header in conditioning bundle: " + path;
+        return false;
+    }
+    if (hdr_u32[0] != 1u) {
+        if (out_err) *out_err = "Unsupported LMC1 version in conditioning bundle: " + path;
+        return false;
+    }
+
+    const bool     is_fp16   = (hdr_u32[1] == 1u);
+    const uint32_t text_dim  = hdr_u32[2];
+    const uint32_t l_txt     = hdr_u32[3];
+    const uint32_t flags     = hdr_u32[4];
+    const uint32_t num_hops  = hdr_u32[5];
+    if (text_dim == 0 || l_txt == 0 || text_dim > 65536u || l_txt > 65536u || num_hops > 4096u) {
+        if (out_err) *out_err = "Corrupt LMC1 dimensions in conditioning bundle: " + path;
+        return false;
+    }
+
+    out_bundle.use_fp16 = is_fp16;
+    out_bundle.text_dim = static_cast<int>(text_dim);
+    out_bundle.l_txt    = static_cast<int>(l_txt);
+    out_bundle.use_cfg  = (flags & (1u << 0)) != 0u;
+    out_bundle.latent_h = static_cast<int>(hdr_u32[6]);
+    out_bundle.latent_w = static_cast<int>(hdr_u32[7]);
+    out_bundle.latent_c = static_cast<int>(hdr_u32[8]);
+
+    const size_t cond_elems = static_cast<size_t>(l_txt) * static_cast<size_t>(text_dim);
+    std::vector<uint16_t> fp16_buf;
+    auto read_cond_tensor = [&](std::vector<float>& dst) -> bool {
+        dst.resize(cond_elems);
+        if (is_fp16) {
+            fp16_buf.resize(cond_elems);
+            ifs.read(reinterpret_cast<char*>(fp16_buf.data()),
+                     static_cast<std::streamsize>(cond_elems * sizeof(uint16_t)));
+            if (!ifs.good()) return false;
+            for (size_t i = 0; i < cond_elems; ++i) {
+                dst[i] = f16_to_f32_scalar(fp16_buf[i]);
+            }
+            return true;
+        }
+        ifs.read(reinterpret_cast<char*>(dst.data()),
+                 static_cast<std::streamsize>(cond_elems * sizeof(float)));
+        return ifs.good();
+    };
+
+    if ((flags & (1u << 1)) != 0u) {
+        if (!read_cond_tensor(out_bundle.ctx_pos)) {
+            if (out_err) *out_err = "Truncated ctx_pos in LMC1 bundle: " + path;
+            return false;
+        }
+    }
+    if ((flags & (1u << 2)) != 0u) {
+        if (!read_cond_tensor(out_bundle.ctx_neg)) {
+            if (out_err) *out_err = "Truncated ctx_neg in LMC1 bundle: " + path;
+            return false;
+        }
+    }
+    out_bundle.hop_ctx_pos.resize(num_hops);
+    for (uint32_t h = 0; h < num_hops; ++h) {
+        if (!read_cond_tensor(out_bundle.hop_ctx_pos[h])) {
+            if (out_err) *out_err = "Truncated hop_ctx_pos in LMC1 bundle: " + path;
+            return false;
+        }
+    }
+    if ((flags & (1u << 5)) != 0u) {
+        uint32_t n_v = 0;
+        ifs.read(reinterpret_cast<char*>(&n_v), sizeof(n_v));
+        if (!ifs.good() || n_v > 4096u) {
+            if (out_err) *out_err = "Corrupt hop_valid_lens in LMC1 bundle: " + path;
+            return false;
+        }
+        out_bundle.hop_valid_lens.resize(n_v);
+        for (uint32_t i = 0; i < n_v; ++i) {
+            uint32_t k = 0;
+            ifs.read(reinterpret_cast<char*>(&k), sizeof(k));
+            if (!ifs.good() || k > 16u) return false;
+            out_bundle.hop_valid_lens[i].resize(k);
+            if (k > 0) {
+                ifs.read(reinterpret_cast<char*>(out_bundle.hop_valid_lens[i].data()),
+                         static_cast<std::streamsize>(k * sizeof(float)));
+            }
+        }
+    }
+    if ((flags & (1u << 3)) != 0u && hdr_u64[0] > 0) {
+        out_bundle.first_latent.resize(static_cast<size_t>(hdr_u64[0]));
+        ifs.read(reinterpret_cast<char*>(out_bundle.first_latent.data()),
+                 static_cast<std::streamsize>(out_bundle.first_latent.size() * sizeof(float)));
+        if (!ifs.good()) {
+            if (out_err) *out_err = "Truncated first_latent in LMC1 bundle: " + path;
+            return false;
+        }
+    }
+    if ((flags & (1u << 4)) != 0u && hdr_u64[1] > 0) {
+        out_bundle.last_latent.resize(static_cast<size_t>(hdr_u64[1]));
+        ifs.read(reinterpret_cast<char*>(out_bundle.last_latent.data()),
+                 static_cast<std::streamsize>(out_bundle.last_latent.size() * sizeof(float)));
+        if (!ifs.good()) {
+            if (out_err) *out_err = "Truncated last_latent in LMC1 bundle: " + path;
+            return false;
+        }
+    }
+    return !out_bundle.ctx_pos.empty();
+}
+
 double VideoPipeline::latent_l2_distance(const std::vector<float>& a, const std::vector<float>& b) noexcept {
     if (a.size() != b.size() || a.empty()) return std::numeric_limits<double>::infinity();
     double sum_sq = 0.0;
@@ -5485,10 +6507,10 @@ const llmoo_codec_plugin_v1* builtin_ltx_t5_encoder_codec_plugin() {
         LLMOO_CODEC_PLUGIN_ABI_VERSION,
         sizeof(llmoo_codec_plugin_v1),
         "builtin_ltx_t5_encoder",
-        "Built-in LTX-Video T5/UMT5 Text Encoder",
+        "Built-in LTX-Video / LTX-2.5 Text Encoder",
         LLMOO_CODEC_ROLE_ENCODER,
         LLMOO_CODEC_MODALITY_TEXT_COND,
-        "ltx_video,ltxv,ltx,ltx-video",
+        "ltx_video,ltxv,ltx,ltx-video,ltx2_5,ltx_2_5,ltx2,ltx_2,ltx-2.5,ltx-2",
         LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
         &t5_codec_create,
         &t5_codec_destroy,
@@ -5503,10 +6525,10 @@ const llmoo_codec_plugin_v1* builtin_ltx_vae_decoder_codec_plugin() {
         LLMOO_CODEC_PLUGIN_ABI_VERSION,
         sizeof(llmoo_codec_plugin_v1),
         "builtin_ltx_vae_decoder",
-        "Built-in LTX-Video 99-Tensor 3D Causal VAE Decoder",
+        "Built-in LTX-Video / LTX-2.5 99-Tensor 3D Causal VAE Decoder",
         LLMOO_CODEC_ROLE_DECODER,
         LLMOO_CODEC_MODALITY_VIDEO_LATENT_VAE,
-        "ltx_video,ltxv,ltx,ltx-video",
+        "ltx_video,ltxv,ltx,ltx-video,ltx2_5,ltx_2_5,ltx2,ltx_2,ltx-2.5,ltx-2",
         LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
         &vae_codec_create<LtxCausal3DVaeDecoder>,
         &vae_codec_destroy<LtxCausal3DVaeDecoder>,
@@ -5521,10 +6543,10 @@ const llmoo_codec_plugin_v1* builtin_wan_t5_encoder_codec_plugin() {
         LLMOO_CODEC_PLUGIN_ABI_VERSION,
         sizeof(llmoo_codec_plugin_v1),
         "builtin_wan_t5_encoder",
-        "Built-in Wan2.1 UMT5-XXL Text Encoder",
+        "Built-in Wan2.1 / MiniMax H3 / HunyuanVideo / CogVideoX Text Encoder",
         LLMOO_CODEC_ROLE_ENCODER,
         LLMOO_CODEC_MODALITY_TEXT_COND,
-        "wan_t2v,wan,wan2.1,wan21",
+        "wan_t2v,wan,wan2.1,wan21,minimax_h3,hailuo_h3,minimax_video,h3_video,hunyuan_video,hunyuan_t2v,cogvideox,cogvideox_5b,mochi,mochi_1",
         LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
         &t5_codec_create,
         &t5_codec_destroy,
@@ -5539,10 +6561,10 @@ const llmoo_codec_plugin_v1* builtin_wan_vae_decoder_codec_plugin() {
         LLMOO_CODEC_PLUGIN_ABI_VERSION,
         sizeof(llmoo_codec_plugin_v1),
         "builtin_wan_vae_decoder",
-        "Built-in Wan2.1 4x8x8 Causal 3D VAE Decoder",
+        "Built-in Wan2.1 / MiniMax H3 / HunyuanVideo / CogVideoX 4x8x8 Causal 3D VAE Decoder",
         LLMOO_CODEC_ROLE_DECODER,
         LLMOO_CODEC_MODALITY_VIDEO_LATENT_VAE,
-        "wan_t2v,wan,wan2.1,wan21",
+        "wan_t2v,wan,wan2.1,wan21,minimax_h3,hailuo_h3,minimax_video,h3_video,hunyuan_video,hunyuan_t2v,cogvideox,cogvideox_5b,mochi,mochi_1",
         LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
         &vae_codec_create<Causal3DVaeDecoder>,
         &vae_codec_destroy<Causal3DVaeDecoder>,

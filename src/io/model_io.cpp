@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -838,6 +839,8 @@ std::string normalize_ltx_tensor_name(const std::string& raw, bool& out_flatten_
     std::string s = raw;
     if (s.compare(0, 22, "model.diffusion_model.") == 0) {
         s.erase(0, 22);
+    } else if (s.compare(0, 16, "diffusion_model.") == 0) {
+        s.erase(0, 16);
     }
     if (s == "patchify_proj.weight" || s == "proj_in.weight") {
         out_flatten_nd = true;
@@ -846,26 +849,46 @@ std::string normalize_ltx_tensor_name(const std::string& raw, bool& out_flatten_
     if (s == "patchify_proj.bias" || s == "proj_in.bias") {
         return "patchify_proj.bias";
     }
+    if (s == "audio_patchify_proj.weight" || s == "audio_proj_in.weight") {
+        out_flatten_nd = true;
+        return "audio_patchify_proj.weight";
+    }
+    if (s == "audio_patchify_proj.bias" || s == "audio_proj_in.bias") {
+        return "audio_patchify_proj.bias";
+    }
     if (s.compare(0, 11, "time_embed.") == 0) {
         return "adaln_single." + s.substr(11);
     }
-    if (s == "scale_shift_table") {
+    if (s.compare(0, 17, "audio_time_embed.") == 0) {
+        return "audio_adaln_single." + s.substr(17);
+    }
+    if (s == "scale_shift_table" || s == "audio_scale_shift_table") {
         out_flatten_1d = true;
-        return "scale_shift_table";
+        return s;
     }
     if (s.compare(0, 19, "transformer_blocks.") == 0) {
         size_t dot = s.find('.', 19);
         if (dot != std::string::npos) {
             const std::string pfx  = s.substr(0, dot + 1);
             const std::string rest = s.substr(dot + 1);
-            if (rest == "scale_shift_table") {
+            if (rest == "scale_shift_table" || rest == "audio_scale_shift_table" ||
+                rest == "cross_attn_scale_shift_table" ||
+                rest.find("scale_shift_table") != std::string::npos) {
                 out_flatten_1d = true;
-                return pfx + "scale_shift_table";
+                return pfx + rest;
             }
-            if (rest == "attn1.norm_q.weight") return pfx + "attn1.q_norm.weight";
-            if (rest == "attn1.norm_k.weight") return pfx + "attn1.k_norm.weight";
-            if (rest == "attn2.norm_q.weight") return pfx + "attn2.q_norm.weight";
-            if (rest == "attn2.norm_k.weight") return pfx + "attn2.k_norm.weight";
+            if (rest == "attn1.norm_q.weight")               return pfx + "attn1.q_norm.weight";
+            if (rest == "attn1.norm_k.weight")               return pfx + "attn1.k_norm.weight";
+            if (rest == "attn2.norm_q.weight")               return pfx + "attn2.q_norm.weight";
+            if (rest == "attn2.norm_k.weight")               return pfx + "attn2.k_norm.weight";
+            if (rest == "audio_attn1.norm_q.weight")         return pfx + "audio_attn1.q_norm.weight";
+            if (rest == "audio_attn1.norm_k.weight")         return pfx + "audio_attn1.k_norm.weight";
+            if (rest == "audio_attn2.norm_q.weight")         return pfx + "audio_attn2.q_norm.weight";
+            if (rest == "audio_attn2.norm_k.weight")         return pfx + "audio_attn2.k_norm.weight";
+            if (rest == "audio_to_video_attn.norm_q.weight") return pfx + "audio_to_video_attn.q_norm.weight";
+            if (rest == "audio_to_video_attn.norm_k.weight") return pfx + "audio_to_video_attn.k_norm.weight";
+            if (rest == "video_to_audio_attn.norm_q.weight") return pfx + "video_to_audio_attn.q_norm.weight";
+            if (rest == "video_to_audio_attn.norm_k.weight") return pfx + "video_to_audio_attn.k_norm.weight";
             return s;
         }
     }
@@ -873,15 +896,35 @@ std::string normalize_ltx_tensor_name(const std::string& raw, bool& out_flatten_
 }
 
 void infer_ltx_video_config(const TensorShapeMap& weight_shapes, ModelConfig& cfg) {
-    cfg.arch = "ltx_video";
-    cfg.set("arch", "ltx_video");
-    int n_embd    = cfg.get_int("n_embd", 0);
-    int patch_in  = cfg.get_int("patch_in_dim", 0);
-    int patch_out = cfg.get_int("patch_out_dim", 0);
-    int time_dim  = cfg.get_int("time_dim", 0);
-    int text_dim  = cfg.get_int("text_dim", 0);
-    int n_ff      = cfg.get_int("n_ff", 0);
-    int n_layer   = cfg.get_int("n_layer", 0);
+    bool has_audio_stream = false;
+    for (const auto& [k, _] : weight_shapes) {
+        if (k.find("audio_attn1.to_q.weight") != std::string::npos ||
+            k.find("audio_to_video_attn") != std::string::npos ||
+            k.find("video_to_audio_attn") != std::string::npos ||
+            k.find("audio_patchify_proj.weight") != std::string::npos) {
+            has_audio_stream = true;
+            break;
+        }
+    }
+    const bool was_ltx2 = (cfg.arch == "ltx2_5" || cfg.arch == "ltx_2_5" ||
+                           cfg.arch == "ltx2"   || cfg.arch == "ltx_2"   ||
+                           cfg.arch == "ltx-2.5" || cfg.arch == "ltx-2");
+    const bool is_ltx2_5 = has_audio_stream || was_ltx2;
+    cfg.arch = is_ltx2_5 ? "ltx2_5" : "ltx_video";
+    cfg.set("arch", cfg.arch);
+
+    int n_embd          = cfg.get_int("n_embd", 0);
+    int patch_in        = cfg.get_int("patch_in_dim", 0);
+    int patch_out       = cfg.get_int("patch_out_dim", 0);
+    int time_dim        = cfg.get_int("time_dim", 0);
+    int text_dim        = cfg.get_int("text_dim", 0);
+    int n_ff            = cfg.get_int("n_ff", 0);
+    int n_layer         = cfg.get_int("n_layer", 0);
+    int audio_embd      = cfg.get_int("audio_embd", 0);
+    int audio_n_ff      = cfg.get_int("audio_n_ff", 0);
+    int audio_patch_in  = cfg.get_int("audio_patch_in_dim", 0);
+    int audio_patch_out = cfg.get_int("audio_patch_out_dim", 0);
+
     if (auto it = weight_shapes.find("patchify_proj.weight");
         it != weight_shapes.end() && it->second.dims.size() == 2) {
         if (patch_in <= 0) patch_in = static_cast<int>(it->second.dims[0]);
@@ -894,16 +937,55 @@ void infer_ltx_video_config(const TensorShapeMap& weight_shapes, ModelConfig& cf
     if (auto it = weight_shapes.find("caption_projection.linear_1.weight");
         it != weight_shapes.end() && it->second.dims.size() == 2 && text_dim <= 0) {
         text_dim = static_cast<int>(it->second.dims[0]);
+    } else if (auto it2 = weight_shapes.find("transformer_blocks.0.attn2.to_k.weight");
+               it2 != weight_shapes.end() && it2->second.dims.size() == 2 && text_dim <= 0) {
+        text_dim = static_cast<int>(it2->second.dims[0]);
     }
     if (auto it = weight_shapes.find("transformer_blocks.0.ff.net.0.proj.weight");
         it != weight_shapes.end() && it->second.dims.size() == 2 && n_ff <= 0) {
         n_ff = static_cast<int>(it->second.dims[1]);
         if (n_embd <= 0) n_embd = static_cast<int>(it->second.dims[0]);
     }
+    if (auto it = weight_shapes.find("transformer_blocks.0.attn1.to_q.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2 && n_embd <= 0) {
+        n_embd = static_cast<int>(it->second.dims[0]);
+    }
     if (auto it = weight_shapes.find("proj_out.weight");
         it != weight_shapes.end() && it->second.dims.size() == 2 && patch_out <= 0) {
         patch_out = static_cast<int>(it->second.dims[1]);
     }
+
+    // Audio stream shape inference for LTX-2 / LTX-2.5
+    if (auto it = weight_shapes.find("audio_patchify_proj.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2) {
+        if (audio_patch_in <= 0) audio_patch_in = static_cast<int>(it->second.dims[0]);
+        if (audio_embd <= 0)     audio_embd     = static_cast<int>(it->second.dims[1]);
+    }
+    if (auto it = weight_shapes.find("transformer_blocks.0.audio_attn1.to_q.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2 && audio_embd <= 0) {
+        audio_embd = static_cast<int>(it->second.dims[0]);
+    }
+    if (auto it = weight_shapes.find("transformer_blocks.0.audio_to_video_attn.to_k.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2 && audio_embd <= 0) {
+        audio_embd = static_cast<int>(it->second.dims[0]);
+    }
+    for (const char* ak : {"transformer_blocks.0.audio_ff.net.0.proj.weight",
+                           "transformer_blocks.0.audio_ffn.0.weight",
+                           "transformer_blocks.0.audio_ff.0.weight"}) {
+        if (auto it = weight_shapes.find(ak); it != weight_shapes.end() && it->second.dims.size() == 2 && audio_n_ff <= 0) {
+            audio_n_ff = static_cast<int>(it->second.dims[1]);
+            if (audio_embd <= 0) audio_embd = static_cast<int>(it->second.dims[0]);
+            break;
+        }
+    }
+    if (audio_embd > 0 && audio_n_ff <= 0) {
+        audio_n_ff = 4 * audio_embd;
+    }
+    if (auto it = weight_shapes.find("audio_proj_out.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2 && audio_patch_out <= 0) {
+        audio_patch_out = static_cast<int>(it->second.dims[1]);
+    }
+
     if (n_layer <= 0) {
         int max_l = -1;
         for (const auto& [k, _] : weight_shapes) {
@@ -918,13 +1000,116 @@ void infer_ltx_video_config(const TensorShapeMap& weight_shapes, ModelConfig& cf
     }
     int head_dim = cfg.get_int("head_dim", 0);
     if (head_dim <= 0 && n_embd > 0) {
-        // LTX-Video-2B default: 32 heads x 64 head_dim = 2048
-        for (int cand : {64, 128, 32, 16, 8}) {
-            if (n_embd >= cand && (n_embd % cand) == 0) { head_dim = cand; break; }
+        // LTX-2.5 4096-dim uses 32 heads x 128 head_dim; LTX-Video-2B 2048-dim uses 32 heads x 64 head_dim
+        if (is_ltx2_5 && n_embd >= 4096 && (n_embd % 128) == 0) {
+            head_dim = 128;
+        } else {
+            for (int cand : {64, 128, 32, 16, 8}) {
+                if (n_embd >= cand && (n_embd % cand) == 0) { head_dim = cand; break; }
+            }
         }
         if (head_dim <= 0) head_dim = n_embd;
     }
     const int n_head = (n_embd > 0 && head_dim > 0) ? std::max(1, n_embd / head_dim) : 32;
+    if (n_embd > 0)          cfg.set("n_embd", n_embd);
+    if (n_layer > 0)         cfg.set("n_layer", n_layer);
+    if (head_dim > 0)        cfg.set("head_dim", head_dim);
+    if (n_head > 0)          cfg.set("n_head", n_head);
+    if (n_ff > 0)            cfg.set("n_ff", n_ff);
+    if (patch_in > 0)        cfg.set("patch_in_dim", patch_in);
+    if (patch_out > 0)       cfg.set("patch_out_dim", patch_out);
+    if (time_dim > 0)        cfg.set("time_dim", time_dim);
+    if (text_dim > 0)        cfg.set("text_dim", text_dim);
+    if (has_audio_stream)    cfg.set("has_audio_stream", true);
+    if (audio_embd > 0) {
+        cfg.set("audio_embd", audio_embd);
+        int a_hd = cfg.get_int("audio_head_dim", 0);
+        if (a_hd <= 0) {
+            for (int cand : {64, 128, 32, 16, 8}) {
+                if (audio_embd >= cand && (audio_embd % cand) == 0) { a_hd = cand; break; }
+            }
+            if (a_hd <= 0) a_hd = audio_embd;
+        }
+        cfg.set("audio_head_dim", a_hd);
+        cfg.set("audio_n_head", std::max(1, audio_embd / a_hd));
+    }
+    if (audio_n_ff > 0)      cfg.set("audio_n_ff", audio_n_ff);
+    if (audio_patch_in > 0)  cfg.set("audio_patch_in_dim", audio_patch_in);
+    if (audio_patch_out > 0) cfg.set("audio_patch_out_dim", audio_patch_out);
+    if (!cfg.has("rope_base")) cfg.set("rope_base", 10000.0);
+}
+
+void infer_minimax_h3_config(const TensorShapeMap& weight_shapes, ModelConfig& cfg) {
+    cfg.arch = "minimax_h3";
+    cfg.set("arch", "minimax_h3");
+    int n_embd    = cfg.get_int("n_embd", 0);
+    int patch_in  = cfg.get_int("patch_in_dim", 0);
+    int patch_out = cfg.get_int("patch_out_dim", 0);
+    int time_dim  = cfg.get_int("time_dim", 0);
+    int text_dim  = cfg.get_int("text_dim", 0);
+    int n_ff      = cfg.get_int("n_ff", 0);
+    int n_layer   = cfg.get_int("n_layer", 0);
+
+    for (const char* pk : {"patch_embed.weight", "patch_embedding.weight", "patchify_proj.weight"}) {
+        if (auto it = weight_shapes.find(pk); it != weight_shapes.end() && it->second.dims.size() == 2) {
+            if (patch_in <= 0) patch_in = static_cast<int>(it->second.dims[0]);
+            if (n_embd <= 0)   n_embd   = static_cast<int>(it->second.dims[1]);
+            break;
+        }
+    }
+    for (const char* tk : {"time_embed.0.weight", "time_embedding.0.weight",
+                           "adaln_single.emb.timestep_embedder.linear_1.weight"}) {
+        if (auto it = weight_shapes.find(tk); it != weight_shapes.end() && it->second.dims.size() == 2 && time_dim <= 0) {
+            time_dim = static_cast<int>(it->second.dims[0]);
+            break;
+        }
+    }
+    for (const char* ck : {"context_embedder.weight", "context_proj.weight", "text_embedding.0.weight",
+                           "caption_projection.linear_1.weight", "blocks.0.cross_attn.k.weight",
+                           "blocks.0.attn2.to_k.weight"}) {
+        if (auto it = weight_shapes.find(ck); it != weight_shapes.end() && it->second.dims.size() == 2 && text_dim <= 0) {
+            text_dim = static_cast<int>(it->second.dims[0]);
+            break;
+        }
+    }
+    for (const char* fk : {"blocks.0.ffn_gate.weight", "blocks.0.mlp.gate_proj.weight",
+                           "blocks.0.ffn.gate_proj.weight", "blocks.0.ffn.w1.weight",
+                           "blocks.0.ffn.0.weight", "transformer_blocks.0.ff.net.0.proj.weight"}) {
+        if (auto it = weight_shapes.find(fk); it != weight_shapes.end() && it->second.dims.size() == 2 && n_ff <= 0) {
+            n_ff = static_cast<int>(it->second.dims[1]);
+            if (n_embd <= 0) n_embd = static_cast<int>(it->second.dims[0]);
+            break;
+        }
+    }
+    for (const char* ok : {"proj_out.weight", "head.head.weight", "final_layer.linear.weight"}) {
+        if (auto it = weight_shapes.find(ok); it != weight_shapes.end() && it->second.dims.size() == 2 && patch_out <= 0) {
+            patch_out = static_cast<int>(it->second.dims[1]);
+            break;
+        }
+    }
+    if (n_layer <= 0) {
+        int max_l = -1;
+        for (const auto& [k, _] : weight_shapes) {
+            for (const char* lp : {"blocks.", "transformer_blocks.", "omni_blocks."}) {
+                const size_t lplen = std::strlen(lp);
+                if (k.compare(0, lplen, lp) == 0) {
+                    size_t dot = k.find('.', lplen);
+                    if (dot != std::string::npos) {
+                        max_l = std::max(max_l, std::atoi(k.substr(lplen, dot - lplen).c_str()));
+                    }
+                }
+            }
+        }
+        if (max_l >= 0) n_layer = max_l + 1;
+    }
+    int head_dim = cfg.get_int("head_dim", 0);
+    if (head_dim <= 0 && n_embd > 0) {
+        for (int cand : {128, 64, 32, 16, 8}) {
+            if (n_embd >= cand && (n_embd % cand) == 0) { head_dim = cand; break; }
+        }
+        if (head_dim <= 0) head_dim = n_embd;
+    }
+    const int n_head = (n_embd > 0 && head_dim > 0) ? std::max(1, n_embd / head_dim) : 40;
     if (n_embd > 0)    cfg.set("n_embd", n_embd);
     if (n_layer > 0)   cfg.set("n_layer", n_layer);
     if (head_dim > 0)  cfg.set("head_dim", head_dim);
@@ -934,6 +1119,11 @@ void infer_ltx_video_config(const TensorShapeMap& weight_shapes, ModelConfig& cf
     if (patch_out > 0) cfg.set("patch_out_dim", patch_out);
     if (time_dim > 0)  cfg.set("time_dim", time_dim);
     if (text_dim > 0)  cfg.set("text_dim", text_dim);
+    else if (n_embd > 0) cfg.set("text_dim", n_embd);
+    if (weight_shapes.count("audio_patch_embed.weight") > 0 ||
+        weight_shapes.count("audio_proj_out.weight") > 0) {
+        cfg.set("has_audio_stream", true);
+    }
     if (!cfg.has("rope_base")) cfg.set("rope_base", 10000.0);
 }
 
@@ -1113,29 +1303,48 @@ bool load_gguf_reader(DataReader&                 r,
     out.weight_shapes.clear();
     out.weight_shapes.reserve(entries.size());
 
-    bool is_wan_gguf = (out.cfg.arch == "wan" || out.cfg.arch == "wan2.1" ||
+    bool is_minimax_h3_gguf = (out.cfg.arch == "minimax_h3" || out.cfg.arch == "hailuo_h3" ||
+                               out.cfg.arch == "minimax_video" || out.cfg.arch == "h3_video" ||
+                               out.cfg.arch == "minimax-h3" || out.cfg.arch == "hailuo-h3");
+    bool is_wan_gguf = !is_minimax_h3_gguf &&
+                       (out.cfg.arch == "wan" || out.cfg.arch == "wan2.1" ||
                         out.cfg.arch == "wan21" || out.cfg.arch == "wan_t2v");
-    if (!is_wan_gguf) {
-        bool has_patch = false, has_wan_sa = false;
+    if (!is_minimax_h3_gguf && !is_wan_gguf) {
+        bool has_patch = false, has_wan_sa = false, has_swiglu_or_audio = false;
         for (const auto& e : entries) {
-            if (e.name == "patch_embedding.weight") has_patch = true;
+            if (e.name == "patch_embedding.weight" || e.name == "patch_embed.weight") has_patch = true;
             if (e.name == "blocks.0.self_attn.q.weight") has_wan_sa = true;
+            if (e.name == "blocks.0.ffn_gate.weight" || e.name == "blocks.0.mlp.gate_proj.weight" ||
+                e.name == "audio_patch_embed.weight") {
+                has_swiglu_or_audio = true;
+            }
         }
-        if (has_patch && has_wan_sa) is_wan_gguf = true;
+        if (has_patch && has_wan_sa) {
+            if (has_swiglu_or_audio) is_minimax_h3_gguf = true;
+            else                     is_wan_gguf        = true;
+        }
     }
-    bool is_ltx_gguf = !is_wan_gguf &&
+    bool is_ltx_gguf = !is_minimax_h3_gguf && !is_wan_gguf &&
                        (out.cfg.arch == "ltxv" || out.cfg.arch == "ltx" ||
-                        out.cfg.arch == "ltx_video" || out.cfg.arch == "ltx-video");
-    if (!is_wan_gguf && !is_ltx_gguf) {
+                        out.cfg.arch == "ltx_video" || out.cfg.arch == "ltx-video" ||
+                        out.cfg.arch == "ltx2_5" || out.cfg.arch == "ltx_2_5" ||
+                        out.cfg.arch == "ltx2" || out.cfg.arch == "ltx_2" ||
+                        out.cfg.arch == "ltx-2.5" || out.cfg.arch == "ltx-2");
+    if (!is_minimax_h3_gguf && !is_wan_gguf && !is_ltx_gguf) {
         bool has_ltx_in = false, has_ltx_blk = false;
         for (const auto& e : entries) {
             if (e.name == "patchify_proj.weight" ||
                 e.name == "model.diffusion_model.patchify_proj.weight" ||
+                e.name == "diffusion_model.patchify_proj.weight" ||
+                e.name == "audio_patchify_proj.weight" ||
                 e.name == "proj_in.weight") {
                 has_ltx_in = true;
             }
             if (e.name == "transformer_blocks.0.attn1.to_q.weight" ||
-                e.name == "model.diffusion_model.transformer_blocks.0.attn1.to_q.weight") {
+                e.name == "model.diffusion_model.transformer_blocks.0.attn1.to_q.weight" ||
+                e.name == "diffusion_model.transformer_blocks.0.attn1.to_q.weight" ||
+                e.name == "transformer_blocks.0.audio_attn1.to_q.weight" ||
+                e.name == "model.diffusion_model.transformer_blocks.0.audio_attn1.to_q.weight") {
                 has_ltx_blk = true;
             }
         }
@@ -1165,8 +1374,8 @@ bool load_gguf_reader(DataReader&                 r,
         td.dims  = e.dims;
         td.dtype = dt;
         // Wan2.1 & LTX-Video GGUF normalization (zero dequant/inflation: preserves native Q4_0/Q4_K/Q6_K/Q8_0 payloads!)
-        if (is_wan_gguf) {
-            if (td.name == "patch_embedding.weight" && td.dims.size() >= 3u) {
+        if (is_wan_gguf || is_minimax_h3_gguf) {
+            if ((td.name == "patch_embedding.weight" || td.name == "patch_embed.weight") && td.dims.size() >= 3u) {
                 int64_t in_d = 1;
                 for (size_t d = 0; d + 1 < td.dims.size(); ++d) in_d *= td.dims[d];
                 td.dims = {in_d, td.dims.back()};
@@ -1298,6 +1507,8 @@ bool load_gguf_reader(DataReader&                 r,
         if (!out.cfg.has("rope_base")) out.cfg.set("rope_base", 10000.0);
     } else if (is_ltx_gguf) {
         infer_ltx_video_config(out.weight_shapes, out.cfg);
+    } else if (is_minimax_h3_gguf) {
+        infer_minimax_h3_config(out.weight_shapes, out.cfg);
     }
     return true;
 }
@@ -1491,41 +1702,410 @@ bool save_gguf_memory(const ModelConfig&                  cfg,
 // Format 2: Safetensors Reader & Writer
 // ============================================================================
 bool should_normalize_hf_names(const std::string& arch) {
-    if (arch == "hunyuan_v1_dense" || arch == "qwen3_5" || arch == "qwen4_moe" || arch == "qwen4_moe_text") {
+    if (arch == "hunyuan_v1_dense" || arch == "hunyuan" ||
+        arch == "qwen3_5" || arch == "qwen3_5_text" ||
+        arch == "qwen4_moe" || arch == "qwen4_moe_text" || arch == "qwen4_exp") {
         return false;
     }
-    return arch.empty() || arch == "llama" || arch == "llama2c" || arch == "llama4" ||
-           arch == "mistral" || arch == "ministral" || arch == "qwen2" || arch == "qwen3";
+    static const std::unordered_set<std::string> kHfNormArchs = {
+        "",
+        // Classic & Dense LLMs
+        "llama", "llama2c", "llama4", "mistral", "ministral", "qwen2", "qwen3",
+        "gemma2", "gemma3", "gemma4",
+        "phi", "phi2", "phi3", "phi4",
+        "command-r", "cohere", "cohere2",
+        "chatglm", "glm4", "glm4_0414",
+        "internlm2", "internlm3", "baichuan", "yi",
+        "starcoder2", "granite", "granite_hybrid", "nemotron", "falcon", "stablelm", "orion",
+        "olmo", "olmo2", "olmo3", "exaone", "exaone4", "smollm3",
+        "deepseek2", "deepseek3", "deepseek_v3",
+        // Sparse-MoE, MLA & Hybrid LLMs
+        "deepseek_v3_moe", "deepseek_r1", "deepseek_v3_2", "kimi_k2", "kimi_vl_text",
+        "llama4_moe", "llama4_text", "llama4_maverick", "llama4_scout",
+        "mixtral", "dbrx", "arctic", "olmoe", "phimoe", "qwen2moe", "qwen2_moe", "qwen3_moe", "hunyuan_moe",
+        "glm4_moe", "glm_moe_dsa", "glm4_5", "ernie4_5_moe", "dots1", "bailingmoe2",
+        "minimax", "minimax_text_01", "minimax_m1", "minimax_m2", "qwen3_next",
+        "gpt_oss", "gpt_oss_moe",
+        // VLM Language Backbones
+        "qwen3_vl", "qwen3_vl_text", "qwen2_5_vl", "qwen2_vl", "pixtral", "llava",
+        // LLM-based Neural Codec TTS Backbones
+        "outetts", "llama_tts", "cosyvoice", "cosyvoice2", "spark_tts", "llasa",
+        "orpheus_tts", "fish_speech", "indextts",
+    };
+    return kHfNormArchs.count(arch) > 0;
 }
 
-std::string normalize_hf_tensor_name(const std::string& name) {
-    if (name == "model.embed_tokens.weight") return "token_embd.weight";
-    if (name == "model.norm.weight")         return "output_norm.weight";
-    if (name == "lm_head.weight")            return "output.weight";
-
-    const std::string prefix = "model.layers.";
-    if (name.compare(0, prefix.size(), prefix) == 0) {
-        const size_t dot = name.find('.', prefix.size());
-        if (dot != std::string::npos) {
-            const std::string layer = name.substr(prefix.size(), dot - prefix.size());
-            const std::string rest  = name.substr(dot + 1);
-            const std::string blk   = "blk." + layer + ".";
-            if (rest == "input_layernorm.weight")          return blk + "attn_norm.weight";
-            if (rest == "post_attention_layernorm.weight") return blk + "ffn_norm.weight";
-            if (rest == "self_attn.q_proj.weight")         return blk + "attn_q.weight";
-            if (rest == "self_attn.q_proj.bias")           return blk + "attn_q.bias";
-            if (rest == "self_attn.k_proj.weight")         return blk + "attn_k.weight";
-            if (rest == "self_attn.k_proj.bias")           return blk + "attn_k.bias";
-            if (rest == "self_attn.v_proj.weight")         return blk + "attn_v.weight";
-            if (rest == "self_attn.v_proj.bias")           return blk + "attn_v.bias";
-            if (rest == "self_attn.o_proj.weight")         return blk + "attn_output.weight";
-            if (rest == "self_attn.o_proj.bias")           return blk + "attn_output.bias";
-            if (rest == "self_attn.q_norm.weight")         return blk + "attn_q_norm.weight";
-            if (rest == "self_attn.k_norm.weight")         return blk + "attn_k_norm.weight";
-            if (rest == "mlp.gate_proj.weight")            return blk + "ffn_gate.weight";
-            if (rest == "mlp.up_proj.weight")              return blk + "ffn_up.weight";
-            if (rest == "mlp.down_proj.weight")            return blk + "ffn_down.weight";
+bool parse_hf_llm_layer_prefix(const std::string& name, std::string& out_layer, std::string& out_rest) {
+    static const char* const kPrefixes[] = {
+        "model.layers.",
+        "model.language_model.layers.",
+        "language_model.model.layers.",
+        "language_model.layers.",
+        "transformer.encoder.layers.",
+        "transformer.blocks.",
+        "transformer.h.",
+        "backbone.layers.",
+        "gpt_neox.layers.",
+    };
+    for (const char* pfx : kPrefixes) {
+        const size_t plen = std::strlen(pfx);
+        if (name.size() > plen && name.compare(0, plen, pfx) == 0) {
+            const size_t dot = name.find('.', plen);
+            if (dot != std::string::npos && dot > plen) {
+                bool all_digits = true;
+                for (size_t i = plen; i < dot; ++i) {
+                    if (!std::isdigit(static_cast<unsigned char>(name[i]))) {
+                        all_digits = false;
+                        break;
+                    }
+                }
+                if (all_digits) {
+                    out_layer = name.substr(plen, dot - plen);
+                    out_rest  = name.substr(dot + 1);
+                    return true;
+                }
+            }
         }
+    }
+    return false;
+}
+
+// proj_kind: 0 = ffn_gate_exps, 1 = ffn_up_exps, 2 = ffn_down_exps
+bool parse_hf_expert_2d_entry(const std::string& raw_name,
+                              int&               out_layer,
+                              int&               out_exp_idx,
+                              int&               out_proj_kind) {
+    std::string layer_str, rest;
+    if (!parse_hf_llm_layer_prefix(raw_name, layer_str, rest)) return false;
+
+    static const char* const kExpContainers[] = {
+        "mlp.experts.",
+        "block_sparse_moe.experts.",
+        "feed_forward.experts.",
+        "moe.experts.",
+        "ffn.experts.mlp.",
+        "experts.",
+    };
+    std::string after_exp;
+    bool matched_container = false;
+    for (const char* c : kExpContainers) {
+        const size_t clen = std::strlen(c);
+        if (rest.size() > clen && rest.compare(0, clen, c) == 0) {
+            after_exp = rest.substr(clen);
+            matched_container = true;
+            break;
+        }
+    }
+    if (!matched_container) return false;
+
+    const size_t dot = after_exp.find('.');
+    if (dot == std::string::npos || dot == 0) return false;
+    int exp_val = 0;
+    for (size_t i = 0; i < dot; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(after_exp[i]))) return false;
+        exp_val = exp_val * 10 + (after_exp[i] - '0');
+    }
+    const std::string tail = after_exp.substr(dot + 1);
+    if (tail == "gate_proj.weight" || tail == "w1.weight" || tail == "gate.weight" || tail == "c_fc_0.weight") {
+        out_proj_kind = 0;
+    } else if (tail == "up_proj.weight" || tail == "w3.weight" || tail == "v1.weight" ||
+               tail == "up.weight" || tail == "c_fc_1.weight") {
+        out_proj_kind = 1;
+    } else if (tail == "down_proj.weight" || tail == "w2.weight" || tail == "down.weight" || tail == "c_proj.weight") {
+        out_proj_kind = 2;
+    } else {
+        return false;
+    }
+    out_layer   = std::atoi(layer_str.c_str());
+    out_exp_idx = exp_val;
+    return true;
+}
+
+std::string normalize_hf_tensor_name(const std::string& name,
+                                     const std::string& arch           = "",
+                                     bool               has_input_ln   = true,
+                                     bool               has_pre_ffw_ln = false) {
+    // 1. Top-level token embedding, final norm, and LM head (including VLM language_model.* wrappers)
+    if (name == "model.embed_tokens.weight" ||
+        name == "model.language_model.embed_tokens.weight" ||
+        name == "language_model.model.embed_tokens.weight" ||
+        name == "language_model.embed_tokens.weight" ||
+        name == "model.tok_embeddings.weight" ||
+        name == "transformer.wte.weight" ||
+        name == "transformer.embd.wte.weight" ||
+        name == "transformer.word_embeddings.weight" ||
+        name == "transformer.embedding.word_embeddings.weight" ||
+        name == "backbone.embeddings.weight") {
+        return "token_embd.weight";
+    }
+    if (name == "model.norm.weight" ||
+        name == "model.language_model.norm.weight" ||
+        name == "language_model.model.norm.weight" ||
+        name == "language_model.norm.weight" ||
+        name == "model.final_layernorm.weight" ||
+        name == "transformer.ln_f.weight" ||
+        name == "transformer.norm_f.weight" ||
+        name == "transformer.encoder.final_layernorm.weight" ||
+        name == "backbone.norm_f.weight" ||
+        name == "lm_head.ln.weight") {
+        return "output_norm.weight";
+    }
+    if (name == "model.norm.bias" ||
+        name == "model.language_model.norm.bias" ||
+        name == "language_model.model.norm.bias" ||
+        name == "model.final_layernorm.bias" ||
+        name == "transformer.ln_f.bias" ||
+        name == "transformer.norm_f.bias" ||
+        name == "lm_head.ln.bias") {
+        return "output_norm.bias";
+    }
+    if (name == "lm_head.weight" ||
+        name == "lm_head.linear.weight" ||
+        name == "model.language_model.lm_head.weight" ||
+        name == "language_model.lm_head.weight" ||
+        name == "transformer.output_layer.weight") {
+        return "output.weight";
+    }
+    if (name == "lm_head.bias" ||
+        name == "lm_head.linear.bias" ||
+        name == "language_model.lm_head.bias") {
+        return "output.bias";
+    }
+
+    // 2. Per-layer weights -> blk.{l}.*
+    std::string layer, rest;
+    if (parse_hf_llm_layer_prefix(name, layer, rest)) {
+        const std::string blk = "blk." + layer + ".";
+
+        // Layer norms (disambiguating Gemma 4-norm, GLM-4 4-norm sandwich, OLMo-2 pure post-norm, and standard pre-norm)
+        const bool pure_post_norm = (!has_input_ln && !has_pre_ffw_ln) ||
+                                    arch == "olmo2" || arch == "olmo3";
+        if (rest == "input_layernorm.weight" || rest == "attention_norm.weight" ||
+            rest == "ln_1.weight" || rest == "ln.weight" || rest == "operator_norm.weight" ||
+            rest == "norm_attn_norm.norm_1.weight") {
+            return blk + "attn_norm.weight";
+        }
+        if (rest == "input_layernorm.bias" || rest == "attention_norm.bias" ||
+            rest == "ln_1.bias" || rest == "ln.bias" || rest == "norm_attn_norm.norm_1.bias") {
+            return blk + "attn_norm.bias";
+        }
+        if (rest == "post_self_attn_layernorm.weight") return blk + "attn_post_norm.weight";
+        if (rest == "post_self_attn_layernorm.bias")   return blk + "attn_post_norm.bias";
+        if (rest == "post_attention_layernorm.weight") {
+            if (has_pre_ffw_ln) return blk + "post_attention_norm.weight";
+            if (pure_post_norm) return blk + "attn_post_norm.weight";
+            return blk + "ffn_norm.weight";
+        }
+        if (rest == "post_attention_layernorm.bias") {
+            if (has_pre_ffw_ln) return blk + "post_attention_norm.bias";
+            if (pure_post_norm) return blk + "attn_post_norm.bias";
+            return blk + "ffn_norm.bias";
+        }
+        if (rest == "pre_feedforward_layernorm.weight" || rest == "pre_ff_layernorm.weight" ||
+            rest == "ffn_norm.weight" || rest == "ln_2.weight" ||
+            rest == "norm_attn_norm.norm_2.weight") {
+            return blk + "ffn_norm.weight";
+        }
+        if (rest == "pre_feedforward_layernorm.bias" || rest == "pre_ff_layernorm.bias" ||
+            rest == "ffn_norm.bias" || rest == "ln_2.bias" ||
+            rest == "norm_attn_norm.norm_2.bias") {
+            return blk + "ffn_norm.bias";
+        }
+        if (rest == "post_feedforward_layernorm.weight" || rest == "post_mlp_layernorm.weight") {
+            return blk + (has_pre_ffw_ln ? "post_ffw_norm.weight" : "ffn_post_norm.weight");
+        }
+        if (rest == "post_feedforward_layernorm.bias" || rest == "post_mlp_layernorm.bias") {
+            return blk + (has_pre_ffw_ln ? "post_ffw_norm.bias" : "ffn_post_norm.bias");
+        }
+
+        // Standard & Fused GQA / MHA Attention
+        if (rest == "self_attn.q_proj.weight" || rest == "attention.wq.weight" ||
+            rest == "attn.q_proj.weight" || rest == "attn.attention.q_proj.weight") {
+            return blk + "attn_q.weight";
+        }
+        if (rest == "self_attn.q_proj.bias" || rest == "attention.wq.bias" ||
+            rest == "attn.q_proj.bias" || rest == "attn.attention.q_proj.bias") {
+            return blk + "attn_q.bias";
+        }
+        if (rest == "self_attn.k_proj.weight" || rest == "attention.wk.weight" ||
+            rest == "attn.k_proj.weight" || rest == "attn.attention.k_proj.weight") {
+            return blk + "attn_k.weight";
+        }
+        if (rest == "self_attn.k_proj.bias" || rest == "attention.wk.bias" ||
+            rest == "attn.k_proj.bias" || rest == "attn.attention.k_proj.bias") {
+            return blk + "attn_k.bias";
+        }
+        if (rest == "self_attn.v_proj.weight" || rest == "attention.wv.weight" ||
+            rest == "attn.v_proj.weight" || rest == "attn.attention.v_proj.weight") {
+            return blk + "attn_v.weight";
+        }
+        if (rest == "self_attn.v_proj.bias" || rest == "attention.wv.bias" ||
+            rest == "attn.v_proj.bias" || rest == "attn.attention.v_proj.bias") {
+            return blk + "attn_v.bias";
+        }
+        if (rest == "self_attn.qkv_proj.weight" || rest == "self_attn.W_pack.weight" ||
+            rest == "self_attn.query_key_value.weight" || rest == "self_attention.query_key_value.weight" ||
+            rest == "attention.wqkv.weight" || rest == "attention.query_key_value.weight" ||
+            rest == "attn.c_attn.weight" || rest == "mixer.Wqkv.weight" ||
+            rest == "norm_attn_norm.attn.Wqkv.weight") {
+            return blk + "attn_qkv.weight";
+        }
+        if (rest == "self_attn.qkv_proj.bias" || rest == "self_attn.W_pack.bias" ||
+            rest == "self_attn.query_key_value.bias" || rest == "self_attention.query_key_value.bias" ||
+            rest == "attention.wqkv.bias" || rest == "attention.query_key_value.bias" ||
+            rest == "attn.c_attn.bias" || rest == "mixer.Wqkv.bias") {
+            return blk + "attn_qkv.bias";
+        }
+        if (rest == "self_attn.o_proj.weight" || rest == "self_attn.out_proj.weight" ||
+            rest == "self_attn.dense.weight" || rest == "self_attention.dense.weight" ||
+            rest == "attention.wo.weight" || rest == "attention.o_proj.weight" ||
+            rest == "attention.dense.weight" || rest == "attn.c_proj.weight" ||
+            rest == "attn.out_proj.weight" || rest == "attn.attention.out_proj.weight" ||
+            rest == "mixer.out_proj.weight" || rest == "norm_attn_norm.attn.out_proj.weight") {
+            return blk + "attn_output.weight";
+        }
+        if (rest == "self_attn.o_proj.bias" || rest == "self_attn.out_proj.bias" ||
+            rest == "self_attn.dense.bias" || rest == "self_attention.dense.bias" ||
+            rest == "attention.wo.bias" || rest == "attention.o_proj.bias" ||
+            rest == "attention.dense.bias" || rest == "attn.c_proj.bias" ||
+            rest == "attn.out_proj.bias" || rest == "attn.attention.out_proj.bias" ||
+            rest == "mixer.out_proj.bias" || rest == "norm_attn_norm.attn.out_proj.bias") {
+            return blk + "attn_output.bias";
+        }
+        if (rest == "self_attn.q_norm.weight" || rest == "self_attn.q_layernorm.weight" ||
+            rest == "attn.q_norm.weight" || rest == "attention.q_norm.weight") {
+            return blk + "attn_q_norm.weight";
+        }
+        if (rest == "self_attn.q_norm.bias" || rest == "self_attn.q_layernorm.bias") {
+            return blk + "attn_q_norm.bias";
+        }
+        if (rest == "self_attn.k_norm.weight" || rest == "self_attn.k_layernorm.weight" ||
+            rest == "attn.k_norm.weight" || rest == "attention.k_norm.weight") {
+            return blk + "attn_k_norm.weight";
+        }
+        if (rest == "self_attn.k_norm.bias" || rest == "self_attn.k_layernorm.bias") {
+            return blk + "attn_k_norm.bias";
+        }
+        if (rest == "self_attn.sinks" || rest == "self_attn.sinks.weight") {
+            return blk + "attn_sinks.weight";
+        }
+
+        // DeepSeek-V2 / V3 / R1 / Kimi-K2 Multi-head Latent Attention (MLA)
+        if (rest == "self_attn.q_a_proj.weight")          return blk + "attn_q_a.weight";
+        if (rest == "self_attn.q_a_proj.bias")            return blk + "attn_q_a.bias";
+        if (rest == "self_attn.q_a_layernorm.weight")     return blk + "attn_q_a_norm.weight";
+        if (rest == "self_attn.q_a_layernorm.bias")       return blk + "attn_q_a_norm.bias";
+        if (rest == "self_attn.q_b_proj.weight")          return blk + "attn_q_b.weight";
+        if (rest == "self_attn.q_b_proj.bias")            return blk + "attn_q_b.bias";
+        if (rest == "self_attn.kv_a_proj_with_mqa.weight") return blk + "attn_kv_a_mqa.weight";
+        if (rest == "self_attn.kv_a_proj_with_mqa.bias")   return blk + "attn_kv_a_mqa.bias";
+        if (rest == "self_attn.kv_a_layernorm.weight")    return blk + "attn_kv_a_norm.weight";
+        if (rest == "self_attn.kv_a_layernorm.bias")      return blk + "attn_kv_a_norm.bias";
+        if (rest == "self_attn.kv_b_proj.weight")         return blk + "attn_kv_b.weight";
+        if (rest == "self_attn.kv_b_proj.bias")           return blk + "attn_kv_b.bias";
+        if (rest == "self_attn.k_b_proj.weight")          return blk + "attn_k_b.weight";
+        if (rest == "self_attn.v_b_proj.weight")          return blk + "attn_v_b.weight";
+
+        // Dense FFN (SwiGLU / GeGLU / GELU / fused gate_up_proj)
+        if (rest == "mlp.gate_proj.weight" || rest == "feed_forward.gate_proj.weight" ||
+            rest == "feed_forward.w1.weight" || rest == "mlp.c_fc_0.weight") {
+            return blk + "ffn_gate.weight";
+        }
+        if (rest == "mlp.gate_proj.bias" || rest == "feed_forward.gate_proj.bias" ||
+            rest == "feed_forward.w1.bias") {
+            return blk + "ffn_gate.bias";
+        }
+        if (rest == "mlp.up_proj.weight" || rest == "mlp.gate_up_proj.weight" ||
+            rest == "feed_forward.up_proj.weight" || rest == "feed_forward.w3.weight" ||
+            rest == "mlp.fc1.weight" || rest == "mlp.c_fc.weight" || rest == "mlp.c_fc_1.weight" ||
+            rest == "mlp.dense_h_to_4h.weight") {
+            return blk + "ffn_up.weight";
+        }
+        if (rest == "mlp.up_proj.bias" || rest == "mlp.gate_up_proj.bias" ||
+            rest == "feed_forward.up_proj.bias" || rest == "feed_forward.w3.bias" ||
+            rest == "mlp.fc1.bias" || rest == "mlp.c_fc.bias" || rest == "mlp.dense_h_to_4h.bias") {
+            return blk + "ffn_up.bias";
+        }
+        if (rest == "mlp.down_proj.weight" || rest == "feed_forward.down_proj.weight" ||
+            rest == "feed_forward.w2.weight" || rest == "mlp.fc2.weight" ||
+            rest == "mlp.c_proj.weight" || rest == "mlp.dense_4h_to_h.weight") {
+            return blk + "ffn_down.weight";
+        }
+        if (rest == "mlp.down_proj.bias" || rest == "feed_forward.down_proj.bias" ||
+            rest == "feed_forward.w2.bias" || rest == "mlp.fc2.bias" ||
+            rest == "mlp.c_proj.bias" || rest == "mlp.dense_4h_to_h.bias") {
+            return blk + "ffn_down.bias";
+        }
+
+        // Sparse-MoE Router, Bias, Shared Experts & Pre-packed 3D Experts
+        if (rest == "mlp.gate.weight" || rest == "mlp.router.weight" ||
+            rest == "block_sparse_moe.gate.weight" || rest == "block_sparse_moe.router.weight" ||
+            rest == "block_sparse_moe.router.layer.weight" || rest == "feed_forward.router.weight" ||
+            rest == "feed_forward.router.layer.weight" || rest == "feed_forward.gate.weight" ||
+            rest == "ffn.router.layer.weight" || rest == "moe.gate.weight") {
+            return blk + "ffn_gate_inp.weight";
+        }
+        if (rest == "mlp.gate.bias" || rest == "mlp.router.bias" ||
+            rest == "block_sparse_moe.gate.bias" || rest == "feed_forward.router.bias") {
+            return blk + "ffn_gate_inp.bias";
+        }
+        if (rest == "mlp.gate.e_score_correction_bias" || rest == "mlp.gate.e_score_correction" ||
+            rest == "mlp.e_score_correction" || rest == "block_sparse_moe.e_score_correction" ||
+            rest == "block_sparse_moe.gate.e_score_correction" || rest == "mlp.gate.expert_bias") {
+            return blk + "exp_probs_b.bias";
+        }
+        if (rest == "mlp.shared_expert_gate.weight") return blk + "ffn_gate_inp_shexp.weight";
+        if (rest == "mlp.shared_expert_gate.bias")   return blk + "ffn_gate_inp_shexp.bias";
+
+        if (rest == "mlp.shared_experts.gate_proj.weight" || rest == "mlp.shared_expert.gate_proj.weight" ||
+            rest == "feed_forward.shared_expert.gate_proj.weight" || rest == "mlp.shared_mlp.gate_proj.weight" ||
+            rest == "block_sparse_moe.shared_experts.gate_proj.weight") {
+            return blk + "ffn_gate_shexp.weight";
+        }
+        if (rest == "mlp.shared_experts.up_proj.weight" || rest == "mlp.shared_expert.up_proj.weight" ||
+            rest == "feed_forward.shared_expert.up_proj.weight" || rest == "mlp.shared_mlp.up_proj.weight" ||
+            rest == "block_sparse_moe.shared_experts.up_proj.weight") {
+            return blk + "ffn_up_shexp.weight";
+        }
+        if (rest == "mlp.shared_experts.down_proj.weight" || rest == "mlp.shared_expert.down_proj.weight" ||
+            rest == "feed_forward.shared_expert.down_proj.weight" || rest == "mlp.shared_mlp.down_proj.weight" ||
+            rest == "block_sparse_moe.shared_experts.down_proj.weight") {
+            return blk + "ffn_down_shexp.weight";
+        }
+
+        if (rest == "mlp.experts.gate_up_proj" || rest == "mlp.experts.gate_up_proj.weight" ||
+            rest == "feed_forward.experts.gate_up_proj" || rest == "feed_forward.experts.gate_up_proj.weight" ||
+            rest == "experts.gate_up_proj.weight") {
+            return blk + "ffn_gate_up_exps.weight";
+        }
+        if (rest == "mlp.experts.gate_up_proj_bias" || rest == "mlp.experts.gate_up_proj.bias") {
+            return blk + "ffn_gate_up_exps.bias";
+        }
+        if (rest == "mlp.experts.gate_proj" || rest == "mlp.experts.gate_proj.weight" ||
+            rest == "feed_forward.experts.gate_proj" || rest == "feed_forward.experts.gate_proj.weight") {
+            return blk + "ffn_gate_exps.weight";
+        }
+        if (rest == "mlp.experts.up_proj" || rest == "mlp.experts.up_proj.weight" ||
+            rest == "feed_forward.experts.up_proj" || rest == "feed_forward.experts.up_proj.weight") {
+            return blk + "ffn_up_exps.weight";
+        }
+        if (rest == "mlp.experts.down_proj" || rest == "mlp.experts.down_proj.weight" ||
+            rest == "feed_forward.experts.down_proj" || rest == "feed_forward.experts.down_proj.weight" ||
+            rest == "experts.down_proj.weight") {
+            return blk + "ffn_down_exps.weight";
+        }
+        if (rest == "mlp.experts.down_proj_bias" || rest == "mlp.experts.down_proj.bias") {
+            return blk + "ffn_down_exps.bias";
+        }
+
+        // Fallback per-expert 2D names when split across multi-file shards
+        int l_tmp = -1, e_idx = -1, p_kind = -1;
+        if (parse_hf_expert_2d_entry(name, l_tmp, e_idx, p_kind)) {
+            const char* p_str = (p_kind == 0) ? "ffn_gate." : ((p_kind == 1) ? "ffn_up." : "ffn_down.");
+            return blk + p_str + std::to_string(e_idx) + ".weight";
+        }
+
+        return blk + rest;
     }
     return name;
 }
@@ -1858,6 +2438,21 @@ bool load_safetensors_reader(DataReader&                 r,
             out.cfg.arch = meta["llmoo.arch"].get<std::string>();
             out.cfg.set("arch", out.cfg.arch);
         }
+        if (out.cfg.arch.empty()) {
+            for (const char* mk : {"model_type", "arch", "_class_name"}) {
+                if (meta.contains(mk) && meta[mk].is_string() && !meta[mk].get<std::string>().empty()) {
+                    nlohmann::json mj = nlohmann::json::object();
+                    mj[mk] = meta[mk];
+                    ModelConfig mcfg;
+                    normalize_hf_config(mcfg, mj);
+                    if (!mcfg.arch.empty()) {
+                        out.cfg.arch = mcfg.arch;
+                        out.cfg.set("arch", out.cfg.arch);
+                        break;
+                    }
+                }
+            }
+        }
         if (meta.contains("llmoo.vocab_json") && meta["llmoo.vocab_json"].is_string()) {
             try {
                 vocab_from_json(nlohmann::json::parse(meta["llmoo.vocab_json"].get<std::string>()), out.vocab);
@@ -1905,6 +2500,21 @@ bool load_safetensors_reader(DataReader&                 r,
     }
 
     const bool do_hf_norm = !has_llmoo_meta && should_normalize_hf_names(out.cfg.arch);
+    bool hf_has_input_ln   = false;
+    bool hf_has_pre_ffw_ln = false;
+    if (do_hf_norm) {
+        for (auto it = hdr.begin(); it != hdr.end(); ++it) {
+            if (it.key() == "__metadata__") continue;
+            if (it.key().find(".input_layernorm.") != std::string::npos ||
+                it.key().find(".attention_norm.") != std::string::npos ||
+                it.key().find(".ln_1.") != std::string::npos) {
+                hf_has_input_ln = true;
+            }
+            if (it.key().find(".pre_feedforward_layernorm.") != std::string::npos) {
+                hf_has_pre_ffw_ln = true;
+            }
+        }
+    }
     const uint64_t data_base = 8ULL + header_len;
 
     struct StEntry {
@@ -1962,7 +2572,8 @@ bool load_safetensors_reader(DataReader&                 r,
         }
         StEntry e;
         e.raw_name    = it.key();
-        e.name        = do_hf_norm ? normalize_hf_tensor_name(it.key()) : it.key();
+        e.name        = do_hf_norm ? normalize_hf_tensor_name(it.key(), out.cfg.arch, hf_has_input_ln, hf_has_pre_ffw_ln)
+                                   : it.key();
         e.dtype       = dt;
         e.is_u32      = is_u32;
         e.is_i32      = is_i32;
@@ -1976,26 +2587,62 @@ bool load_safetensors_reader(DataReader&                 r,
         entries.push_back(std::move(e));
     }
 
-    // Detect standalone HuggingFace Whisper, Wan2.1 Video DiT, LTX-Video DiT, and DiT / Sana / PixArt layouts when no llmoo metadata is present
+    // Detect standalone HuggingFace Whisper, MiniMax H3, Wan2.1 Video DiT, LTX-Video / LTX-2.5 DiT, and DiT / Sana / PixArt layouts when no llmoo metadata is present
     const bool is_hf_whisper = !has_llmoo_meta &&
                                raw_name_to_idx.count("model.encoder.conv1.weight") > 0 &&
                                raw_name_to_idx.count("model.encoder.layers.0.self_attn.q_proj.weight") > 0;
-    const bool is_hf_wan = !has_llmoo_meta && !is_hf_whisper &&
+    bool has_dit_swiglu_or_audio = false;
+    bool has_ltx_audio_tensors   = false;
+    if (!has_llmoo_meta && !is_hf_whisper) {
+        for (const auto& e : entries) {
+            if (e.raw_name.find("audio_attn1.to_q.weight") != std::string::npos ||
+                e.raw_name.find("audio_to_video_attn") != std::string::npos ||
+                e.raw_name.find("video_to_audio_attn") != std::string::npos ||
+                e.raw_name.find("audio_patchify_proj.weight") != std::string::npos) {
+                has_ltx_audio_tensors = true;
+            }
+            if (e.raw_name == "blocks.0.ffn_gate.weight" ||
+                e.raw_name == "blocks.0.mlp.gate_proj.weight" ||
+                e.raw_name == "blocks.0.ffn.gate_proj.weight" ||
+                e.raw_name == "blocks.0.ffn.w1.weight" ||
+                e.raw_name == "audio_patch_embed.weight") {
+                has_dit_swiglu_or_audio = true;
+            }
+        }
+    }
+    const bool is_hf_minimax_h3 =
+        !has_llmoo_meta && !is_hf_whisper &&
+        (out.cfg.arch == "minimax_h3" || out.cfg.arch == "hailuo_h3" ||
+         out.cfg.arch == "minimax_video" || out.cfg.arch == "h3_video" ||
+         (out.cfg.arch.empty() && has_dit_swiglu_or_audio &&
+          (raw_name_to_idx.count("patch_embed.weight") > 0 ||
+           raw_name_to_idx.count("patch_embedding.weight") > 0 ||
+           raw_name_to_idx.count("patchify_proj.weight") > 0) &&
+          (raw_name_to_idx.count("blocks.0.cross_attn.q.weight") > 0 ||
+           raw_name_to_idx.count("blocks.0.attn2.to_q.weight") > 0 ||
+           raw_name_to_idx.count("blocks.0.self_attn.q.weight") > 0)));
+    const bool is_hf_wan = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 &&
+                           (out.cfg.arch.empty() || out.cfg.arch == "wan_t2v" || out.cfg.arch == "wan") &&
                            raw_name_to_idx.count("patch_embedding.weight") > 0 &&
                            (raw_name_to_idx.count("blocks.0.self_attn.q.weight") > 0 ||
                             raw_name_to_idx.count("blocks.0.attn1.to_q.weight") > 0);
-    const bool is_hf_ltx = !has_llmoo_meta && !is_hf_whisper && !is_hf_wan &&
-                           ((raw_name_to_idx.count("patchify_proj.weight") > 0 &&
+    const bool is_hf_ltx = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan &&
+                           (out.cfg.arch == "ltx2_5" || out.cfg.arch == "ltx_video" ||
+                            has_ltx_audio_tensors ||
+                            (raw_name_to_idx.count("patchify_proj.weight") > 0 &&
                              raw_name_to_idx.count("transformer_blocks.0.attn1.to_q.weight") > 0) ||
                             (raw_name_to_idx.count("model.diffusion_model.patchify_proj.weight") > 0 &&
                              raw_name_to_idx.count("model.diffusion_model.transformer_blocks.0.attn1.to_q.weight") > 0) ||
+                            (raw_name_to_idx.count("diffusion_model.patchify_proj.weight") > 0 &&
+                             raw_name_to_idx.count("diffusion_model.transformer_blocks.0.attn1.to_q.weight") > 0) ||
                             (raw_name_to_idx.count("proj_in.weight") > 0 &&
                              raw_name_to_idx.count("transformer_blocks.0.attn1.to_q.weight") > 0 &&
                              (raw_name_to_idx.count("caption_projection.linear_1.weight") > 0 ||
                               raw_name_to_idx.count("time_embed.linear.weight") > 0 ||
                               raw_name_to_idx.count("adaln_single.linear.weight") > 0)));
     bool is_hf_dit = false;
-    if (!has_llmoo_meta && !is_hf_whisper && !is_hf_wan && !is_hf_ltx &&
+    if (!has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan && !is_hf_ltx &&
+        (out.cfg.arch.empty() || out.cfg.arch == "image_gen" || out.cfg.arch == "dit") &&
         (raw_name_to_idx.count("patch_embed.proj.weight") > 0 ||
          raw_name_to_idx.count("x_embedder.proj.weight") > 0 ||
          raw_name_to_idx.count("pos_embed.proj.weight") > 0)) {
@@ -2008,24 +2655,26 @@ bool load_safetensors_reader(DataReader&                 r,
         }
     }
 
-    // Detect MLX affine, GPTQ/AWQ, FP8 scale-inv, & Whisper/DiT QKV concat groups
+    // Detect MLX affine, GPTQ/AWQ, Per-Expert 3D MoE Packing, FP8 scale-inv, & Whisper/DiT QKV concat groups
     struct PairedWorkItem {
-        enum class Kind : uint8_t { Plain, MlxAffine, GptqAwq, Fp8Dequant, ConcatQkv, WhisperConv1d, Flatten4D, FlattenNDTo2D, FlattenTo1D };
-        Kind        kind          = Kind::Plain;
-        size_t      w_idx         = 0;
-        size_t      s_idx         = 0;
-        size_t      b_idx         = 0;
-        int         z_idx         = -1; // optional qzeros (GPTQ/AWQ) or weight_scale_inv (FP8)
-        int         g_idx         = -1; // optional g_idx (GPTQ desc_act)
-        int         q_idx         = -1;
-        int         k_idx         = -1;
-        int         v_idx         = -1;
-        std::string out_name;
-        int         bits          = 8;
-        int         group_size    = 64;
-        bool        is_awq        = false;
-        bool        gptq_plus_one = true;
-        uint64_t    sort_off      = 0;
+        enum class Kind : uint8_t { Plain, MlxAffine, GptqAwq, PackExperts3D, Fp8Dequant, ConcatQkv, WhisperConv1d, Flatten4D, FlattenNDTo2D, FlattenTo1D };
+        Kind                kind          = Kind::Plain;
+        size_t              w_idx         = 0;
+        size_t              s_idx         = 0;
+        size_t              b_idx         = 0;
+        int                 z_idx         = -1; // optional qzeros (GPTQ/AWQ) or weight_scale_inv (FP8)
+        int                 g_idx         = -1; // optional g_idx (GPTQ desc_act)
+        int                 q_idx         = -1;
+        int                 k_idx         = -1;
+        int                 v_idx         = -1;
+        std::vector<size_t> exp_indices;        // PackExperts3D: [e_0, ..., e_{E-1}] entry indices
+        std::vector<int>    exp_scale_indices;  // PackExperts3D (optional FP8 scale entry index per expert)
+        std::string         out_name;
+        int                 bits          = 8;
+        int                 group_size    = 64;
+        bool                is_awq        = false;
+        bool                gptq_plus_one = true;
+        uint64_t            sort_off      = 0;
     };
     std::vector<bool> consumed(entries.size(), false);
     std::vector<PairedWorkItem> work;
@@ -2168,12 +2817,88 @@ bool load_safetensors_reader(DataReader&                 r,
             item.s_idx         = sit->second;
             item.z_idx         = has_z ? static_cast<int>(zit->second) : -1;
             item.g_idx         = has_g ? static_cast<int>(git->second) : -1;
-            item.out_name      = do_hf_norm ? normalize_hf_tensor_name(raw_w_name) : raw_w_name;
+            item.out_name      = do_hf_norm
+                                     ? normalize_hf_tensor_name(raw_w_name, out.cfg.arch, hf_has_input_ln, hf_has_pre_ffw_ln)
+                                     : raw_w_name;
             item.bits          = bits;
             item.group_size    = gs;
             item.is_awq        = is_awq;
             item.gptq_plus_one = (!is_awq && !cfg_gptq_v2);
             item.sort_off      = e.begin;
+            work.push_back(std::move(item));
+        }
+    }
+
+    // 1b-2. Pack per-expert 2D HF weights (mlp.experts.{e}.{gate_proj,up_proj,down_proj}.weight,
+    //       block_sparse_moe.experts.{e}.{w1,w3,w2}.weight, etc.) into 3D [n_experts, in, out]
+    //       blk.{l}.ffn_{gate,up,down}_exps.weight!
+    if (do_hf_norm) {
+        std::map<std::pair<int, int>, std::vector<std::pair<int, size_t>>> exp_groups;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (consumed[i]) continue;
+            const auto& e = entries[i];
+            if (e.is_u32 || e.is_i32 || e.st_shape.size() != 2) continue;
+            if (!e.is_fp8_e4m3 && !e.is_fp8_e5m2 &&
+                e.dtype != DType::F32 && e.dtype != DType::F16 && e.dtype != DType::BF16) {
+                continue;
+            }
+            int l_idx = -1, exp_idx = -1, proj_kind = -1;
+            if (parse_hf_expert_2d_entry(e.raw_name, l_idx, exp_idx, proj_kind)) {
+                exp_groups[{l_idx, proj_kind}].push_back({exp_idx, i});
+            }
+        }
+        const int cfg_n_exp = out.cfg.get_int("n_experts", 0);
+        for (auto& [lk, vec] : exp_groups) {
+            if (vec.empty()) continue;
+            std::sort(vec.begin(), vec.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            const int n_exp = static_cast<int>(vec.size());
+            if (cfg_n_exp > 0 && n_exp != cfg_n_exp) continue;
+            bool valid = true;
+            const auto& e0 = entries[vec[0].second];
+            const bool e0_fp8 = (e0.is_fp8_e4m3 || e0.is_fp8_e5m2);
+            if (e0.st_shape[0] <= 0 || e0.st_shape[1] <= 0) continue;
+            for (int k = 0; k < n_exp; ++k) {
+                if (vec[static_cast<size_t>(k)].first != k) { valid = false; break; }
+                const auto& ek = entries[vec[static_cast<size_t>(k)].second];
+                const bool ek_fp8 = (ek.is_fp8_e4m3 || ek.is_fp8_e5m2);
+                if (ek.st_shape != e0.st_shape || ek_fp8 != e0_fp8 ||
+                    (!e0_fp8 && ek.dtype != e0.dtype) ||
+                    (e0_fp8 && ek.is_fp8_e5m2 != e0.is_fp8_e5m2)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) continue;
+
+            PairedWorkItem item;
+            item.kind = PairedWorkItem::Kind::PackExperts3D;
+            item.exp_indices.reserve(static_cast<size_t>(n_exp));
+            if (e0_fp8) item.exp_scale_indices.assign(static_cast<size_t>(n_exp), -1);
+            for (int k = 0; k < n_exp; ++k) {
+                const size_t idx_k = vec[static_cast<size_t>(k)].second;
+                consumed[idx_k] = true;
+                item.exp_indices.push_back(idx_k);
+                if (e0_fp8 && ends_with_str(entries[idx_k].raw_name, ".weight")) {
+                    const std::string base = strip_suffix_str(entries[idx_k].raw_name, ".weight");
+                    for (const char* suf : {".weight_scale_inv", ".weight_scale", ".scale_inv"}) {
+                        auto sit = raw_name_to_idx.find(base + suf);
+                        if (sit != raw_name_to_idx.end() && !consumed[sit->second] &&
+                            !entries[sit->second].is_fp8_e4m3 && !entries[sit->second].is_fp8_e5m2 &&
+                            (entries[sit->second].dtype == DType::F32 ||
+                             entries[sit->second].dtype == DType::F16 ||
+                             entries[sit->second].dtype == DType::BF16)) {
+                            consumed[sit->second] = true;
+                            item.exp_scale_indices[static_cast<size_t>(k)] = static_cast<int>(sit->second);
+                            break;
+                        }
+                    }
+                }
+            }
+            const char* proj_suf = (lk.second == 0) ? "ffn_gate_exps.weight"
+                                 : ((lk.second == 1) ? "ffn_up_exps.weight" : "ffn_down_exps.weight");
+            item.out_name = "blk." + std::to_string(lk.first) + "." + proj_suf;
+            item.sort_off = e0.begin;
             work.push_back(std::move(item));
         }
     }
@@ -2318,6 +3043,17 @@ bool load_safetensors_reader(DataReader&                 r,
             if ((item.out_name == "encoder.conv1.weight" || item.out_name == "encoder.conv2.weight") &&
                 e.st_shape.size() == 3) {
                 item.kind = PairedWorkItem::Kind::WhisperConv1d;
+            }
+        } else if (is_hf_minimax_h3) {
+            item.out_name = e.raw_name;
+            if ((e.raw_name == "patch_embed.weight" || e.raw_name == "patch_embedding.weight" ||
+                 e.raw_name == "patchify_proj.weight" || e.raw_name == "audio_patch_embed.weight") &&
+                e.st_shape.size() >= 3u) {
+                item.kind = PairedWorkItem::Kind::FlattenNDTo2D;
+            } else if ((e.raw_name == "head.modulation" || e.raw_name == "scale_shift_table" ||
+                        ends_with_str(e.raw_name, ".modulation") || ends_with_str(e.raw_name, ".scale_shift_table")) &&
+                       e.st_shape.size() >= 2u) {
+                item.kind = PairedWorkItem::Kind::FlattenTo1D;
             }
         } else if (is_hf_wan) {
             bool flatten_nd = false;
@@ -2541,6 +3277,93 @@ bool load_safetensors_reader(DataReader&                 r,
                             const float sc = read_scalar(sc_raw.data(), src_idx, se.dtype);
                             const float zv = static_cast<float>(unpack_zero(g, o));
                             write_scalar(td.mlx_affine.biases.data(), dst_idx, se.dtype, -sc * zv);
+                        }
+                    }
+                }
+            }
+        } else if (item.kind == PairedWorkItem::Kind::PackExperts3D) {
+            const int64_t n_exp = static_cast<int64_t>(item.exp_indices.size());
+            const auto&   e0    = entries[item.exp_indices[0]];
+            const int64_t out_f = e0.st_shape[0];
+            const int64_t in_f  = e0.st_shape[1];
+            const bool    e0_fp8 = (e0.is_fp8_e4m3 || e0.is_fp8_e5m2);
+            const DType   out_dt = e0_fp8 ? DType::F16 : e0.dtype;
+            const size_t  elem_b = (out_dt == DType::F32) ? 4u : 2u;
+            const size_t  plane_elems = static_cast<size_t>(out_f * in_f);
+
+            // 3D Leading-E shape [n_experts, in, out] (llmoo reversed row-major storage [out, in, n_experts])
+            td.dims             = {n_exp, in_f, out_f};
+            td.dtype            = out_dt;
+            total_storage_bytes = static_cast<size_t>(n_exp) * plane_elems * elem_b;
+
+            if (!metadata_only && total_storage_bytes > 0) {
+                td.bytes.resize(total_storage_bytes);
+                std::vector<uint8_t> exp_raw;
+                for (size_t e_i = 0; e_i < static_cast<size_t>(n_exp); ++e_i) {
+                    const auto& ee = entries[item.exp_indices[e_i]];
+                    if (!read_slice(ee, exp_raw)) return false;
+                    if (e0_fp8) {
+                        if (exp_raw.size() < plane_elems) {
+                            set_err(err, "Truncated FP8 expert payload for '" + ee.raw_name + "'");
+                            return false;
+                        }
+                        std::vector<float> sc_vals(1u, 1.0f);
+                        int64_t sb_out = 1, sb_in = 1, blk_r = out_f, blk_c = in_f;
+                        if (e_i < item.exp_scale_indices.size() && item.exp_scale_indices[e_i] >= 0) {
+                            const auto& se = entries[static_cast<size_t>(item.exp_scale_indices[e_i])];
+                            std::vector<uint8_t> sc_raw;
+                            if (!read_slice(se, sc_raw)) return false;
+                            const int64_t s_nel = std::max<int64_t>(1, dims_numel(se.dims));
+                            if (se.st_shape.size() >= 2) {
+                                sb_out = std::max<int64_t>(1, se.st_shape[0]);
+                                sb_in  = std::max<int64_t>(1, se.st_shape[1]);
+                            } else if (se.st_shape.size() == 1 && se.st_shape[0] > 1) {
+                                if (se.st_shape[0] == out_f) { sb_out = out_f; sb_in = 1; }
+                                else                         { sb_out = 1;     sb_in = se.st_shape[0]; }
+                            }
+                            blk_r = std::max<int64_t>(1, (out_f + sb_out - 1) / sb_out);
+                            blk_c = std::max<int64_t>(1, (in_f  + sb_in  - 1) / sb_in);
+                            sc_vals.resize(static_cast<size_t>(s_nel), 1.0f);
+                            for (int64_t sk = 0; sk < s_nel; ++sk) {
+                                if (se.dtype == DType::F16) {
+                                    sc_vals[static_cast<size_t>(sk)] = fp16_bits_to_f32(read_u16_le(sc_raw.data() + static_cast<size_t>(sk) * 2u));
+                                } else if (se.dtype == DType::BF16) {
+                                    sc_vals[static_cast<size_t>(sk)] = bf16_bits_to_f32(read_u16_le(sc_raw.data() + static_cast<size_t>(sk) * 2u));
+                                } else {
+                                    std::memcpy(&sc_vals[static_cast<size_t>(sk)], sc_raw.data() + static_cast<size_t>(sk) * 4u, 4u);
+                                }
+                            }
+                        }
+                        auto* dst16 = reinterpret_cast<uint16_t*>(td.bytes.data());
+                        for (int64_t r_o = 0; r_o < out_f; ++r_o) {
+                            const int64_t sr = (sb_out <= 1) ? 0 : std::min(sb_out - 1, r_o / blk_r);
+                            for (int64_t c_i = 0; c_i < in_f; ++c_i) {
+                                const size_t p   = static_cast<size_t>(r_o * in_f + c_i);
+                                const int64_t sc = (sb_in <= 1) ? 0 : std::min(sb_in - 1, c_i / blk_c);
+                                const float   sv = sc_vals[std::min(static_cast<size_t>(sr * sb_in + sc), sc_vals.size() - 1u)];
+                                const float   fv = (ee.is_fp8_e5m2 ? fp8_e5m2_to_f32(exp_raw[p]) : fp8_e4m3_to_f32(exp_raw[p])) * sv;
+                                dst16[p * static_cast<size_t>(n_exp) + e_i] = f32_to_fp16_bits(fv);
+                            }
+                        }
+                    } else if (elem_b == 4u) {
+                        if (exp_raw.size() < plane_elems * 4u) {
+                            set_err(err, "Truncated F32 expert payload for '" + ee.raw_name + "'");
+                            return false;
+                        }
+                        const auto* src32 = reinterpret_cast<const uint32_t*>(exp_raw.data());
+                        auto*       dst32 = reinterpret_cast<uint32_t*>(td.bytes.data());
+                        for (size_t p = 0; p < plane_elems; ++p) {
+                            dst32[p * static_cast<size_t>(n_exp) + e_i] = src32[p];
+                        }
+                    } else {
+                        if (exp_raw.size() < plane_elems * 2u) {
+                            set_err(err, "Truncated F16/BF16 expert payload for '" + ee.raw_name + "'");
+                            return false;
+                        }
+                        const auto* src16 = reinterpret_cast<const uint16_t*>(exp_raw.data());
+                        auto*       dst16 = reinterpret_cast<uint16_t*>(td.bytes.data());
+                        for (size_t p = 0; p < plane_elems; ++p) {
+                            dst16[p * static_cast<size_t>(n_exp) + e_i] = src16[p];
                         }
                     }
                 }
@@ -2798,6 +3621,8 @@ bool load_safetensors_reader(DataReader&                 r,
             if (time_dim > 0)  out.cfg.set("time_dim", time_dim);
             if (text_dim > 0)  out.cfg.set("text_dim", text_dim);
             out.cfg.set("rope_base", 10000.0);
+        } else if (is_hf_minimax_h3) {
+            infer_minimax_h3_config(out.weight_shapes, out.cfg);
         } else if (is_hf_ltx) {
             infer_ltx_video_config(out.weight_shapes, out.cfg);
         } else if (is_hf_dit) {
@@ -2926,6 +3751,16 @@ bool load_safetensors_reader(DataReader&                 r,
                     }
                     if (out.cfg.get_int("n_head", 0) <= 0)    out.cfg.set("n_head", std::max(1, q_dim / hd));
                     if (out.cfg.get_int("n_head_kv", 0) <= 0) out.cfg.set("n_head_kv", std::max(1, kv_dim / hd));
+                }
+            }
+            if (out.cfg.get_int("n_experts", 0) <= 0 || out.cfg.get_int("n_ff_exp", 0) <= 0) {
+                for (const auto& [k, sh] : out.weight_shapes) {
+                    if (sh.dims.size() == 3 && ends_with_str(k, ".ffn_gate_exps.weight")) {
+                        if (out.cfg.get_int("n_experts", 0) <= 0) out.cfg.set("n_experts", static_cast<int>(sh.dims[0]));
+                        if (out.cfg.get_int("n_ff_exp", 0) <= 0)  out.cfg.set("n_ff_exp", static_cast<int>(sh.dims[2]));
+                        if (out.cfg.get_int("n_ff", 0) <= 0)      out.cfg.set("n_ff", static_cast<int>(sh.dims[2]));
+                        break;
+                    }
                 }
             }
             if (out.cfg.arch.empty() && out.weight_shapes.count("blk.0.attn_q.weight") > 0) {

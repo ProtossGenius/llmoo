@@ -1,0 +1,254 @@
+#!/usr/bin/env llmoo
+
+@arch("flux", "flux1", "flux_dev", "flux_schnell", "chroma")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd          = cfg.int("n_embd", 3072);
+    let n_head          = cfg.int("n_head", 24);
+    let head_dim        = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim           = n_head * head_dim;
+    let n_ff            = cfg.int("n_ff", 4 * n_embd);
+    let n_double_layers = cfg.int("n_double_layers", cfg.int("n_layer", 19));
+    let n_single_layers = cfg.int("n_single_layers", 38);
+    let patch_in_dim    = cfg.int("patch_in_dim", 64);
+    let patch_out_dim   = cfg.int("patch_out_dim", 64);
+    let time_dim        = cfg.int("time_dim", 256);
+    let vec_dim         = cfg.int("vec_dim", 768);
+    let text_dim        = cfg.int("text_dim", 4096);
+    let rope_base       = cfg.float("rope_base", 10000.0);
+    let grid_h          = cfg.int("grid_h", 0);
+    let grid_w          = cfg.int("grid_w", 0);
+    let rms_eps         = cfg.float("rms_eps", 1e-6);
+
+    // Patchified latent image & T5-XXL caption projections
+    weight img_in("img_in.weight"):                                   f32[patch_in_dim, n_embd];
+    weight img_in_b("img_in.bias"):                                   f32[n_embd] optional init(zeros);
+    weight txt_in("txt_in.weight"):                                   f32[text_dim, n_embd];
+    weight txt_in_b("txt_in.bias"):                                   f32[n_embd] optional init(zeros);
+
+    // Timestep, Classifier-Free Guidance (Flux.1-dev), Pooled CLIP-L, and Chroma distilled guidance MLPs
+    weight time_in_0("time_in.in_layer.weight"):                      f32[time_dim, n_embd];
+    weight time_in_0_b("time_in.in_layer.bias"):                      f32[n_embd] optional init(zeros);
+    weight time_in_2("time_in.out_layer.weight"):                     f32[n_embd, n_embd];
+    weight time_in_2_b("time_in.out_layer.bias"):                     f32[n_embd] optional init(zeros);
+
+    weight guidance_in_0("guidance_in.in_layer.weight"):              f32[time_dim, n_embd] optional;
+    weight guidance_in_0_b("guidance_in.in_layer.bias"):              f32[n_embd] optional init(zeros);
+    weight guidance_in_2("guidance_in.out_layer.weight"):             f32[n_embd, n_embd] optional;
+    weight guidance_in_2_b("guidance_in.out_layer.bias"):             f32[n_embd] optional init(zeros);
+
+    weight vector_in_0("vector_in.in_layer.weight"):                  f32[vec_dim, n_embd] optional;
+    weight vector_in_0_b("vector_in.in_layer.bias"):                  f32[n_embd] optional init(zeros);
+    weight vector_in_2("vector_in.out_layer.weight"):                 f32[n_embd, n_embd] optional;
+    weight vector_in_2_b("vector_in.out_layer.bias"):                 f32[n_embd] optional init(zeros);
+
+    weight chroma_in("distilled_guidance_layer.in_proj.weight"):      f32[time_dim, _] optional;
+    weight chroma_in_b("distilled_guidance_layer.in_proj.bias"):      f32[_] optional;
+    weight chroma_out("distilled_guidance_layer.out_proj.weight"):    f32[_, n_embd] optional;
+    weight chroma_out_b("distilled_guidance_layer.out_proj.bias"):    f32[n_embd] optional;
+
+    // Final AdaLN modulation & velocity unpatchify projection (`final_layer` -> `proj_out`)
+    weight final_mod("final_layer.adaLN_modulation.1.weight"):        f32[n_embd, 2 * n_embd];
+    weight final_mod_b("final_layer.adaLN_modulation.1.bias"):        f32[2 * n_embd] optional init(zeros);
+    weight final_norm("final_layer.norm_final.weight"):               f32[n_embd] optional init(ones);
+    weight final_lin("final_layer.linear.weight"):                    f32[n_embd, patch_out_dim];
+    weight final_lin_b("final_layer.linear.bias"):                    f32[patch_out_dim] optional init(zeros);
+    weight proj_out("proj_out.weight"):                               f32[_, patch_out_dim] optional;
+    weight proj_out_b("proj_out.bias"):                               f32[patch_out_dim] optional;
+
+    // 1. Double-Stream MMDiT Blocks (`double_blocks.{l}.*`)
+    layer double_blocks[n_double_layers]("double_blocks.{l}.") {
+        weight img_mod("img_mod.lin.weight"):                         f32[n_embd, 6 * n_embd];
+        weight img_mod_b("img_mod.lin.bias"):                         f32[6 * n_embd] optional init(zeros);
+        weight img_norm1("img_norm1.weight"):                         f32[n_embd] optional init(ones);
+        weight img_norm2("img_norm2.weight"):                         f32[n_embd] optional init(ones);
+        weight img_qkv("img_attn.qkv.weight"):                        f32[n_embd, 3 * q_dim];
+        weight img_qkv_b("img_attn.qkv.bias"):                        f32[3 * q_dim] optional init(zeros);
+        weight img_q_norm("img_attn.norm.query_norm.scale"):          f32[head_dim] init(ones);
+        weight img_k_norm("img_attn.norm.key_norm.scale"):            f32[head_dim] init(ones);
+        weight img_proj("img_attn.proj.weight"):                      f32[q_dim, n_embd];
+        weight img_proj_b("img_attn.proj.bias"):                      f32[n_embd] optional init(zeros);
+        weight img_mlp_0("img_mlp.0.weight"):                         f32[n_embd, n_ff];
+        weight img_mlp_0_b("img_mlp.0.bias"):                         f32[n_ff] optional init(zeros);
+        weight img_mlp_gate("img_mlp.gate.weight"):                   f32[n_embd, _] optional;
+        weight img_mlp_2("img_mlp.2.weight"):                         f32[n_ff, n_embd];
+        weight img_mlp_2_b("img_mlp.2.bias"):                         f32[n_embd] optional init(zeros);
+
+        weight txt_mod("txt_mod.lin.weight"):                         f32[n_embd, 6 * n_embd];
+        weight txt_mod_b("txt_mod.lin.bias"):                         f32[6 * n_embd] optional init(zeros);
+        weight txt_norm1("txt_norm1.weight"):                         f32[n_embd] optional init(ones);
+        weight txt_norm2("txt_norm2.weight"):                         f32[n_embd] optional init(ones);
+        weight txt_qkv("txt_attn.qkv.weight"):                        f32[n_embd, 3 * q_dim];
+        weight txt_qkv_b("txt_attn.qkv.bias"):                        f32[3 * q_dim] optional init(zeros);
+        weight txt_q_norm("txt_attn.norm.query_norm.scale"):          f32[head_dim] init(ones);
+        weight txt_k_norm("txt_attn.norm.key_norm.scale"):            f32[head_dim] init(ones);
+        weight txt_proj("txt_attn.proj.weight"):                      f32[q_dim, n_embd];
+        weight txt_proj_b("txt_attn.proj.bias"):                      f32[n_embd] optional init(zeros);
+        weight txt_mlp_0("txt_mlp.0.weight"):                         f32[n_embd, n_ff];
+        weight txt_mlp_0_b("txt_mlp.0.bias"):                         f32[n_ff] optional init(zeros);
+        weight txt_mlp_gate("txt_mlp.gate.weight"):                   f32[n_embd, _] optional;
+        weight txt_mlp_2("txt_mlp.2.weight"):                         f32[n_ff, n_embd];
+        weight txt_mlp_2_b("txt_mlp.2.bias"):                         f32[n_embd] optional init(zeros);
+    }
+
+    // 2. Single-Stream Parallel DiT Blocks (`single_blocks.{l}.*`)
+    layer single_blocks[n_single_layers]("single_blocks.{l}.") {
+        weight mod_lin("modulation.lin.weight"):                      f32[n_embd, 3 * n_embd];
+        weight mod_lin_b("modulation.lin.bias"):                      f32[3 * n_embd] optional init(zeros);
+        weight pre_norm("pre_norm.weight"):                           f32[n_embd] optional init(ones);
+        weight linear1("linear1.weight"):                             f32[n_embd, 3 * q_dim + n_ff];
+        weight linear1_b("linear1.bias"):                             f32[3 * q_dim + n_ff] optional init(zeros);
+        weight q_norm("norm.query_norm.scale"):                       f32[head_dim] init(ones);
+        weight k_norm("norm.key_norm.scale"):                         f32[head_dim] init(ones);
+        weight linear2("linear2.weight"):                             f32[q_dim + n_ff, n_embd];
+        weight linear2_b("linear2.bias"):                             f32[n_embd] optional init(zeros);
+    }
+}
+
+fn forward(a: Arch,
+           latents:    f32[B, L, a.patch_in_dim],
+           cond_t:     f32[B, 1, a.time_dim],
+           context:    f32[B, L_txt, a.text_dim],
+           pooled_vec: f32[B, 1, a.vec_dim],
+           guidance:   f32[B, 1, a.time_dim]) -> f32[B, L, a.patch_out_dim] {
+    // Global timestep + guidance + pooled CLIP-L / Chroma vector conditioning
+    let mut vec = cond_t >> linear(a.time_in_0, a.time_in_0_b) >> silu()
+                         >> linear(a.time_in_2, a.time_in_2_b);
+
+    if exists(a.guidance_in_0) && exists(a.guidance_in_2) {
+        let g_emb = guidance >> linear(a.guidance_in_0, a.guidance_in_0_b) >> silu()
+                             >> linear(a.guidance_in_2, a.guidance_in_2_b);
+        vec = vec + g_emb;
+    }
+
+    if exists(a.vector_in_0) && exists(a.vector_in_2) {
+        let v_emb = pooled_vec >> linear(a.vector_in_0, a.vector_in_0_b) >> silu()
+                               >> linear(a.vector_in_2, a.vector_in_2_b);
+        vec = vec + v_emb;
+    }
+
+    if exists(a.chroma_in) && exists(a.chroma_out) {
+        let c_emb = cond_t >> linear(a.chroma_in, a.chroma_in_b) >> silu()
+                           >> linear(a.chroma_out, a.chroma_out_b);
+        vec = vec + c_emb;
+    }
+
+    let vec_act = vec >> silu();
+    let mut img = latents >> linear(a.img_in, a.img_in_b);
+    let mut txt = context >> linear(a.txt_in, a.txt_in_b);
+
+    // Stage 1: Double-Stream MMDiT Blocks (separate image & text streams with joint bidirectional attention)
+    for l in 0..a.n_double_layers {
+        let b = a.double_blocks[l];
+
+        let im          = vec_act >> linear(b.img_mod, b.img_mod_b);
+        let img_shift1  = im >> slice(0, a.n_embd);
+        let img_scale1  = im >> slice(a.n_embd, a.n_embd);
+        let img_gate1   = im >> slice(2 * a.n_embd, a.n_embd);
+        let img_shift2  = im >> slice(3 * a.n_embd, a.n_embd);
+        let img_scale2  = im >> slice(4 * a.n_embd, a.n_embd);
+        let img_gate2   = im >> slice(5 * a.n_embd, a.n_embd);
+
+        let tm          = vec_act >> linear(b.txt_mod, b.txt_mod_b);
+        let txt_shift1  = tm >> slice(0, a.n_embd);
+        let txt_scale1  = tm >> slice(a.n_embd, a.n_embd);
+        let txt_gate1   = tm >> slice(2 * a.n_embd, a.n_embd);
+        let txt_shift2  = tm >> slice(3 * a.n_embd, a.n_embd);
+        let txt_scale2  = tm >> slice(4 * a.n_embd, a.n_embd);
+        let txt_gate2   = tm >> slice(5 * a.n_embd, a.n_embd);
+
+        let h_img = (img >> layernorm(b.img_norm1, eps=1e-6)) * (img_scale1 + 1.0) + img_shift1;
+        let (qi_raw, ki_raw, vi) = h_img >> linear(b.img_qkv, b.img_qkv_b) >> split(3);
+        let qi = qi_raw >> rmsnorm(b.img_q_norm, eps=a.rms_eps, head_dim=a.head_dim)
+                        >> rope_2d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                   in_h=a.grid_h, in_w=a.grid_w);
+        let ki = ki_raw >> rmsnorm(b.img_k_norm, eps=a.rms_eps, head_dim=a.head_dim)
+                        >> rope_2d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                   in_h=a.grid_h, in_w=a.grid_w);
+
+        let h_txt = (txt >> layernorm(b.txt_norm1, eps=1e-6)) * (txt_scale1 + 1.0) + txt_shift1;
+        let (qt_raw, kt_raw, vt) = h_txt >> linear(b.txt_qkv, b.txt_qkv_b) >> split(3);
+        let qt = qt_raw >> rmsnorm(b.txt_q_norm, eps=a.rms_eps, head_dim=a.head_dim);
+        let kt = kt_raw >> rmsnorm(b.txt_k_norm, eps=a.rms_eps, head_dim=a.head_dim);
+
+        // Joint bidirectional attention across concatenated [txt; img] keys and values
+        let k_joint  = kt >> concat(ki, axis=-2);
+        let v_joint  = vt >> concat(vi, axis=-2);
+        let attn_img = qi >> bidir_attention(k_joint, v_joint, n_head=a.n_head, head_dim=a.head_dim)
+                          >> linear(b.img_proj, b.img_proj_b);
+        let attn_txt = qt >> bidir_attention(k_joint, v_joint, n_head=a.n_head, head_dim=a.head_dim)
+                          >> linear(b.txt_proj, b.txt_proj_b);
+
+        img = img + attn_img * img_gate1;
+        txt = txt + attn_txt * txt_gate1;
+
+        // Separate modulated GELU / SwiGLU MLPs for image and text streams
+        let h_img_mlp = (img >> layernorm(b.img_norm2, eps=1e-6)) * (img_scale2 + 1.0) + img_shift2;
+        let img_up    = h_img_mlp >> linear(b.img_mlp_0, b.img_mlp_0_b);
+        let img_act   = exists(b.img_mlp_gate)
+            ? (img_up >> swiglu(h_img_mlp >> linear(b.img_mlp_gate)))
+            : (img_up >> gelu());
+        img = img + (img_act >> linear(b.img_mlp_2, b.img_mlp_2_b)) * img_gate2;
+
+        let h_txt_mlp = (txt >> layernorm(b.txt_norm2, eps=1e-6)) * (txt_scale2 + 1.0) + txt_shift2;
+        let txt_up    = h_txt_mlp >> linear(b.txt_mlp_0, b.txt_mlp_0_b);
+        let txt_act   = exists(b.txt_mlp_gate)
+            ? (txt_up >> swiglu(h_txt_mlp >> linear(b.txt_mlp_gate)))
+            : (txt_up >> gelu());
+        txt = txt + (txt_act >> linear(b.txt_mlp_2, b.txt_mlp_2_b)) * txt_gate2;
+    }
+
+    // Stage 2: Single-Stream Parallel DiT Blocks (shared weights across text & image tokens)
+    for l in 0..a.n_single_layers {
+        let sb      = a.single_blocks[l];
+        let sm      = vec_act >> linear(sb.mod_lin, sb.mod_lin_b);
+        let s_shift = sm >> slice(0, a.n_embd);
+        let s_scale = sm >> slice(a.n_embd, a.n_embd);
+        let s_gate  = sm >> slice(2 * a.n_embd, a.n_embd);
+
+        let h_img = (img >> layernorm(sb.pre_norm, eps=1e-6)) * (s_scale + 1.0) + s_shift;
+        let p_img = h_img >> linear(sb.linear1, sb.linear1_b);
+        let qi_s  = (p_img >> slice(0, a.q_dim))
+                        >> rmsnorm(sb.q_norm, eps=a.rms_eps, head_dim=a.head_dim)
+                        >> rope_2d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                   in_h=a.grid_h, in_w=a.grid_w);
+        let ki_s  = (p_img >> slice(a.q_dim, a.q_dim))
+                        >> rmsnorm(sb.k_norm, eps=a.rms_eps, head_dim=a.head_dim)
+                        >> rope_2d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                   in_h=a.grid_h, in_w=a.grid_w);
+        let vi_s  = p_img >> slice(2 * a.q_dim, a.q_dim);
+        let mi_s  = (p_img >> slice(3 * a.q_dim, a.n_ff)) >> gelu();
+
+        let h_txt = (txt >> layernorm(sb.pre_norm, eps=1e-6)) * (s_scale + 1.0) + s_shift;
+        let p_txt = h_txt >> linear(sb.linear1, sb.linear1_b);
+        let qt_s  = (p_txt >> slice(0, a.q_dim))
+                        >> rmsnorm(sb.q_norm, eps=a.rms_eps, head_dim=a.head_dim);
+        let kt_s  = (p_txt >> slice(a.q_dim, a.q_dim))
+                        >> rmsnorm(sb.k_norm, eps=a.rms_eps, head_dim=a.head_dim);
+        let vt_s  = p_txt >> slice(2 * a.q_dim, a.q_dim);
+        let mt_s  = (p_txt >> slice(3 * a.q_dim, a.n_ff)) >> gelu();
+
+        let k_all = kt_s >> concat(ki_s, axis=-2);
+        let v_all = vt_s >> concat(vi_s, axis=-2);
+
+        let ai_s  = qi_s >> bidir_attention(k_all, v_all, n_head=a.n_head, head_dim=a.head_dim);
+        let at_s  = qt_s >> bidir_attention(k_all, v_all, n_head=a.n_head, head_dim=a.head_dim);
+
+        let out_i = (ai_s >> concat(mi_s, axis=-1)) >> linear(sb.linear2, sb.linear2_b);
+        let out_t = (at_s >> concat(mt_s, axis=-1)) >> linear(sb.linear2, sb.linear2_b);
+
+        img = img + out_i * s_gate;
+        txt = txt + out_t * s_gate;
+    }
+
+    // Final AdaLN modulation & velocity unpatchify head
+    let fm         = vec_act >> linear(a.final_mod, a.final_mod_b);
+    let f_shift    = fm >> slice(0, a.n_embd);
+    let f_scale    = fm >> slice(a.n_embd, a.n_embd);
+    let img_normed = (img >> layernorm(a.final_norm, eps=1e-6)) * (f_scale + 1.0) + f_shift;
+
+    if exists(a.proj_out) {
+        return img_normed >> linear(a.proj_out, a.proj_out_b);
+    }
+    return img_normed >> linear(a.final_lin, a.final_lin_b);
+}
