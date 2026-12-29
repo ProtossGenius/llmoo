@@ -710,7 +710,7 @@ inline void normalize_hf_config(ModelConfig& cfg, const nlohmann::json& root, in
             return "lumina2";
         }
         if (t == "sana" || t == "sanatransformer2dmodel") return "sana";
-        if (t == "pixart" || t == "pixart_sigma" || t == "pixarttransformer2dmodel") return "pixart";
+        if (t == "pixart" || t == "pixart_sigma" || t == "pixarttransformer2dmodel") return "pixart_sigma";
 
         // 6. Speech ASR & TTS
         if (t == "whisper" || t == "whisperforconditionalgeneration") return "whisper";
