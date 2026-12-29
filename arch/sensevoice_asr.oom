@@ -1,0 +1,127 @@
+#!/usr/bin/env llmoo
+
+@arch("sensevoice", "sensevoice_small", "paraformer", "conformer_asr", "funasr")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd      = cfg.int("n_embd", 512);
+    let n_layer     = cfg.int("n_layer", 50);
+    let n_head      = cfg.int("n_head", 4);
+    let head_dim    = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim       = n_head * head_dim;
+    let n_ff        = cfg.int("n_ff", 2048);
+    let n_vocab     = cfg.int("n_vocab", 25055);
+    let n_mels      = cfg.int("n_mels", 560);
+    let fsmn_kernel = cfg.int("fsmn_kernel", 11);
+    let fsmn_pad    = cfg.int("fsmn_pad", (fsmn_kernel - 1) / 2);
+    let ln_eps      = cfg.float("layer_norm_eps", 1e-5);
+    let use_gelu    = cfg.bool("use_gelu", false);
+
+    // Mel / LFR acoustic frontend projection + optional LayerNorm
+    weight frontend_proj("encoder.embed.out.0.weight"):      f32[n_mels, n_embd];
+    weight frontend_proj_bias("encoder.embed.out.0.bias"):   f32[n_embd] optional init(zeros);
+    weight frontend_ln("encoder.embed.norm.weight"):         f32[n_embd] optional init(ones);
+    weight frontend_ln_bias("encoder.embed.norm.bias"):      f32[n_embd] optional init(zeros);
+
+    // Final encoder LayerNorm + non-autoregressive CTC vocabulary projection [B, L, n_vocab]
+    weight after_norm("encoder.after_norm.weight"):          f32[n_embd] init(ones);
+    weight after_norm_bias("encoder.after_norm.bias"):       f32[n_embd] optional init(zeros);
+    weight ctc_head("ctc.ctc_lo.weight"):                    f32[n_embd, n_vocab];
+    weight ctc_head_bias("ctc.ctc_lo.bias"):                 f32[n_vocab] optional init(zeros);
+
+    // SAN-M / Conformer / Paraformer bidirectional encoder stack with FSMN depthwise conv1d memory
+    layer encoder_blocks[n_layer]("encoder.encoders.{l}.") {
+        weight norm1("norm1.weight"):                        f32[n_embd] init(ones);
+        weight norm1_bias("norm1.bias"):                     f32[n_embd] optional init(zeros);
+        weight attn_qkv("self_attn.linear_q_k_v.weight"):    f32[n_embd, 3 * q_dim];
+        weight attn_qkv_bias("self_attn.linear_q_k_v.bias"): f32[3 * q_dim] optional init(zeros);
+        weight fsmn_block("self_attn.fsmn_block.weight"):    f32[q_dim, fsmn_kernel, q_dim] optional;
+        weight attn_out("self_attn.linear_out.weight"):      f32[q_dim, n_embd];
+        weight attn_out_bias("self_attn.linear_out.bias"):   f32[n_embd] optional init(zeros);
+
+        weight conv_norm("norm_conv.weight"):                f32[n_embd] optional init(ones);
+        weight conv_norm_bias("norm_conv.bias"):             f32[n_embd] optional init(zeros);
+        weight conv_dw("conv_module.depthwise_conv.weight"): f32[n_embd, fsmn_kernel, n_embd] optional;
+        weight conv_dw_bias("conv_module.depthwise_conv.bias"): f32[n_embd] optional init(zeros);
+        weight conv_pw("conv_module.pointwise_conv2.weight"): f32[n_embd, n_embd] optional;
+        weight conv_pw_bias("conv_module.pointwise_conv2.bias"): f32[n_embd] optional init(zeros);
+
+        weight norm2("norm2.weight"):                        f32[n_embd] init(ones);
+        weight norm2_bias("norm2.bias"):                     f32[n_embd] optional init(zeros);
+        weight ffn_w1("feed_forward.w_1.weight"):            f32[n_embd, n_ff];
+        weight ffn_w1_bias("feed_forward.w_1.bias"):         f32[n_ff] optional init(zeros);
+        weight ffn_w2("feed_forward.w_2.weight"):            f32[n_ff, n_embd];
+        weight ffn_w2_bias("feed_forward.w_2.bias"):         f32[n_embd] optional init(zeros);
+    }
+}
+
+fn forward(a: Arch, inputs: f32[B, L, a.n_mels]) -> f32[B, _, a.n_vocab] {
+    let h0 = exists(a.frontend_proj_bias)
+        ? (inputs >> linear(a.frontend_proj, a.frontend_proj_bias))
+        : (inputs >> linear(a.frontend_proj));
+    let mut x: f32[B, _, a.n_embd] = exists(a.frontend_ln)
+        ? (exists(a.frontend_ln_bias)
+            ? (h0 >> layernorm(a.frontend_ln, a.frontend_ln_bias, eps=a.ln_eps))
+            : (h0 >> layernorm(a.frontend_ln, eps=a.ln_eps)))
+        : h0;
+
+    for l in 0..a.n_layer {
+        let b = a.encoder_blocks[l];
+
+        // 1. SAN-M Self-Attention + optional FSMN depthwise conv1d local memory block
+        let h_attn = exists(b.norm1_bias)
+            ? (x >> layernorm(b.norm1, b.norm1_bias, eps=a.ln_eps))
+            : (x >> layernorm(b.norm1, eps=a.ln_eps));
+        let qkv = exists(b.attn_qkv_bias)
+            ? (h_attn >> linear(b.attn_qkv, b.attn_qkv_bias))
+            : (h_attn >> linear(b.attn_qkv));
+        let (q, k, v) = qkv >> split(3);
+
+        let attn_ctx = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim);
+        let sanm_ctx = exists(b.fsmn_block)
+            ? (v >> conv1d(b.fsmn_block, stride=1, padding=a.fsmn_pad, groups=a.q_dim)
+                 >> add(v)
+                 >> add(attn_ctx))
+            : attn_ctx;
+
+        let attn_proj = exists(b.attn_out_bias)
+            ? (sanm_ctx >> linear(b.attn_out, b.attn_out_bias))
+            : (sanm_ctx >> linear(b.attn_out));
+        x = attn_proj >> add(x);
+
+        // 2. Optional Conformer depthwise convolution module (when present in conformer_asr checkpoints)
+        if (exists(b.conv_dw) && exists(b.conv_pw)) {
+            let h_conv = exists(b.conv_norm)
+                ? (exists(b.conv_norm_bias)
+                    ? (x >> layernorm(b.conv_norm, b.conv_norm_bias, eps=a.ln_eps))
+                    : (x >> layernorm(b.conv_norm, eps=a.ln_eps)))
+                : x;
+            let dw = exists(b.conv_dw_bias)
+                ? (h_conv >> conv1d(b.conv_dw, b.conv_dw_bias, stride=1, padding=a.fsmn_pad, groups=a.n_embd))
+                : (h_conv >> conv1d(b.conv_dw, stride=1, padding=a.fsmn_pad, groups=a.n_embd));
+            let pw = exists(b.conv_pw_bias)
+                ? (dw >> silu() >> linear(b.conv_pw, b.conv_pw_bias))
+                : (dw >> silu() >> linear(b.conv_pw));
+            x = pw >> add(x);
+        }
+
+        // 3. Position-wise Feed-Forward Network
+        let h_ffn = exists(b.norm2_bias)
+            ? (x >> layernorm(b.norm2, b.norm2_bias, eps=a.ln_eps))
+            : (x >> layernorm(b.norm2, eps=a.ln_eps));
+        let ffn_1 = exists(b.ffn_w1_bias)
+            ? (h_ffn >> linear(b.ffn_w1, b.ffn_w1_bias))
+            : (h_ffn >> linear(b.ffn_w1));
+        let ffn_act = a.use_gelu ? (ffn_1 >> gelu()) : (ffn_1 >> relu());
+        let ffn_2 = exists(b.ffn_w2_bias)
+            ? (ffn_act >> linear(b.ffn_w2, b.ffn_w2_bias))
+            : (ffn_act >> linear(b.ffn_w2));
+        x = ffn_2 >> add(x);
+    }
+
+    let enc_out = exists(a.after_norm_bias)
+        ? (x >> layernorm(a.after_norm, a.after_norm_bias, eps=a.ln_eps))
+        : (x >> layernorm(a.after_norm, eps=a.ln_eps));
+    return exists(a.ctc_head_bias)
+        ? (enc_out >> linear(a.ctc_head, a.ctc_head_bias))
+        : (enc_out >> linear(a.ctc_head));
+}

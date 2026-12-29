@@ -150,8 +150,18 @@ private:
 };
 
 // ============================================================================
-// High-Level llmoo-Powered OuteTTS-0.3-500M + WavTokenizer-75 TTS Pipeline
+// High-Level llmoo-Powered Multi-Family LLM-Codec TTS Pipeline
+// (OuteTTS / CosyVoice2 / Spark-TTS / Llasa / Orpheus-TTS / Fish-Speech)
 // ============================================================================
+enum class LlmTtsFamily : uint8_t {
+    OuteTts = 0, // outetts / llama_tts (WavTokenizer-75 <|0|>..<|4095|>)
+    CosyVoice2,  // cosyvoice2 / cosyvoice (Qwen2.5 + FSQ 6561 speech tokens)
+    SparkTts,    // spark_tts (Qwen2.5 + BiCodec global & semantic tokens)
+    Llasa,       // llasa (Llama-3.2 + X-Codec2 single-layer VQ tokens)
+    OrpheusTts,  // orpheus_tts (Llama-3.2 + 24 kHz SNAC 7-token hierarchical frames)
+    FishSpeech,  // fish_speech / indextts (Qwen3/Llama DualAR + VQGAN/FireflyGAN semantic tokens)
+};
+
 struct TtsSynthesisRequest {
     std::string    text;
     SpeakerProfile speaker;                 // persistent character voice profile
@@ -181,6 +191,7 @@ struct TtsSynthesisStats {
     std::string backend_name;
     bool        used_neural_llm     = false;
     bool        used_neural_vocoder = false;
+    std::string llm_arch;
 };
 
 struct TtsSynthesisResult {
@@ -196,11 +207,15 @@ public:
     OuteTtsPipeline();
     ~OuteTtsPipeline();
 
-    // Load OuteTTS-0.3-500M GGUF onto llmoo compute backend (ROCm / MLX / CUDA / CPU)
+    // Load LLM-Codec TTS GGUF/Safetensors (OuteTTS / CosyVoice2 / Spark-TTS / Llasa / Orpheus-TTS / Fish-Speech)
     bool init_llm(const std::string& gguf_path,
                   int                max_ctx           = 4096,
                   const std::string& preferred_backend = "",
                   std::string*       out_err           = nullptr);
+
+    // Attach an already-initialized llmoo::Model (supports synthetic init_empty & in-memory LLM-TTS models)
+    bool init_llm_from_model(std::unique_ptr<Model> preloaded_model,
+                             std::string*           out_err = nullptr);
 
     // Load WavTokenizer-Large-75-F16.gguf native C++ neural vocoder
     bool init_vocoder(const std::string& wavtokenizer_gguf_path,
@@ -212,9 +227,17 @@ public:
     const std::string& resolved_encoder_plugin_id() const noexcept { return resolved_encoder_plugin_id_; }
     const std::string& resolved_decoder_plugin_id() const noexcept { return resolved_decoder_plugin_id_; }
 
-    bool        is_llm_loaded()     const noexcept { return llm_loaded_; }
-    bool        is_vocoder_loaded() const noexcept { return vocoder_.is_loaded(); }
-    std::string backend_name()      const;
+    bool         is_llm_loaded()     const noexcept { return llm_loaded_; }
+    bool         is_vocoder_loaded() const noexcept { return vocoder_.is_loaded(); }
+    std::string  backend_name()      const;
+    std::string  llm_arch()          const;
+    LlmTtsFamily llm_family()        const noexcept { return family_; }
+
+    // Architecture recognition for OuteTTS & 2025-2026 LLM-Codec TTS foundation models
+    static bool                     is_supported_llm_tts_arch(const std::string& arch) noexcept;
+    static LlmTtsFamily             classify_llm_tts_family(const std::string& arch) noexcept;
+    static const char*              llm_tts_family_name(LlmTtsFamily family) noexcept;
+    static std::vector<std::string> supported_llm_tts_archs();
 
     // Full neural synthesis: Text + SpeakerProfile -> OuteTTS LLM audio tokens -> WavTokenizer -> 24 kHz WAV
     bool synthesize(const TtsSynthesisRequest& req,
@@ -265,19 +288,29 @@ public:
 
 private:
     struct TokenIds {
-        int32_t bos         = -1;
-        int32_t eos         = -1;
-        int32_t text_start  = -1;
-        int32_t text_end    = -1;
-        int32_t audio_start = -1;
-        int32_t audio_end   = -1;
-        int32_t space       = -1;
-        int32_t vc_start    = -1;
-        int32_t vc_end      = -1;
-        int32_t code_base   = -1; // <|0|>
-        int32_t code_count  = 0;  // 4096
-        int32_t time_base   = -1; // <|t_0.00|>
-        int32_t time_count  = 0;  // 1001
+        int32_t bos                    = -1;
+        int32_t eos                    = -1;
+        int32_t text_start             = -1;
+        int32_t text_end               = -1;
+        int32_t audio_start            = -1;
+        int32_t audio_end              = -1;
+        int32_t space                  = -1;
+        int32_t vc_start               = -1;
+        int32_t vc_end                 = -1;
+        int32_t code_base              = -1; // <|0|> / <|s_0|> / <|bicodec_semantic_0|> / <custom_token_10> / <|semantic:0|>
+        int32_t code_count             = 0;  // 4096..65536
+        int32_t time_base              = -1; // <|t_0.00|>
+        int32_t time_count             = 0;  // 1001
+        int32_t global_start           = -1; // Spark-TTS <|start_global_token|>
+        int32_t global_end             = -1; // Spark-TTS <|end_global_token|>
+        int32_t global_code_base       = -1; // Spark-TTS <|bicodec_global_0|>
+        int32_t global_code_count      = 0;  // 4096
+        int32_t turn_end               = -1; // Orpheus <|eot_id|> / <|im_end|>
+        int32_t ai_turn_start          = -1; // Orpheus <custom_token_5>
+        int     snac_subframes         = 1;  // 7 for Orpheus 24 kHz SNAC, 1 otherwise
+        int     subframe_codebook_size = 4096;
+        bool    constrain_speech_tokens = false;
+        bool    has_named_special_tokens = false;
         std::unordered_map<std::string, int32_t> punct;
     };
 
@@ -294,6 +327,7 @@ private:
 
     std::unique_ptr<Model> llm_;
     bool                   llm_loaded_ = false;
+    LlmTtsFamily           family_     = LlmTtsFamily::OuteTts;
     TokenIds               tids_;
     WavTokenizerDecoder    vocoder_;
     std::string            vocoder_path_;

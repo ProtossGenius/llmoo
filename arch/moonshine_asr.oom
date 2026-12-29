@@ -1,0 +1,128 @@
+#!/usr/bin/env llmoo
+
+@arch("moonshine", "parakeet", "wav2vec2", "hubert", "zipformer")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd        = cfg.int("n_embd", 416);
+    let n_layer       = cfg.int("n_layer", 8);
+    let n_head        = cfg.int("n_head", 8);
+    let head_dim      = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim         = n_head * head_dim;
+    let n_ff          = cfg.int("n_ff", 1664);
+    let n_vocab       = cfg.int("n_vocab", 32768);
+    let n_mels        = cfg.int("n_mels", 80);
+    let rope_base     = cfg.float("rope_base", 10000.0);
+    let rotary_factor = cfg.float("rotary_factor", 1.0);
+    let norm_eps      = cfg.float("rms_norm_eps", 1e-5);
+    let use_layernorm = cfg.bool("use_layernorm", true);
+
+    // Multi-stage strided conv1d subsampling frontend (Moonshine / FastConformer / Wav2Vec2)
+    weight stem_conv1("encoder.conv1.weight"):               f32[n_mels, 3, n_embd];
+    weight stem_conv1_bias("encoder.conv1.bias"):            f32[n_embd] optional init(zeros);
+    weight stem_conv2("encoder.conv2.weight"):               f32[n_embd, 3, n_embd];
+    weight stem_conv2_bias("encoder.conv2.bias"):            f32[n_embd] optional init(zeros);
+    weight stem_conv3("encoder.conv3.weight"):               f32[n_embd, 3, n_embd] optional;
+    weight stem_conv3_bias("encoder.conv3.bias"):            f32[n_embd] optional init(zeros);
+    weight stem_norm("encoder.groupnorm.weight"):            f32[n_embd] optional init(ones);
+    weight stem_norm_bias("encoder.groupnorm.bias"):         f32[n_embd] optional init(zeros);
+
+    // Final encoder normalization + CTC / vocabulary projection head
+    weight final_norm("encoder.final_norm.weight"):          f32[n_embd] init(ones);
+    weight final_norm_bias("encoder.final_norm.bias"):       f32[n_embd] optional init(zeros);
+    weight ctc_proj("ctc_head.weight"):                      f32[n_embd, n_vocab];
+    weight ctc_proj_bias("ctc_head.bias"):                   f32[n_vocab] optional init(zeros);
+
+    // RoPE bidirectional encoder blocks with SwiGLU / GELU FFN
+    layer encoder_blocks[n_layer]("encoder.layers.{l}.") {
+        weight attn_norm("input_layernorm.weight"):          f32[n_embd] init(ones);
+        weight attn_norm_bias("input_layernorm.bias"):       f32[n_embd] optional init(zeros);
+        weight attn_q("self_attn.q_proj.weight"):            f32[n_embd, q_dim];
+        weight attn_q_bias("self_attn.q_proj.bias"):         f32[q_dim] optional init(zeros);
+        weight attn_k("self_attn.k_proj.weight"):            f32[n_embd, q_dim];
+        weight attn_k_bias("self_attn.k_proj.bias"):         f32[q_dim] optional init(zeros);
+        weight attn_v("self_attn.v_proj.weight"):            f32[n_embd, q_dim];
+        weight attn_v_bias("self_attn.v_proj.bias"):         f32[q_dim] optional init(zeros);
+        weight attn_out("self_attn.o_proj.weight"):          f32[q_dim, n_embd];
+        weight attn_out_bias("self_attn.o_proj.bias"):       f32[n_embd] optional init(zeros);
+
+        weight ffn_norm("post_attention_layernorm.weight"):  f32[n_embd] init(ones);
+        weight ffn_norm_bias("post_attention_layernorm.bias"): f32[n_embd] optional init(zeros);
+        weight ffn_gate("mlp.gate_proj.weight"):             f32[n_embd, n_ff] optional;
+        weight ffn_gate_bias("mlp.gate_proj.bias"):          f32[n_ff] optional init(zeros);
+        weight ffn_up("mlp.up_proj.weight"):                 f32[n_embd, n_ff];
+        weight ffn_up_bias("mlp.up_proj.bias"):              f32[n_ff] optional init(zeros);
+        weight ffn_down("mlp.down_proj.weight"):             f32[n_ff, n_embd];
+        weight ffn_down_bias("mlp.down_proj.bias"):          f32[n_embd] optional init(zeros);
+    }
+}
+
+fn forward(a: Arch, inputs: f32[B, L, a.n_mels]) -> f32[B, _, a.n_vocab] {
+    let c1 = (exists(a.stem_conv1_bias)
+        ? (inputs >> conv1d(a.stem_conv1, a.stem_conv1_bias, stride=1, padding=1))
+        : (inputs >> conv1d(a.stem_conv1, stride=1, padding=1))) >> tanh();
+    let c2 = (exists(a.stem_conv2_bias)
+        ? (c1 >> conv1d(a.stem_conv2, a.stem_conv2_bias, stride=2, padding=1))
+        : (c1 >> conv1d(a.stem_conv2, stride=2, padding=1))) >> gelu();
+    let c3 = exists(a.stem_conv3)
+        ? ((exists(a.stem_conv3_bias)
+            ? (c2 >> conv1d(a.stem_conv3, a.stem_conv3_bias, stride=2, padding=1))
+            : (c2 >> conv1d(a.stem_conv3, stride=2, padding=1))) >> gelu())
+        : c2;
+
+    let mut x: f32[B, _, a.n_embd] = exists(a.stem_norm)
+        ? (exists(a.stem_norm_bias)
+            ? (c3 >> layernorm(a.stem_norm, a.stem_norm_bias, eps=a.norm_eps))
+            : (c3 >> layernorm(a.stem_norm, eps=a.norm_eps)))
+        : c3;
+
+    for l in 0..a.n_layer {
+        let b = a.encoder_blocks[l];
+
+        let h = (a.use_layernorm || exists(b.attn_norm_bias))
+            ? (exists(b.attn_norm_bias)
+                ? (x >> layernorm(b.attn_norm, b.attn_norm_bias, eps=a.norm_eps))
+                : (x >> layernorm(b.attn_norm, eps=a.norm_eps)))
+            : (x >> rmsnorm(b.attn_norm, eps=a.norm_eps));
+
+        let q_raw = exists(b.attn_q_bias) ? (h >> linear(b.attn_q, b.attn_q_bias)) : (h >> linear(b.attn_q));
+        let k_raw = exists(b.attn_k_bias) ? (h >> linear(b.attn_k, b.attn_k_bias)) : (h >> linear(b.attn_k));
+        let v     = exists(b.attn_v_bias) ? (h >> linear(b.attn_v, b.attn_v_bias)) : (h >> linear(b.attn_v));
+
+        let q = q_raw >> rope_neox(n_head=a.n_head, head_dim=a.head_dim,
+                                   rope_base=a.rope_base, rotary_factor=a.rotary_factor);
+        let k = k_raw >> rope_neox(n_head=a.n_head, head_dim=a.head_dim,
+                                   rope_base=a.rope_base, rotary_factor=a.rotary_factor);
+
+        let attn_ctx = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim);
+        let attn_out = exists(b.attn_out_bias)
+            ? (attn_ctx >> linear(b.attn_out, b.attn_out_bias))
+            : (attn_ctx >> linear(b.attn_out));
+        x = attn_out >> add(x);
+
+        let fh = (a.use_layernorm || exists(b.ffn_norm_bias))
+            ? (exists(b.ffn_norm_bias)
+                ? (x >> layernorm(b.ffn_norm, b.ffn_norm_bias, eps=a.norm_eps))
+                : (x >> layernorm(b.ffn_norm, eps=a.norm_eps)))
+            : (x >> rmsnorm(b.ffn_norm, eps=a.norm_eps));
+
+        let up = exists(b.ffn_up_bias) ? (fh >> linear(b.ffn_up, b.ffn_up_bias)) : (fh >> linear(b.ffn_up));
+        let ffn_act = exists(b.ffn_gate)
+            ? (up >> swiglu(exists(b.ffn_gate_bias)
+                                ? (fh >> linear(b.ffn_gate, b.ffn_gate_bias))
+                                : (fh >> linear(b.ffn_gate))))
+            : (up >> gelu());
+        let ffn_out = exists(b.ffn_down_bias)
+            ? (ffn_act >> linear(b.ffn_down, b.ffn_down_bias))
+            : (ffn_act >> linear(b.ffn_down));
+        x = ffn_out >> add(x);
+    }
+
+    let out_h = (a.use_layernorm || exists(a.final_norm_bias))
+        ? (exists(a.final_norm_bias)
+            ? (x >> layernorm(a.final_norm, a.final_norm_bias, eps=a.norm_eps))
+            : (x >> layernorm(a.final_norm, eps=a.norm_eps)))
+        : (x >> rmsnorm(a.final_norm, eps=a.norm_eps));
+    return exists(a.ctc_proj_bias)
+        ? (out_h >> linear(a.ctc_proj, a.ctc_proj_bias))
+        : (out_h >> linear(a.ctc_proj));
+}

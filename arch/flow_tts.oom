@@ -1,0 +1,180 @@
+#!/usr/bin/env llmoo
+
+@arch("f5_tts", "e2_tts", "dia_tts", "kokoro", "zipvoice")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd          = cfg.int("n_embd", 1024);
+    let n_layer         = cfg.int("n_layer", 22);
+    let n_conv_layers   = cfg.int("n_conv_layers", 4);
+    let n_head          = cfg.int("n_head", 16);
+    let head_dim        = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim           = n_head * head_dim;
+    let n_ff            = cfg.int("n_ff", 2048);
+    let mel_dim         = cfg.int("mel_dim", 100);
+    let cond_mel_dim    = cfg.int("cond_mel_dim", mel_dim);
+    let mel_in_dim      = mel_dim + cond_mel_dim;
+    let text_dim        = cfg.int("text_dim", 512);
+    let text_ff         = cfg.int("text_ff", 2 * text_dim);
+    let time_dim        = cfg.int("time_dim", 256);
+    let input_dim       = mel_in_dim + text_dim + time_dim;
+    let conv_kernel     = cfg.int("conv_kernel", 7);
+    let conv_pad        = cfg.int("conv_pad", (conv_kernel - 1) / 2);
+    let rope_base       = cfg.float("rope_base", 10000.0);
+    let ln_eps          = cfg.float("layer_norm_eps", 1e-6);
+
+    // Mel + ConvNeXt-refined text joint input projections + convolutional position embedding
+    weight mel_proj("input_embed.mel_proj.weight"):            f32[mel_in_dim, n_embd];
+    weight mel_proj_b("input_embed.mel_proj.bias"):            f32[n_embd] optional init(zeros);
+    weight text_proj("input_embed.text_proj.weight"):          f32[text_dim, n_embd];
+    weight text_proj_b("input_embed.text_proj.bias"):          f32[n_embd] optional init(zeros);
+    weight pos_conv("input_embed.conv_pos.weight"):            f32[n_embd, conv_kernel, n_embd];
+    weight pos_conv_b("input_embed.conv_pos.bias"):            f32[n_embd] optional init(zeros);
+
+    // Flow-matching sinusoidal timestep conditioning MLP
+    weight time_mlp_0("time_embed.mlp.0.weight"):              f32[time_dim, n_embd];
+    weight time_mlp_0_b("time_embed.mlp.0.bias"):              f32[n_embd] optional init(zeros);
+    weight time_mlp_2("time_embed.mlp.2.weight"):              f32[n_embd, n_embd];
+    weight time_mlp_2_b("time_embed.mlp.2.bias"):              f32[n_embd] optional init(zeros);
+
+    // Final AdaLN-Zero modulation & mel/latent velocity projection head [B, L, mel_dim]
+    weight norm_out("norm_out.weight"):                        f32[n_embd] init(ones);
+    weight adaln_out("norm_out.linear.weight"):                f32[n_embd, 2 * n_embd];
+    weight adaln_out_b("norm_out.linear.bias"):                f32[2 * n_embd] optional init(zeros);
+    weight proj_out("proj_out.weight"):                        f32[n_embd, mel_dim];
+    weight proj_out_b("proj_out.bias"):                        f32[mel_dim] optional init(zeros);
+
+    // F5-TTS ConvNeXt V2 / depthwise-conv1d text conditioning blocks
+    layer text_blocks[n_conv_layers]("text_blocks.{l}.") {
+        weight dw_conv("dwconv.weight"):                       f32[text_dim, conv_kernel, text_dim];
+        weight dw_conv_b("dwconv.bias"):                       f32[text_dim] optional init(zeros);
+        weight norm("norm.weight"):                            f32[text_dim] init(ones);
+        weight norm_b("norm.bias"):                            f32[text_dim] optional init(zeros);
+        weight pw1("pwconv1.weight"):                          f32[text_dim, text_ff];
+        weight pw1_b("pwconv1.bias"):                          f32[text_ff] optional init(zeros);
+        weight pw2("pwconv2.weight"):                          f32[text_ff, text_dim];
+        weight pw2_b("pwconv2.bias"):                          f32[text_dim] optional init(zeros);
+    }
+
+    // RoPE Bidirectional DiT blocks with AdaLN-Zero timestep modulation
+    layer dit_blocks[n_layer]("transformer_blocks.{l}.") {
+        weight adaln_linear("attn_norm.linear.weight"):        f32[n_embd, 6 * n_embd];
+        weight adaln_linear_b("attn_norm.linear.bias"):        f32[6 * n_embd] optional init(zeros);
+        weight norm1("norm1.weight"):                          f32[n_embd] init(ones);
+
+        weight attn_q("attn.to_q.weight"):                     f32[n_embd, q_dim];
+        weight attn_q_b("attn.to_q.bias"):                     f32[q_dim] optional init(zeros);
+        weight attn_k("attn.to_k.weight"):                     f32[n_embd, q_dim];
+        weight attn_k_b("attn.to_k.bias"):                     f32[q_dim] optional init(zeros);
+        weight attn_v("attn.to_v.weight"):                     f32[n_embd, q_dim];
+        weight attn_v_b("attn.to_v.bias"):                     f32[q_dim] optional init(zeros);
+        weight q_norm("attn.q_norm.weight"):                   f32[head_dim] optional;
+        weight k_norm("attn.k_norm.weight"):                   f32[head_dim] optional;
+        weight attn_out("attn.to_out.0.weight"):               f32[q_dim, n_embd];
+        weight attn_out_b("attn.to_out.0.bias"):               f32[n_embd] optional init(zeros);
+
+        weight norm2("norm2.weight"):                          f32[n_embd] init(ones);
+        weight ff_gate("ff.gate.weight"):                      f32[n_embd, n_ff] optional;
+        weight ff_gate_b("ff.gate.bias"):                      f32[n_ff] optional init(zeros);
+        weight ff_0("ff.net.0.proj.weight"):                   f32[n_embd, n_ff];
+        weight ff_0_b("ff.net.0.proj.bias"):                   f32[n_ff] optional init(zeros);
+        weight ff_2("ff.net.2.weight"):                        f32[n_ff, n_embd];
+        weight ff_2_b("ff.net.2.bias"):                        f32[n_embd] optional init(zeros);
+    }
+}
+
+fn forward(a: Arch, inputs: f32[B, L, a.input_dim]) -> f32[B, _, a.mel_dim] {
+    // Unpack packed [noisy_and_cond_mel | text_cond | timestep_cond] input features
+    let x_mel  = inputs >> slice(0, a.mel_in_dim);
+    let x_txt  = inputs >> slice(a.mel_in_dim, a.text_dim);
+    let cond_t = inputs >> slice(a.mel_in_dim + a.text_dim, a.time_dim);
+
+    // 1. ConvNeXt V2 / depthwise-conv1d temporal text conditioning refinement
+    let mut txt_h: f32[B, _, a.text_dim] = x_txt;
+    for cl in 0..a.n_conv_layers {
+        let tc = a.text_blocks[cl];
+        let dw = exists(tc.dw_conv_b)
+            ? (txt_h >> conv1d(tc.dw_conv, tc.dw_conv_b, stride=1, padding=a.conv_pad, groups=a.text_dim))
+            : (txt_h >> conv1d(tc.dw_conv, stride=1, padding=a.conv_pad, groups=a.text_dim));
+        let ln = exists(tc.norm_b)
+            ? (dw >> layernorm(tc.norm, tc.norm_b, eps=a.ln_eps))
+            : (dw >> layernorm(tc.norm, eps=a.ln_eps));
+        let h1 = (exists(tc.pw1_b) ? (ln >> linear(tc.pw1, tc.pw1_b)) : (ln >> linear(tc.pw1))) >> gelu();
+        let h2 = exists(tc.pw2_b) ? (h1 >> linear(tc.pw2, tc.pw2_b)) : (h1 >> linear(tc.pw2));
+        txt_h = h2 >> add(txt_h);
+    }
+
+    // 2. Joint mel + refined-text projection + convolutional position embedding
+    let mel_emb = exists(a.mel_proj_b)
+        ? (x_mel >> linear(a.mel_proj, a.mel_proj_b))
+        : (x_mel >> linear(a.mel_proj));
+    let txt_emb = exists(a.text_proj_b)
+        ? (txt_h >> linear(a.text_proj, a.text_proj_b))
+        : (txt_h >> linear(a.text_proj));
+    let joint = mel_emb + txt_emb;
+    let pos_c = (exists(a.pos_conv_b)
+        ? (joint >> conv1d(a.pos_conv, a.pos_conv_b, stride=1, padding=a.conv_pad, groups=a.n_embd))
+        : (joint >> conv1d(a.pos_conv, stride=1, padding=a.conv_pad, groups=a.n_embd))) >> silu();
+    let mut x: f32[B, _, a.n_embd] = joint + pos_c;
+
+    // 3. Timestep embedding MLP
+    let t_h   = (exists(a.time_mlp_0_b)
+        ? (cond_t >> linear(a.time_mlp_0, a.time_mlp_0_b))
+        : (cond_t >> linear(a.time_mlp_0))) >> silu();
+    let t_emb = exists(a.time_mlp_2_b)
+        ? (t_h >> linear(a.time_mlp_2, a.time_mlp_2_b))
+        : (t_h >> linear(a.time_mlp_2));
+
+    // 4. AdaLN-Zero + RoPE Bidirectional Flow-Matching DiT Blocks
+    for l in 0..a.n_layer {
+        let b = a.dit_blocks[l];
+        let t_act = t_emb >> silu();
+        let adaln = exists(b.adaln_linear_b)
+            ? (t_act >> linear(b.adaln_linear, b.adaln_linear_b))
+            : (t_act >> linear(b.adaln_linear));
+
+        let shift_msa = adaln >> slice(0, a.n_embd);
+        let scale_msa = adaln >> slice(a.n_embd, a.n_embd);
+        let gate_msa  = adaln >> slice(2 * a.n_embd, a.n_embd);
+        let shift_mlp = adaln >> slice(3 * a.n_embd, a.n_embd);
+        let scale_mlp = adaln >> slice(4 * a.n_embd, a.n_embd);
+        let gate_mlp  = adaln >> slice(5 * a.n_embd, a.n_embd);
+
+        let h_sa = (x >> layernorm(b.norm1, eps=a.ln_eps)) * (scale_msa + 1.0) + shift_msa;
+        let q_raw = exists(b.attn_q_b) ? (h_sa >> linear(b.attn_q, b.attn_q_b)) : (h_sa >> linear(b.attn_q));
+        let k_raw = exists(b.attn_k_b) ? (h_sa >> linear(b.attn_k, b.attn_k_b)) : (h_sa >> linear(b.attn_k));
+        let v_sa  = exists(b.attn_v_b) ? (h_sa >> linear(b.attn_v, b.attn_v_b)) : (h_sa >> linear(b.attn_v));
+
+        let q_n = exists(b.q_norm) ? (q_raw >> rmsnorm(b.q_norm, eps=a.ln_eps, head_dim=a.head_dim)) : q_raw;
+        let k_n = exists(b.k_norm) ? (k_raw >> rmsnorm(b.k_norm, eps=a.ln_eps, head_dim=a.head_dim)) : k_raw;
+
+        let q_sa = q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base);
+        let k_sa = k_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base);
+
+        let attn_ctx = q_sa >> bidir_attention(k_sa, v_sa, n_head=a.n_head, head_dim=a.head_dim);
+        let y_sa = exists(b.attn_out_b)
+            ? (attn_ctx >> linear(b.attn_out, b.attn_out_b))
+            : (attn_ctx >> linear(b.attn_out));
+        x = x + y_sa * gate_msa;
+
+        let h_ff = (x >> layernorm(b.norm2, eps=a.ln_eps)) * (scale_mlp + 1.0) + shift_mlp;
+        let ff_up = exists(b.ff_0_b) ? (h_ff >> linear(b.ff_0, b.ff_0_b)) : (h_ff >> linear(b.ff_0));
+        let ff_act = exists(b.ff_gate)
+            ? (ff_up >> swiglu(exists(b.ff_gate_b)
+                                   ? (h_ff >> linear(b.ff_gate, b.ff_gate_b))
+                                   : (h_ff >> linear(b.ff_gate))))
+            : (ff_up >> gelu());
+        let y_ff = exists(b.ff_2_b) ? (ff_act >> linear(b.ff_2, b.ff_2_b)) : (ff_act >> linear(b.ff_2));
+        x = x + y_ff * gate_mlp;
+    }
+
+    // 5. Final AdaLN modulation + mel/latent flow velocity projection [B, L, mel_dim]
+    let out_mod = exists(a.adaln_out_b)
+        ? ((t_emb >> silu()) >> linear(a.adaln_out, a.adaln_out_b))
+        : ((t_emb >> silu()) >> linear(a.adaln_out));
+    let out_shift = out_mod >> slice(0, a.n_embd);
+    let out_scale = out_mod >> slice(a.n_embd, a.n_embd);
+    let x_out = (x >> layernorm(a.norm_out, eps=a.ln_eps)) * (out_scale + 1.0) + out_shift;
+    return exists(a.proj_out_b)
+        ? (x_out >> linear(a.proj_out, a.proj_out_b))
+        : (x_out >> linear(a.proj_out));
+}

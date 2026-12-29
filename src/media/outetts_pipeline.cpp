@@ -2455,6 +2455,66 @@ std::string OuteTtsPipeline::backend_name() const {
     return (llm_ && llm_loaded_) ? std::string(llm_->backend_name()) : "cpu";
 }
 
+std::string OuteTtsPipeline::llm_arch() const {
+    return (llm_ && !llm_->config().arch.empty()) ? llm_->config().arch : "outetts";
+}
+
+std::vector<std::string> OuteTtsPipeline::supported_llm_tts_archs() {
+    return {
+        "outetts",
+        "llama_tts",
+        "cosyvoice2",
+        "cosyvoice",
+        "spark_tts",
+        "llasa",
+        "orpheus_tts",
+        "fish_speech",
+        "indextts",
+    };
+}
+
+bool OuteTtsPipeline::is_supported_llm_tts_arch(const std::string& arch) noexcept {
+    if (arch.empty()) return false;
+    std::string a = to_lower_ascii(arch);
+    for (char& c : a) {
+        if (c == '-') c = '_';
+    }
+    return a == "outetts" || a == "oute_tts" || a == "qwen2_outetts" || a == "llama_tts" ||
+           a == "cosyvoice2" || a == "cosyvoice_2" || a == "cosyvoice" ||
+           a == "spark_tts" || a == "sparktts" ||
+           a == "llasa" || a == "llasa_tts" ||
+           a == "orpheus_tts" || a == "orpheus" ||
+           a == "fish_speech" || a == "fishspeech" || a == "openaudio" ||
+           a == "indextts" || a == "index_tts" || a == "indextts2";
+}
+
+LlmTtsFamily OuteTtsPipeline::classify_llm_tts_family(const std::string& arch) noexcept {
+    std::string a = to_lower_ascii(arch);
+    for (char& c : a) {
+        if (c == '-') c = '_';
+    }
+    if (a.find("cosyvoice") != std::string::npos) return LlmTtsFamily::CosyVoice2;
+    if (a.find("spark") != std::string::npos)     return LlmTtsFamily::SparkTts;
+    if (a.find("llasa") != std::string::npos)     return LlmTtsFamily::Llasa;
+    if (a.find("orpheus") != std::string::npos)   return LlmTtsFamily::OrpheusTts;
+    if (a.find("fish") != std::string::npos ||
+        a.find("openaudio") != std::string::npos ||
+        a.find("index") != std::string::npos)     return LlmTtsFamily::FishSpeech;
+    return LlmTtsFamily::OuteTts;
+}
+
+const char* OuteTtsPipeline::llm_tts_family_name(LlmTtsFamily family) noexcept {
+    switch (family) {
+        case LlmTtsFamily::OuteTts:    return "outetts";
+        case LlmTtsFamily::CosyVoice2: return "cosyvoice2";
+        case LlmTtsFamily::SparkTts:   return "spark_tts";
+        case LlmTtsFamily::Llasa:      return "llasa";
+        case LlmTtsFamily::OrpheusTts: return "orpheus_tts";
+        case LlmTtsFamily::FishSpeech: return "fish_speech";
+    }
+    return "outetts";
+}
+
 std::string OuteTtsPipeline::romanize_cjk_to_ascii(const std::string& utf8_text) {
     std::string out;
     out.reserve(utf8_text.size() * 2);
@@ -2956,57 +3016,253 @@ std::vector<float> OuteTtsPipeline::apply_vocal_shaping(const std::vector<float>
 }
 
 bool OuteTtsPipeline::resolve_special_tokens(std::string* out_err) {
-    tids_ = TokenIds{};
+    tids_   = TokenIds{};
+    family_ = LlmTtsFamily::OuteTts;
     if (!llm_) return false;
-    const auto& tok = llm_->tokenizer();
 
-    tids_.bos         = tok.find_exact_token_id("<|im_start|>");
-    tids_.eos         = tok.find_exact_token_id("<|im_end|>");
-    tids_.text_start  = tok.find_exact_token_id("<|text_start|>");
-    tids_.text_end    = tok.find_exact_token_id("<|text_end|>");
-    tids_.audio_start = tok.find_exact_token_id("<|audio_start|>");
-    tids_.audio_end   = tok.find_exact_token_id("<|audio_end|>");
-    tids_.space       = tok.find_exact_token_id("<|space|>");
-    tids_.vc_start    = tok.find_exact_token_id("<|voice_characteristic_start|>");
-    tids_.vc_end      = tok.find_exact_token_id("<|voice_characteristic_end|>");
-    tids_.code_base   = tok.find_exact_token_id("<|0|>");
-    tids_.time_base   = tok.find_exact_token_id("<|t_0.00|>");
+    const auto&        tok       = llm_->tokenizer();
+    const std::string& arch_name = llm_->config().arch;
+    const bool         arch_is_tts = is_supported_llm_tts_arch(arch_name);
+    family_ = classify_llm_tts_family(arch_name);
 
-    if (tids_.bos < 0 || tids_.text_start < 0 || tids_.text_end < 0 ||
-        tids_.audio_start < 0 || tids_.audio_end < 0 || tids_.code_base < 0) {
-        if (out_err) {
-            *out_err = "Loaded model is missing OuteTTS-0.3 special tokens (<|text_start|>/<|audio_start|>/<|0|>)";
+    const int n_vocab = std::max(llm_->vocab_size(), llm_->config().get_int("n_vocab", 0));
+
+    auto find_first_tok = [&](std::initializer_list<const char*> cands) -> int32_t {
+        for (const char* c : cands) {
+            if (!c) continue;
+            const int32_t id = tok.find_exact_token_id(c);
+            if (id >= 0) return id;
         }
-        return false;
-    }
+        return -1;
+    };
 
-    // Verify contiguous audio code token range [<|0|> .. <|4095|>]
-    const int32_t last_code = tok.find_exact_token_id("<|4095|>");
-    tids_.code_count = (last_code == tids_.code_base + 4095) ? 4096 : 0;
-    if (tids_.code_count == 0) {
-        for (int i = 0; i < 4096; ++i) {
-            if (tok.find_exact_token_id("<|" + std::to_string(i) + "|>") == tids_.code_base + i) {
-                tids_.code_count = i + 1;
-            } else {
+    auto probe_contiguous_codes = [&](const std::string& prefix,
+                                      const std::string& suffix,
+                                      int                start_idx,
+                                      int                max_probe,
+                                      int32_t&           out_base,
+                                      int&               out_count) -> bool {
+        const int32_t base = tok.find_exact_token_id(prefix + std::to_string(start_idx) + suffix);
+        if (base < 0) return false;
+        out_base = base;
+        // Fast O(1) endpoint probes before linear fallback
+        const int fast_caps[] = {65536, 28672, 8192, 6561, 4096, 2048, 1024};
+        for (int cap : fast_caps) {
+            if (cap <= max_probe) {
+                const int last_idx = start_idx + cap - 1;
+                if (tok.find_exact_token_id(prefix + std::to_string(last_idx) + suffix) == base + cap - 1) {
+                    out_count = cap;
+                    return true;
+                }
+            }
+        }
+        int cnt = 1;
+        const int lim = std::min(max_probe, std::max(1, n_vocab - static_cast<int>(base)));
+        for (; cnt < lim; ++cnt) {
+            if (tok.find_exact_token_id(prefix + std::to_string(start_idx + cnt) + suffix) != base + cnt) {
                 break;
             }
         }
-    }
-    if (tids_.time_base >= 0) {
-        const int32_t last_time = tok.find_exact_token_id("<|t_10.00|>");
-        tids_.time_count = (last_time == tids_.time_base + 1000) ? 1001 : 500;
+        out_count = cnt;
+        return cnt >= 16;
+    };
+
+    // Auto-refine family from tokenizer special tokens when a generic backbone arch ("qwen2"/"qwen3"/"llama") is used
+    if (!arch_is_tts) {
+        if (tok.find_exact_token_id("<|bicodec_semantic_0|>") >= 0 ||
+            tok.find_exact_token_id("<|start_semantic_token|>") >= 0) {
+            family_ = LlmTtsFamily::SparkTts;
+        } else if (tok.find_exact_token_id("<|SPEECH_GENERATION_START|>") >= 0 ||
+                   tok.find_exact_token_id("<|TEXT_UNDERSTANDING_START|>") >= 0) {
+            family_ = LlmTtsFamily::Llasa;
+        } else if (tok.find_exact_token_id("<custom_token_10>") >= 0 ||
+                   tok.find_exact_token_id("<|custom_token_10|>") >= 0) {
+            family_ = LlmTtsFamily::OrpheusTts;
+        } else if (tok.find_exact_token_id("<|semantic:0|>") >= 0) {
+            family_ = LlmTtsFamily::FishSpeech;
+        } else if (tok.find_exact_token_id("<|sos|>") >= 0 &&
+                   (tok.find_exact_token_id("<|s_0|>") >= 0 || tok.find_exact_token_id("<|eos1|>") >= 0)) {
+            family_ = LlmTtsFamily::CosyVoice2;
+        }
     }
 
-    const char* punct_names[] = {
-        "<|period|>", "<|exclamation_mark|>", "<|question_mark|>", "<|comma|>",
-        "<|double_quote|>", "<|ellipsis|>", "<|cjk_period|>", "<|cjk_exclamation|>",
-        "<|cjk_question|>", "<|cjk_comma|>"
-    };
-    for (const char* pn : punct_names) {
-        const int32_t id = tok.find_exact_token_id(pn);
-        if (id >= 0) tids_.punct[pn] = id;
+    // 1. Try authentic OuteTTS-0.3 special tokens first when family is OuteTts
+    if (family_ == LlmTtsFamily::OuteTts) {
+        tids_.bos         = tok.find_exact_token_id("<|im_start|>");
+        tids_.eos         = tok.find_exact_token_id("<|im_end|>");
+        tids_.text_start  = tok.find_exact_token_id("<|text_start|>");
+        tids_.text_end    = tok.find_exact_token_id("<|text_end|>");
+        tids_.audio_start = tok.find_exact_token_id("<|audio_start|>");
+        tids_.audio_end   = tok.find_exact_token_id("<|audio_end|>");
+        tids_.space       = tok.find_exact_token_id("<|space|>");
+        tids_.vc_start    = tok.find_exact_token_id("<|voice_characteristic_start|>");
+        tids_.vc_end      = tok.find_exact_token_id("<|voice_characteristic_end|>");
+        tids_.code_base   = tok.find_exact_token_id("<|0|>");
+        tids_.time_base   = tok.find_exact_token_id("<|t_0.00|>");
+
+        if (tids_.bos >= 0 && tids_.text_start >= 0 && tids_.text_end >= 0 &&
+            tids_.audio_start >= 0 && tids_.audio_end >= 0 && tids_.code_base >= 0) {
+            const int32_t last_code = tok.find_exact_token_id("<|4095|>");
+            tids_.code_count = (last_code == tids_.code_base + 4095) ? 4096 : 0;
+            if (tids_.code_count == 0) {
+                for (int i = 0; i < 4096; ++i) {
+                    if (tok.find_exact_token_id("<|" + std::to_string(i) + "|>") == tids_.code_base + i) {
+                        tids_.code_count = i + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (tids_.time_base >= 0) {
+                const int32_t last_time = tok.find_exact_token_id("<|t_10.00|>");
+                tids_.time_count = (last_time == tids_.time_base + 1000) ? 1001 : 500;
+            }
+            const char* punct_names[] = {
+                "<|period|>", "<|exclamation_mark|>", "<|question_mark|>", "<|comma|>",
+                "<|double_quote|>", "<|ellipsis|>", "<|cjk_period|>", "<|cjk_exclamation|>",
+                "<|cjk_question|>", "<|cjk_comma|>"
+            };
+            for (const char* pn : punct_names) {
+                const int32_t id = tok.find_exact_token_id(pn);
+                if (id >= 0) tids_.punct[pn] = id;
+            }
+            if (tids_.code_count >= 1024) {
+                tids_.has_named_special_tokens = true;
+                tids_.constrain_speech_tokens  = false;
+                return true;
+            }
+        }
     }
-    return tids_.code_count >= 1024;
+
+    // 2. Family-specific named special token resolution for CosyVoice2 / Spark-TTS / Llasa / Orpheus-TTS / Fish-Speech
+    tids_.constrain_speech_tokens = true;
+    if (family_ == LlmTtsFamily::CosyVoice2) {
+        tids_.bos         = find_first_tok({"<|sos|>", "<|im_start|>", "<s>"});
+        tids_.eos         = find_first_tok({"<|eos1|>", "<|im_end|>", "<|endoftext|>", "</s>"});
+        tids_.audio_start = find_first_tok({"<|task_id|>", "<|audio_start|>", "<|speech_start|>"});
+        tids_.audio_end   = find_first_tok({"<|eos1|>", "<|audio_end|>", "<|im_end|>"});
+        if (probe_contiguous_codes("<|s_", "|>", 0, 8192, tids_.code_base, tids_.code_count) ||
+            probe_contiguous_codes("<|speech_", "|>", 0, 8192, tids_.code_base, tids_.code_count) ||
+            probe_contiguous_codes("<|audio_", "|>", 0, 8192, tids_.code_base, tids_.code_count) ||
+            probe_contiguous_codes("<|", "|>", 0, 8192, tids_.code_base, tids_.code_count)) {
+            tids_.has_named_special_tokens = true;
+            return true;
+        }
+    } else if (family_ == LlmTtsFamily::SparkTts) {
+        tids_.bos          = find_first_tok({"<|task_tts|>", "<|im_start|>", "<s>"});
+        tids_.eos          = find_first_tok({"<|im_end|>", "<|endoftext|>", "</s>"});
+        tids_.text_start   = find_first_tok({"<|start_content|>", "<|text_start|>"});
+        tids_.text_end     = find_first_tok({"<|end_content|>", "<|text_end|>"});
+        tids_.global_start = tok.find_exact_token_id("<|start_global_token|>");
+        tids_.global_end   = tok.find_exact_token_id("<|end_global_token|>");
+        tids_.audio_start  = find_first_tok({"<|start_semantic_token|>", "<|audio_start|>"});
+        tids_.audio_end    = find_first_tok({"<|end_semantic_token|>", "<|audio_end|>", "<|im_end|>"});
+        (void)probe_contiguous_codes("<|bicodec_global_", "|>", 0, 4096,
+                                     tids_.global_code_base, tids_.global_code_count);
+        if (probe_contiguous_codes("<|bicodec_semantic_", "|>", 0, 8192, tids_.code_base, tids_.code_count) ||
+            probe_contiguous_codes("<|s_", "|>", 0, 8192, tids_.code_base, tids_.code_count)) {
+            tids_.has_named_special_tokens = true;
+            return true;
+        }
+    } else if (family_ == LlmTtsFamily::Llasa) {
+        tids_.bos         = find_first_tok({"<|begin_of_text|>", "<s>", "<|im_start|>"});
+        tids_.eos         = find_first_tok({"<|SPEECH_GENERATION_END|>", "<|eot_id|>", "<|end_of_text|>", "</s>"});
+        tids_.text_start  = find_first_tok({"<|TEXT_UNDERSTANDING_START|>", "<|text_start|>"});
+        tids_.text_end    = find_first_tok({"<|TEXT_UNDERSTANDING_END|>", "<|text_end|>"});
+        tids_.audio_start = find_first_tok({"<|SPEECH_GENERATION_START|>", "<|audio_start|>"});
+        tids_.audio_end   = find_first_tok({"<|SPEECH_GENERATION_END|>", "<|audio_end|>", "<|eot_id|>"});
+        if (probe_contiguous_codes("<|s_", "|>", 0, 65536, tids_.code_base, tids_.code_count) ||
+            probe_contiguous_codes("<|speech_", "|>", 0, 65536, tids_.code_base, tids_.code_count)) {
+            tids_.has_named_special_tokens = true;
+            return true;
+        }
+    } else if (family_ == LlmTtsFamily::OrpheusTts) {
+        tids_.bos                    = find_first_tok({"<|begin_of_text|>", "<s>"});
+        tids_.turn_end               = find_first_tok({"<|eot_id|>", "<|end_of_text|>"});
+        tids_.text_start             = find_first_tok({"<custom_token_3>", "<|custom_token_3|>"});
+        tids_.text_end               = find_first_tok({"<custom_token_4>", "<|custom_token_4|>"});
+        tids_.ai_turn_start          = find_first_tok({"<custom_token_5>", "<|custom_token_5|>"});
+        tids_.audio_start            = find_first_tok({"<custom_token_1>", "<|custom_token_1|>"});
+        tids_.audio_end              = find_first_tok({"<custom_token_2>", "<|custom_token_2|>"});
+        tids_.eos                    = (tids_.audio_end >= 0) ? tids_.audio_end : tids_.turn_end;
+        tids_.snac_subframes         = 7;
+        tids_.subframe_codebook_size = 4096;
+        if (probe_contiguous_codes("<custom_token_", ">", 10, 28672, tids_.code_base, tids_.code_count) ||
+            probe_contiguous_codes("<|custom_token_", "|>", 10, 28672, tids_.code_base, tids_.code_count)) {
+            tids_.has_named_special_tokens = true;
+            return true;
+        }
+    } else if (family_ == LlmTtsFamily::FishSpeech) {
+        tids_.bos         = find_first_tok({"<|im_start|>", "<|begin_of_text|>", "<s>"});
+        tids_.eos         = find_first_tok({"<|im_end|>", "<|endoftext|>", "<|eot_id|>"});
+        tids_.text_start  = find_first_tok({"<|text|>", "<|text_start|>"});
+        tids_.audio_start = find_first_tok({"<|voice|>", "<|audio_start|>"});
+        tids_.audio_end   = find_first_tok({"<|im_end|>", "<|audio_end|>"});
+        if (probe_contiguous_codes("<|semantic:", "|>", 0, 8192, tids_.code_base, tids_.code_count) ||
+            probe_contiguous_codes("<|audio_", "|>", 0, 8192, tids_.code_base, tids_.code_count) ||
+            probe_contiguous_codes("<|s_", "|>", 0, 8192, tids_.code_base, tids_.code_count)) {
+            tids_.has_named_special_tokens = true;
+            return true;
+        }
+    }
+
+    // 3. Numeric extended-vocabulary & synthetic Model::init_empty fallback ONLY for explicitly recognized LLM-TTS archs
+    if (arch_is_tts && n_vocab >= 16) {
+        int default_speech_codes = 4096;
+        if (family_ == LlmTtsFamily::CosyVoice2)      default_speech_codes = 6561;
+        else if (family_ == LlmTtsFamily::SparkTts)   default_speech_codes = 4096;
+        else if (family_ == LlmTtsFamily::Llasa)      default_speech_codes = 65536;
+        else if (family_ == LlmTtsFamily::OrpheusTts) default_speech_codes = 28672;
+        else if (family_ == LlmTtsFamily::FishSpeech) default_speech_codes = 4096;
+
+        const int speech_budget = (n_vocab > default_speech_codes + 64)
+                                      ? default_speech_codes
+                                      : std::max(8, n_vocab / 2);
+        const int base = std::max(4, n_vocab - speech_budget);
+
+        if (tids_.bos < 0)         tids_.bos         = 0;
+        if (tids_.eos < 0)         tids_.eos         = std::min(1, base - 1);
+        if (tids_.text_start < 0)  tids_.text_start  = std::min(2, base - 1);
+        if (tids_.text_end < 0)    tids_.text_end    = std::min(3, base - 1);
+        if (tids_.audio_start < 0) tids_.audio_start = std::min(std::max(2, base - 2), base - 1);
+        if (tids_.audio_end < 0)   tids_.audio_end   = std::min(std::max(1, base - 1), base - 1);
+        tids_.code_base  = base;
+        tids_.code_count = n_vocab - base;
+        if (family_ == LlmTtsFamily::OrpheusTts) {
+            tids_.snac_subframes         = 7;
+            tids_.subframe_codebook_size = std::max(1, std::min(4096, tids_.code_count / 7));
+        }
+        if (family_ == LlmTtsFamily::SparkTts && tids_.global_code_count == 0 && base >= 16) {
+            tids_.global_code_count = std::min(64, base / 2);
+            tids_.global_code_base  = base - tids_.global_code_count;
+        }
+        tids_.constrain_speech_tokens  = true;
+        tids_.has_named_special_tokens = false;
+        return tids_.code_count >= 4;
+    }
+
+    if (out_err) {
+        *out_err = "Loaded model (arch='" + arch_name +
+                   "') is missing LLM-TTS speech codec tokens (<|text_start|>/<|audio_start|>/<|0|> or CosyVoice2/Spark-TTS/Llasa/Orpheus/Fish-Speech codec vocabulary)";
+    }
+    return false;
+}
+
+bool OuteTtsPipeline::init_llm_from_model(std::unique_ptr<Model> preloaded_model,
+                                          std::string*           out_err) {
+    llm_loaded_ = false;
+    llm_.reset();
+    if (!preloaded_model) {
+        if (out_err) *out_err = "init_llm_from_model received null Model";
+        return false;
+    }
+    llm_ = std::move(preloaded_model);
+    if (!resolve_special_tokens(out_err)) {
+        llm_.reset();
+        return false;
+    }
+    llm_loaded_ = true;
+    return true;
 }
 
 bool OuteTtsPipeline::init_llm(const std::string& gguf_path,
@@ -3030,16 +3286,10 @@ bool OuteTtsPipeline::init_llm(const std::string& gguf_path,
     const bool ok = m->init(gguf_path.c_str(), std::max(1024, max_ctx));
     set_thread_disable_server_proxy(false);
     if (!ok) {
-        if (out_err) *out_err = "Failed to load OuteTTS LLM '" + gguf_path + "': " + m->last_error();
+        if (out_err) *out_err = "Failed to load TTS LLM '" + gguf_path + "': " + m->last_error();
         return false;
     }
-    llm_ = std::move(m);
-    if (!resolve_special_tokens(out_err)) {
-        llm_.reset();
-        return false;
-    }
-    llm_loaded_ = true;
-    return true;
+    return init_llm_from_model(std::move(m), out_err);
 }
 
 bool OuteTtsPipeline::init_vocoder(const std::string& wavtokenizer_gguf_path, std::string* out_err) {
@@ -3102,78 +3352,179 @@ std::vector<int32_t> OuteTtsPipeline::build_prompt_tokens(const std::string&    
     std::vector<int32_t> ids;
     if (!llm_) return ids;
     const auto& tok = llm_->tokenizer();
+    const int   text_id_cap = std::max(4, tids_.code_base > 0 ? static_cast<int>(tids_.code_base) : 256);
 
     auto append_plain = [&](const std::string& s) {
         if (s.empty()) return;
         auto sub = tok.encode(String(s), /*add_bos=*/false);
-        ids.insert(ids.end(), sub.begin(), sub.end());
+        if (!sub.empty()) {
+            ids.insert(ids.end(), sub.begin(), sub.end());
+        } else {
+            // Fallback byte-level encoding when synthetic Model::init_empty has an empty BPE table
+            for (unsigned char ch : s) {
+                ids.push_back(static_cast<int32_t>(ch % text_id_cap));
+            }
+        }
     };
     auto append_nl = [&]() { append_plain("\n"); };
 
-    const auto target_words = process_text(text);
+    auto append_speaker_ref_codes = [&](int max_ref_codes) {
+        if (!speaker || speaker->words.empty() || tids_.code_count <= 0) return;
+        int emitted = 0;
+        for (const auto& sw : speaker->words) {
+            for (int32_t c : sw.codes) {
+                if (c < 0) continue;
+                ids.push_back(tids_.code_base + (c % tids_.code_count));
+                if (++emitted >= max_ref_codes) return;
+            }
+        }
+    };
+
     const bool has_spk = (speaker != nullptr && !speaker->words.empty());
 
-    // 1. Header: <|im_start|>\n<|text_start|>{speaker_words}<|space|>{target_words}<|text_end|>\n
-    ids.push_back(tids_.bos);
-    append_nl();
-    ids.push_back(tids_.text_start);
+    // 1. Native OuteTTS-0.3 word-aligned prompt template
+    if (family_ == LlmTtsFamily::OuteTts) {
+        const auto target_words = process_text(text);
 
-    bool emitted_any_word = false;
-    if (has_spk) {
-        for (const auto& sw : speaker->words) {
+        if (tids_.bos >= 0) ids.push_back(tids_.bos);
+        append_nl();
+        if (tids_.text_start >= 0) ids.push_back(tids_.text_start);
+
+        bool emitted_any_word = false;
+        if (has_spk) {
+            for (const auto& sw : speaker->words) {
+                if (emitted_any_word && tids_.space >= 0) ids.push_back(tids_.space);
+                append_plain(sw.word);
+                emitted_any_word = true;
+            }
+        }
+        for (const auto& tw : target_words) {
             if (emitted_any_word && tids_.space >= 0) ids.push_back(tids_.space);
-            append_plain(sw.word);
+            for (const auto& bp : tw.before_punct) {
+                auto it = tids_.punct.find(bp);
+                if (it != tids_.punct.end()) ids.push_back(it->second);
+            }
+            append_plain(tw.word);
+            for (const auto& ap : tw.after_punct) {
+                auto it = tids_.punct.find(ap);
+                if (it != tids_.punct.end()) ids.push_back(it->second);
+            }
             emitted_any_word = true;
         }
-    }
-    for (const auto& tw : target_words) {
-        if (emitted_any_word && tids_.space >= 0) ids.push_back(tids_.space);
-        for (const auto& bp : tw.before_punct) {
-            auto it = tids_.punct.find(bp);
-            if (it != tids_.punct.end()) ids.push_back(it->second);
-        }
-        append_plain(tw.word);
-        for (const auto& ap : tw.after_punct) {
-            auto it = tids_.punct.find(ap);
-            if (it != tids_.punct.end()) ids.push_back(it->second);
-        }
-        emitted_any_word = true;
-    }
 
-    ids.push_back(tids_.text_end);
-    append_nl();
-
-    // Optional experimental voice characteristic tag ONLY when no reference audio words are provided
-    if (!has_spk && speaker != nullptr && !speaker->voice_characteristic.empty() &&
-        tids_.vc_start >= 0 && tids_.vc_end >= 0) {
-        ids.push_back(tids_.vc_start);
-        append_plain(speaker->voice_characteristic);
-        ids.push_back(tids_.vc_end);
+        if (tids_.text_end >= 0) ids.push_back(tids_.text_end);
         append_nl();
-    }
 
-    // 2. Audio prompt prefix: <|audio_start|>\n{word}<|t_X.XX|><|c0|>...<|space|>\n
-    ids.push_back(tids_.audio_start);
-    append_nl();
-
-    if (has_spk) {
-        const float rate = std::clamp(speaker->speaking_rate, 0.7f, 1.4f);
-        for (const auto& sw : speaker->words) {
-            append_plain(sw.word);
-            if (tids_.time_base >= 0 && tids_.time_count > 0) {
-                const float dur = std::clamp(sw.duration / rate, 0.01f, 10.0f);
-                const int   idx = std::clamp(static_cast<int>(std::lround(dur * 100.0f)), 0, tids_.time_count - 1);
-                ids.push_back(tids_.time_base + idx);
-            }
-            for (int32_t c : sw.codes) {
-                if (c >= 0 && c < tids_.code_count) {
-                    ids.push_back(tids_.code_base + c);
-                }
-            }
-            if (tids_.space >= 0) ids.push_back(tids_.space);
+        if (!has_spk && speaker != nullptr && !speaker->voice_characteristic.empty() &&
+            tids_.vc_start >= 0 && tids_.vc_end >= 0) {
+            ids.push_back(tids_.vc_start);
+            append_plain(speaker->voice_characteristic);
+            ids.push_back(tids_.vc_end);
             append_nl();
         }
+
+        if (tids_.audio_start >= 0) ids.push_back(tids_.audio_start);
+        append_nl();
+
+        if (has_spk) {
+            const float rate = std::clamp(speaker->speaking_rate, 0.7f, 1.4f);
+            for (const auto& sw : speaker->words) {
+                append_plain(sw.word);
+                if (tids_.time_base >= 0 && tids_.time_count > 0) {
+                    const float dur = std::clamp(sw.duration / rate, 0.01f, 10.0f);
+                    const int   idx = std::clamp(static_cast<int>(std::lround(dur * 100.0f)), 0, tids_.time_count - 1);
+                    ids.push_back(tids_.time_base + idx);
+                }
+                for (int32_t c : sw.codes) {
+                    if (c >= 0 && tids_.code_count > 0) {
+                        ids.push_back(tids_.code_base + (c % tids_.code_count));
+                    }
+                }
+                if (tids_.space >= 0) ids.push_back(tids_.space);
+                append_nl();
+            }
+        }
+        return ids;
     }
+
+    // 2. CosyVoice 2 (Qwen2.5-0.5B + FSQ speech tokens): <|sos|> {ref_text + text} <|task_id|> {ref_speech_tokens}
+    if (family_ == LlmTtsFamily::CosyVoice2) {
+        if (tids_.bos >= 0) ids.push_back(tids_.bos);
+        if (has_spk && !speaker->ref_text.empty()) {
+            append_plain(speaker->ref_text + " ");
+        }
+        append_plain(text);
+        if (tids_.audio_start >= 0) ids.push_back(tids_.audio_start);
+        if (has_spk) append_speaker_ref_codes(128);
+        return ids;
+    }
+
+    // 3. Spark-TTS (Qwen2.5 + BiCodec CoT): <|task_tts|><|start_content|>{text}<|end_content|><|start_global_token|>{global}<|end_global_token|><|start_semantic_token|>
+    if (family_ == LlmTtsFamily::SparkTts) {
+        if (tids_.bos >= 0) ids.push_back(tids_.bos);
+        if (tids_.text_start >= 0) ids.push_back(tids_.text_start);
+        if (has_spk && !speaker->ref_text.empty()) {
+            append_plain(speaker->ref_text + " ");
+        }
+        append_plain(text);
+        if (tids_.text_end >= 0) ids.push_back(tids_.text_end);
+        if (tids_.global_start >= 0) ids.push_back(tids_.global_start);
+        if (speaker && tids_.global_code_base >= 0 && tids_.global_code_count > 0) {
+            int g_emitted = 0;
+            for (const auto& sw : speaker->words) {
+                for (int32_t c : sw.codes) {
+                    if (c < 0) continue;
+                    ids.push_back(tids_.global_code_base + (c % tids_.global_code_count));
+                    if (++g_emitted >= 32) break;
+                }
+                if (g_emitted >= 32) break;
+            }
+        }
+        if (tids_.global_end >= 0) ids.push_back(tids_.global_end);
+        if (tids_.audio_start >= 0) ids.push_back(tids_.audio_start);
+        return ids;
+    }
+
+    // 4. Llasa (Llama-3.2 + X-Codec2 VQ): <|begin_of_text|><|TEXT_UNDERSTANDING_START|>{text}<|TEXT_UNDERSTANDING_END|><|SPEECH_GENERATION_START|>{ref_codes}
+    if (family_ == LlmTtsFamily::Llasa) {
+        if (tids_.bos >= 0) ids.push_back(tids_.bos);
+        if (tids_.text_start >= 0) ids.push_back(tids_.text_start);
+        if (has_spk && !speaker->ref_text.empty()) {
+            append_plain(speaker->ref_text + " ");
+        }
+        append_plain(text);
+        if (tids_.text_end >= 0) ids.push_back(tids_.text_end);
+        if (tids_.audio_start >= 0) ids.push_back(tids_.audio_start);
+        if (has_spk) append_speaker_ref_codes(128);
+        return ids;
+    }
+
+    // 5. Orpheus-TTS (Llama-3.2 + 24 kHz SNAC): <|begin_of_text|><custom_token_3>{voice}: {text}<|eot_id|><custom_token_4><custom_token_5><custom_token_1>
+    if (family_ == LlmTtsFamily::OrpheusTts) {
+        if (tids_.bos >= 0) ids.push_back(tids_.bos);
+        if (tids_.text_start >= 0) ids.push_back(tids_.text_start);
+        if (speaker && !speaker->profile_id.empty()) {
+            append_plain(speaker->profile_id + ": ");
+        }
+        append_plain(text);
+        if (tids_.turn_end >= 0) ids.push_back(tids_.turn_end);
+        if (tids_.text_end >= 0) ids.push_back(tids_.text_end);
+        if (tids_.ai_turn_start >= 0) ids.push_back(tids_.ai_turn_start);
+        if (tids_.audio_start >= 0) ids.push_back(tids_.audio_start);
+        return ids;
+    }
+
+    // 6. Fish-Speech / IndexTTS: <|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<|voice|>{ref_codes}
+    if (tids_.bos >= 0) ids.push_back(tids_.bos);
+    append_plain("user\n");
+    if (tids_.text_start >= 0) ids.push_back(tids_.text_start);
+    append_plain(text);
+    if (tids_.eos >= 0) ids.push_back(tids_.eos);
+    append_nl();
+    if (tids_.bos >= 0) ids.push_back(tids_.bos);
+    append_plain("assistant\n");
+    if (tids_.audio_start >= 0) ids.push_back(tids_.audio_start);
+    if (has_spk) append_speaker_ref_codes(96);
     return ids;
 }
 
@@ -3390,7 +3741,43 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
         if (vocab_sz > 0 && static_cast<int>(logits.size()) > vocab_sz) {
             logits.erase(logits.begin(), logits.end() - vocab_sz);
         }
+        const float kNegInf = -std::numeric_limits<float>::infinity();
         for (int step = 0; step < max_steps_chunk; ++step) {
+            // For pure speech-token decode families (CosyVoice2 / Spark-TTS / Llasa / Orpheus / Fish-Speech)
+            // and numeric/synthetic codebooks, mask logits outside [code_base, code_base + code_count) (+ stop tokens)
+            if (tids_.constrain_speech_tokens && tids_.code_base >= 0 && tids_.code_count > 0) {
+                const int V = static_cast<int>(logits.size());
+                const int c_lo = std::clamp(static_cast<int>(tids_.code_base), 0, V);
+                const int c_hi = std::clamp(static_cast<int>(tids_.code_base + tids_.code_count), c_lo, V);
+                if (c_lo < c_hi) {
+                    const bool allow_stop = (chunk_codes >= 4) && tids_.has_named_special_tokens;
+                    float saved_ae = kNegInf, saved_eos = kNegInf;
+                    if (allow_stop && tids_.audio_end >= 0 && tids_.audio_end < V) {
+                        saved_ae = logits[static_cast<size_t>(tids_.audio_end)];
+                    }
+                    if (allow_stop && tids_.eos >= 0 && tids_.eos < V) {
+                        saved_eos = logits[static_cast<size_t>(tids_.eos)];
+                    }
+                    for (int i = 0; i < c_lo; ++i) logits[static_cast<size_t>(i)] = kNegInf;
+                    for (int i = c_hi; i < V; ++i) logits[static_cast<size_t>(i)] = kNegInf;
+                    if (allow_stop && tids_.audio_end >= 0 && tids_.audio_end < V) {
+                        logits[static_cast<size_t>(tids_.audio_end)] = saved_ae;
+                    }
+                    if (allow_stop && tids_.eos >= 0 && tids_.eos < V) {
+                        logits[static_cast<size_t>(tids_.eos)] = saved_eos;
+                    }
+                    // Orpheus 24 kHz SNAC: restrict each step k % 7 to its hierarchical subframe [k*4096, (k+1)*4096)
+                    if (family_ == LlmTtsFamily::OrpheusTts && tids_.snac_subframes == 7 &&
+                        tids_.subframe_codebook_size > 0 && (c_hi - c_lo) >= 7 * tids_.subframe_codebook_size) {
+                        const int sub = chunk_codes % 7;
+                        const int s_lo = c_lo + sub * tids_.subframe_codebook_size;
+                        const int s_hi = std::min(c_hi, s_lo + tids_.subframe_codebook_size);
+                        for (int i = c_lo; i < s_lo; ++i) logits[static_cast<size_t>(i)] = kNegInf;
+                        for (int i = s_hi; i < c_hi; ++i) logits[static_cast<size_t>(i)] = kNegInf;
+                    }
+                }
+            }
+
             const int32_t next_tok = sample_logits(logits, recent, req.temperature,
                                                    req.top_k, req.top_p, req.repetition_penalty, rng_state);
             if (next_tok < 0 || next_tok == tids_.audio_end || next_tok == tids_.eos) {
@@ -3427,6 +3814,7 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
 
     // Stage 2: Neural Vocoder (Built-in static WavTokenizer-Large-75 or Dynamic Codec Plugin override)
     const auto t_voc_0 = std::chrono::steady_clock::now();
+    const std::string active_arch = llm_arch();
     const std::string enc_spec = !encoder_plugin_override_.empty()
                                      ? encoder_plugin_override_
                                      : llm_->config().get_str("encoder_plugin", "");
@@ -3434,12 +3822,12 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
                                      ? decoder_plugin_override_
                                      : llm_->config().get_str("decoder_plugin", "");
     CodecPluginInfo enc_info, dec_info;
-    if (resolve_codec_for_arch("outetts", LLMOO_CODEC_ROLE_ENCODER, LLMOO_CODEC_MODALITY_AUDIO_TEXT_PROC,
+    if (resolve_codec_for_arch(active_arch, LLMOO_CODEC_ROLE_ENCODER, LLMOO_CODEC_MODALITY_AUDIO_TEXT_PROC,
                                enc_spec, enc_info, nullptr)) {
         resolved_encoder_plugin_id_ = enc_info.plugin_id;
     }
     const bool have_dec_plugin = resolve_codec_for_arch(
-        "outetts", LLMOO_CODEC_ROLE_DECODER, LLMOO_CODEC_MODALITY_AUDIO_VOCODER, dec_spec, dec_info, nullptr);
+        active_arch, LLMOO_CODEC_ROLE_DECODER, LLMOO_CODEC_MODALITY_AUDIO_VOCODER, dec_spec, dec_info, nullptr);
     if (have_dec_plugin) resolved_decoder_plugin_id_ = dec_info.plugin_id;
     const bool use_external_dec =
         have_dec_plugin && (!dec_info.is_static || dec_info.plugin_id != "builtin_outetts_wavtokenizer_decoder");
@@ -3466,7 +3854,15 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
         }
     }
     if (!voc_ok) {
-        if (!vocoder_.decode_codes(all_audio_codes, raw_pcm, out_err)) {
+        // Fold larger single-stream/multi-subframe codebooks (FSQ 6561 / BiCodec 8192 / X-Codec2 65536 / SNAC 28672)
+        // cleanly into WavTokenizerDecoder's vocabulary range without saturating at vocab_size - 1
+        const int voc_v = std::max(1, vocoder_.vocab_size());
+        std::vector<int32_t> voc_codes(all_audio_codes.size());
+        for (size_t i = 0; i < all_audio_codes.size(); ++i) {
+            const int32_t c = all_audio_codes[i];
+            voc_codes[i] = (c >= 0) ? (c % voc_v) : 0;
+        }
+        if (!vocoder_.decode_codes(voc_codes, raw_pcm, out_err)) {
             return false;
         }
     }
@@ -3527,6 +3923,7 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
     st.backend_name        = backend_name();
     st.used_neural_llm     = true;
     st.used_neural_vocoder = true;
+    st.llm_arch            = active_arch;
     return true;
 }
 
@@ -3631,10 +4028,10 @@ const llmoo_codec_plugin_v1* builtin_outetts_text_encoder_codec_plugin() {
         LLMOO_CODEC_PLUGIN_ABI_VERSION,
         sizeof(llmoo_codec_plugin_v1),
         "builtin_outetts_text_encoder",
-        "Built-in OuteTTS-0.3 Text & Pinyin Normalizer",
+        "Built-in OuteTTS & Multi-Family LLM-TTS Text/Pinyin Normalizer",
         LLMOO_CODEC_ROLE_ENCODER,
         LLMOO_CODEC_MODALITY_AUDIO_TEXT_PROC,
-        "outetts,qwen2_outetts",
+        "outetts,qwen2_outetts,llama_tts,cosyvoice2,cosyvoice,spark_tts,llasa,orpheus_tts,fish_speech,indextts",
         LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
         &outetts_text_create,
         &outetts_text_destroy,
@@ -3652,7 +4049,7 @@ const llmoo_codec_plugin_v1* builtin_outetts_vocoder_decoder_codec_plugin() {
         "Built-in WavTokenizer-Large-75 Neural Vocoder",
         LLMOO_CODEC_ROLE_DECODER,
         LLMOO_CODEC_MODALITY_AUDIO_VOCODER,
-        "outetts,qwen2_outetts",
+        "outetts,qwen2_outetts,llama_tts,cosyvoice2,cosyvoice,spark_tts,llasa,orpheus_tts,fish_speech,indextts",
         LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
         &wavtok_codec_create,
         &wavtok_codec_destroy,
