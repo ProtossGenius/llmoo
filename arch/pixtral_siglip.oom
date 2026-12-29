@@ -1,0 +1,216 @@
+#!/usr/bin/env llmoo
+
+@arch("pixtral_vision", "siglip", "siglip2", "internvit", "eva_clip")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd            = cfg.int("n_embd", 1024);
+    let n_layer           = cfg.int("n_layer", 24);
+    let n_head            = cfg.int("n_head", 16);
+    let head_dim          = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim             = n_head * head_dim;
+    let n_ff              = cfg.int("n_ff", 4096);
+    let n_vocab           = cfg.int("n_vocab", cfg.int("projection_dim", 4096));
+    let norm_eps          = cfg.float("rms_eps", 1e-5);
+    let use_rms_norm      = cfg.bool("use_rms_norm", false);
+    let use_rope_2d       = cfg.bool("use_rope_2d", true);
+    let use_spatial_merge = cfg.bool("use_spatial_merge", false);
+    let pool_kernel       = cfg.int("pool_kernel", 1);
+    let rope_base         = cfg.float("rope_base", 10000.0);
+    let grid_h            = cfg.int("grid_h", 0);
+    let grid_w            = cfg.int("grid_w", 0);
+
+    weight v_patch_embd("v.patch_embd.weight"):        f32[n_embd, n_embd];
+    weight v_patch_embd_bias("v.patch_embd.bias"):     f32[n_embd] optional;
+    weight v_pos_bias("v.pos_embd.bias"):              f32[_]      optional;
+    weight v_pre_ln("v.pre_ln.weight"):                f32[_]      optional;
+    weight v_pre_ln_bias("v.pre_ln.bias"):             f32[_]      optional;
+    weight v_post_ln("v.post_ln.weight"):              f32[n_embd] optional;
+    weight v_post_ln_bias("v.post_ln.bias"):           f32[n_embd] optional;
+
+    // Multimodal projection heads (Pixtral / LLaVA 2-layer MLP, Mistral-3 patch merger, InternVL, Gemma-3 SigLIP)
+    weight mm_input_norm("mm.input_norm.weight"):      f32[_]          optional;
+    weight mm_input_norm_bias("mm.input_norm.bias"):   f32[_]          optional;
+    weight mm_patch_merger("mm.patch_merger.weight"):  f32[_, n_embd]  optional;
+    weight mm_soft_emb_norm("mm.soft_emb_norm.weight"): f32[_]         optional;
+    weight mm_input_proj("mm.input_projection.weight"): f32[_, n_vocab] optional;
+
+    weight mm_0("mm.0.weight"):                        f32[n_embd, n_embd];
+    weight mm_0_bias("mm.0.bias"):                     f32[n_embd]     optional;
+    weight mm_1("mm.1.weight"):                        f32[_, _]       optional;
+    weight mm_1_bias("mm.1.bias"):                     f32[_]          optional;
+    weight mm_2("mm.2.weight"):                        f32[n_embd, n_vocab];
+    weight mm_2_bias("mm.2.bias"):                     f32[n_vocab]    optional;
+    weight mm_3("mm.3.weight"):                        f32[_, n_vocab] optional;
+    weight mm_3_bias("mm.3.bias"):                     f32[_]          optional;
+
+    layer v_blk[n_layer]("v.blk.{l}.") {
+        weight ln1("ln1.weight"):               f32[n_embd];
+        weight ln1_bias("ln1.bias"):            f32[n_embd]     optional;
+        weight attn_qkv("attn_qkv.weight"):     f32[n_embd, 3 * n_embd];
+        weight attn_qkv_bias("attn_qkv.bias"):  f32[3 * n_embd] optional;
+        weight attn_q("attn_q.weight"):         f32[n_embd, _]  optional;
+        weight attn_q_bias("attn_q.bias"):      f32[_]          optional;
+        weight attn_k("attn_k.weight"):         f32[n_embd, _]  optional;
+        weight attn_k_bias("attn_k.bias"):      f32[_]          optional;
+        weight attn_v("attn_v.weight"):         f32[n_embd, _]  optional;
+        weight attn_v_bias("attn_v.bias"):      f32[_]          optional;
+        weight attn_q_norm("attn_q_norm.weight"): f32[_]        optional;
+        weight attn_k_norm("attn_k_norm.weight"): f32[_]        optional;
+        weight attn_out("attn_out.weight"):     f32[n_embd, n_embd];
+        weight attn_out_bias("attn_out.bias"):  f32[n_embd]     optional;
+        weight ls1("ls1.weight"):               f32[_]          optional;
+        weight ln2("ln2.weight"):               f32[n_embd];
+        weight ln2_bias("ln2.bias"):            f32[n_embd]     optional;
+        weight ffn_gate("ffn_gate.weight"):     f32[n_embd, _]  optional;
+        weight ffn_gate_bias("ffn_gate.bias"):  f32[_]          optional;
+        weight ffn_up("ffn_up.weight"):         f32[n_embd, n_ff];
+        weight ffn_up_bias("ffn_up.bias"):      f32[n_ff]       optional;
+        weight ffn_down("ffn_down.weight"):     f32[n_ff, n_embd];
+        weight ffn_down_bias("ffn_down.bias"):  f32[n_embd]     optional;
+        weight ls2("ls2.weight"):               f32[_]          optional;
+    }
+}
+
+fn forward(a: Arch, patches: f32[B, L, a.n_embd]) -> f32[B, _, a.n_vocab] {
+    let mut x = exists(a.v_patch_embd_bias)
+        ? (patches >> linear(a.v_patch_embd, a.v_patch_embd_bias))
+        : (patches >> linear(a.v_patch_embd));
+
+    if exists(a.v_pos_bias) {
+        x = x >> add(a.v_pos_bias);
+    }
+
+    if exists(a.v_pre_ln) {
+        x = (a.use_rms_norm || !exists(a.v_pre_ln_bias))
+            ? (x >> rmsnorm(a.v_pre_ln, eps=a.norm_eps))
+            : (x >> layernorm(a.v_pre_ln, a.v_pre_ln_bias, eps=a.norm_eps));
+    }
+
+    for l in 0..a.n_layer {
+        let b  = a.v_blk[l];
+        let h1 = (a.use_rms_norm || !exists(b.ln1_bias))
+            ? (x >> rmsnorm(b.ln1, eps=a.norm_eps))
+            : (x >> layernorm(b.ln1, b.ln1_bias, eps=a.norm_eps));
+
+        let mut q_raw: f32[B, L, a.n_embd] = uninit();
+        let mut k_raw: f32[B, L, a.n_embd] = uninit();
+        let mut v_raw: f32[B, L, a.n_embd] = uninit();
+
+        if exists(b.attn_q) && !exists(b.attn_qkv) {
+            q_raw = exists(b.attn_q_bias) ? (h1 >> linear(b.attn_q, b.attn_q_bias)) : (h1 >> linear(b.attn_q));
+            k_raw = exists(b.attn_k_bias) ? (h1 >> linear(b.attn_k, b.attn_k_bias)) : (h1 >> linear(b.attn_k));
+            v_raw = exists(b.attn_v_bias) ? (h1 >> linear(b.attn_v, b.attn_v_bias)) : (h1 >> linear(b.attn_v));
+        } else {
+            let qkv_out = exists(b.attn_qkv_bias)
+                ? (h1 >> linear(b.attn_qkv, b.attn_qkv_bias))
+                : (h1 >> linear(b.attn_qkv));
+            let (q_s, k_s, v_s) = qkv_out >> split(3);
+            q_raw = q_s;
+            k_raw = k_s;
+            v_raw = v_s;
+        }
+
+        let q_n = exists(b.attn_q_norm) ? (q_raw >> rmsnorm(b.attn_q_norm, eps=a.norm_eps, head_dim=a.head_dim)) : q_raw;
+        let k_n = exists(b.attn_k_norm) ? (k_raw >> rmsnorm(b.attn_k_norm, eps=a.norm_eps, head_dim=a.head_dim)) : k_raw;
+
+        let q = a.use_rope_2d
+            ? (q_n >> rope_2d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                              in_h=a.grid_h, in_w=a.grid_w))
+            : q_n;
+        let k = a.use_rope_2d
+            ? (k_n >> rope_2d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                              in_h=a.grid_h, in_w=a.grid_w))
+            : k_n;
+
+        let attn_o = q >> bidir_attention(k, v_raw, n_head=a.n_head, head_dim=a.head_dim);
+        let attn_p = exists(b.attn_out_bias)
+            ? (attn_o >> linear(b.attn_out, b.attn_out_bias))
+            : (attn_o >> linear(b.attn_out));
+        let attn_s = exists(b.ls1) ? (attn_p >> mul(b.ls1)) : attn_p;
+        x = attn_s >> add(x);
+
+        let h2 = (a.use_rms_norm || !exists(b.ln2_bias))
+            ? (x >> rmsnorm(b.ln2, eps=a.norm_eps))
+            : (x >> layernorm(b.ln2, b.ln2_bias, eps=a.norm_eps));
+
+        let up = exists(b.ffn_up_bias)
+            ? (h2 >> linear(b.ffn_up, b.ffn_up_bias))
+            : (h2 >> linear(b.ffn_up));
+
+        let ffn_act = exists(b.ffn_gate)
+            ? (up >> swiglu(exists(b.ffn_gate_bias) ? (h2 >> linear(b.ffn_gate, b.ffn_gate_bias))
+                                                    : (h2 >> linear(b.ffn_gate))))
+            : (up >> gelu());
+
+        let ffn_o = exists(b.ffn_down_bias)
+            ? (ffn_act >> linear(b.ffn_down, b.ffn_down_bias))
+            : (ffn_act >> linear(b.ffn_down));
+        let ffn_s = exists(b.ls2) ? (ffn_o >> mul(b.ls2)) : ffn_o;
+        x = ffn_s >> add(x);
+    }
+
+    if exists(a.v_post_ln) {
+        x = (a.use_rms_norm || !exists(a.v_post_ln_bias))
+            ? (x >> rmsnorm(a.v_post_ln, eps=a.norm_eps))
+            : (x >> layernorm(a.v_post_ln, a.v_post_ln_bias, eps=a.norm_eps));
+    }
+
+    // 1. Gemma-3 SigLIP style: optional spatial 2D average pool -> RMSNorm -> linear projection
+    if exists(a.mm_input_proj) {
+        let pooled = (a.pool_kernel > 1)
+            ? (x >> avg_pool2d(kernel=a.pool_kernel, stride=a.pool_kernel, in_h=a.grid_h, in_w=a.grid_w))
+            : x;
+        let normed = exists(a.mm_soft_emb_norm)
+            ? (pooled >> rmsnorm(a.mm_soft_emb_norm, eps=a.norm_eps))
+            : pooled;
+        return normed >> linear(a.mm_input_proj);
+    }
+
+    // 2. InternVL style: 2x2 pixel-unshuffle spatial_merge -> optional input norm -> mm.1 -> GELU -> mm.3
+    if exists(a.mm_3) && exists(a.mm_1) {
+        let merged = x >> spatial_merge();
+        let normed = exists(a.mm_input_norm)
+            ? (exists(a.mm_input_norm_bias)
+                ? (merged >> layernorm(a.mm_input_norm, a.mm_input_norm_bias, eps=a.norm_eps))
+                : (merged >> rmsnorm(a.mm_input_norm, eps=a.norm_eps)))
+            : merged;
+        let h_mm = (exists(a.mm_1_bias)
+            ? (normed >> linear(a.mm_1, a.mm_1_bias))
+            : (normed >> linear(a.mm_1))) >> gelu();
+        return exists(a.mm_3_bias)
+            ? (h_mm >> linear(a.mm_3, a.mm_3_bias))
+            : (h_mm >> linear(a.mm_3));
+    }
+
+    // 3. Mistral-Small-3.1 Pixtral style: RMSNorm -> 2x2 spatial_merge -> patch_merger -> 2-layer GELU MLP
+    let mut feat: f32[B, _, a.n_embd] = x;
+    if exists(a.mm_patch_merger) {
+        let pre_m = exists(a.mm_input_norm)
+            ? (feat >> rmsnorm(a.mm_input_norm, eps=a.norm_eps))
+            : feat;
+        feat = pre_m >> spatial_merge() >> linear(a.mm_patch_merger);
+    }
+
+    if exists(a.mm_1) {
+        let m_in = (a.use_spatial_merge && !exists(a.mm_patch_merger)) ? (feat >> spatial_merge()) : feat;
+        let n_in = (exists(a.mm_input_norm) && !exists(a.mm_patch_merger))
+            ? (exists(a.mm_input_norm_bias)
+                ? (m_in >> layernorm(a.mm_input_norm, a.mm_input_norm_bias, eps=a.norm_eps))
+                : (m_in >> rmsnorm(a.mm_input_norm, eps=a.norm_eps)))
+            : m_in;
+        let h_mm = (exists(a.mm_1_bias)
+            ? (n_in >> linear(a.mm_1, a.mm_1_bias))
+            : (n_in >> linear(a.mm_1))) >> gelu();
+        return exists(a.mm_2_bias)
+            ? (h_mm >> linear(a.mm_2, a.mm_2_bias))
+            : (h_mm >> linear(a.mm_2));
+    }
+
+    // 4. Canonical 2-layer GELU MLP projector (mm.0 -> GELU -> mm.2)
+    let h_mm = (exists(a.mm_0_bias)
+        ? (feat >> linear(a.mm_0, a.mm_0_bias))
+        : (feat >> linear(a.mm_0))) >> gelu();
+    return exists(a.mm_2_bias)
+        ? (h_mm >> linear(a.mm_2, a.mm_2_bias))
+        : (h_mm >> linear(a.mm_2));
+}
