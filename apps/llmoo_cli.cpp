@@ -7,6 +7,7 @@
 #include "llmoo/media/outetts_pipeline.hpp"
 #include "llmoo/media/video_io.hpp"
 #include "llmoo/model/compiled_runner.hpp"
+#include "llmoo/model/ltx25_pipeline.hpp"
 #include "llmoo/model/video_pipeline.hpp"
 #include "llmoo/opt/hot_optimizer.hpp"
 #include "llmoo/opt/mcp_opt_server.hpp"
@@ -2850,6 +2851,120 @@ int cmd_tts(int argc, char* argv[], int start_idx) {
     return 0;
 }
 
+int cmd_ltx25(int argc, char* argv[], int start_idx) {
+    llmoo::Ltx25ModelPaths paths;
+    std::string manifest_path;
+    std::string preferred_backend;
+    std::string combined_mp4;
+    std::string out_timings_json;
+    int carry_px = 17;
+    int blend_px = 17;
+
+    auto need = [&](const char* opt, int& i) -> std::string {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "[llmoo ltx25] Missing argument for %s\n", opt);
+            std::exit(1);
+        }
+        return argv[++i];
+    };
+    for (int i = start_idx; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--dit" || a == "-m") paths.dit_path = need(a.c_str(), i);
+        else if (a == "--vae") paths.video_vae_path = need(a.c_str(), i);
+        else if (a == "--upsampler") paths.upsampler_path = need(a.c_str(), i);
+        else if (a == "--audio-vae") paths.audio_vae_path = need(a.c_str(), i);
+        else if (a == "--text-encoder") paths.text_encoder_path = need(a.c_str(), i);
+        else if (a == "--manifest") manifest_path = need(a.c_str(), i);
+        else if (a == "--backend") preferred_backend = need(a.c_str(), i);
+        else if (a == "--out-mp4") combined_mp4 = need(a.c_str(), i);
+        else if (a == "--timings-json") out_timings_json = need(a.c_str(), i);
+        else if (a == "--carry-px") carry_px = std::atoi(need(a.c_str(), i).c_str());
+        else if (a == "--blend-px") blend_px = std::atoi(need(a.c_str(), i).c_str());
+        else if (a == "-h" || a == "--help") {
+            std::printf("Usage: llmoo ltx25 --dit <path> --vae <path> [--upsampler <path>] --manifest <chain.json> [--out-mp4 <path>] [--timings-json <path>]\n");
+            return 0;
+        }
+    }
+    if (paths.dit_path.empty() || manifest_path.empty()) {
+        std::fprintf(stderr, "[llmoo ltx25] Required: --dit <path> and --manifest <chain.json>\n");
+        return 1;
+    }
+
+    std::ifstream mfs(manifest_path);
+    if (!mfs) {
+        std::fprintf(stderr, "[llmoo ltx25] Cannot open manifest: %s\n", manifest_path.c_str());
+        return 1;
+    }
+    nlohmann::json mj = nlohmann::json::parse(mfs);
+    if (mj.contains("carry_video_px")) carry_px = mj["carry_video_px"].get<int>();
+    if (mj.contains("blend_frames"))   blend_px = mj["blend_frames"].get<int>();
+    if (combined_mp4.empty() && mj.contains("combined_mp4")) combined_mp4 = mj["combined_mp4"].get<std::string>();
+
+    std::vector<llmoo::Ltx25ClipConfig> clips;
+    for (const auto& cj : mj.at("clips")) {
+        llmoo::Ltx25ClipConfig c;
+        c.clip_name = cj.value("clip_name", "clip");
+        c.prompt    = cj.value("prompt", "");
+        c.seed      = cj.value("seed", static_cast<uint64_t>(1017));
+        c.width     = cj.value("width", 768);
+        c.height    = cj.value("height", 448);
+        c.num_frames = cj.value("num_frames", 209);
+        c.fps       = cj.value("fps", 24.0f);
+        c.two_stage = cj.value("two_stage", true);
+        c.temperature = cj.value("temperature", 0.0f);
+        c.l_txt     = cj.value("l_txt", 1024);
+        c.video_context_f32        = cj.value("video_context_f32", "");
+        c.audio_context_f32        = cj.value("audio_context_f32", "");
+        c.stage1_zT_video_ncthw_f32 = cj.value("stage1_zT_video_ncthw_f32", "");
+        c.stage1_zT_audio_f32       = cj.value("stage1_zT_audio_f32", "");
+        c.stage2_zT_video_ncthw_f32 = cj.value("stage2_zT_video_ncthw_f32", "");
+        c.stage2_zT_audio_f32       = cj.value("stage2_zT_audio_f32", "");
+        c.stage2_eps_video_ncthw_f32 = cj.value("stage2_eps_video_ncthw_f32", "");
+        c.stage2_eps_audio_f32       = cj.value("stage2_eps_audio_f32", "");
+        c.out_dir   = cj.value("out_dir", "");
+        c.out_mp4   = cj.value("out_mp4", "");
+        c.dump_stage1_mp4 = cj.value("dump_stage1_mp4", true);
+        c.dump_latents    = cj.value("dump_latents", true);
+        clips.push_back(std::move(c));
+    }
+
+    llmoo::Ltx25Pipeline pipe;
+    std::string err;
+    if (!pipe.init(paths, preferred_backend, &err)) {
+        std::fprintf(stderr, "[llmoo ltx25] init failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    std::vector<llmoo::Ltx25ClipTimings> timings;
+    if (!pipe.generate_chain(clips, carry_px, blend_px, combined_mp4, timings, &err)) {
+        std::fprintf(stderr, "[llmoo ltx25] generate_chain failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    if (!out_timings_json.empty()) {
+        nlohmann::json tj;
+        tj["backend"] = pipe.backend_name();
+        tj["clips"] = nlohmann::json::array();
+        for (size_t i = 0; i < timings.size(); ++i) {
+            const auto& t = timings[i];
+            tj["clips"].push_back({
+                {"clip_name", clips[i].clip_name},
+                {"stage1_sec", t.stage1_sec},
+                {"upsample_sec", t.upsample_sec},
+                {"stage2_sec", t.stage2_sec},
+                {"vae_decode_sec", t.vae_decode_sec},
+                {"encode_mp4_sec", t.encode_mp4_sec},
+                {"total_sec", t.total_sec},
+                {"vram_alloc_gb", t.vram_alloc_gb},
+                {"vram_free_gb", t.vram_free_gb},
+            });
+        }
+        std::ofstream tfs(out_timings_json);
+        tfs << tj.dump(2) << "\n";
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -2905,6 +3020,9 @@ int main(int argc, char* argv[]) {
     }
     if (std::strcmp(cmd, "video") == 0) {
         return cmd_video(argc, argv, 2);
+    }
+    if (std::strcmp(cmd, "ltx25") == 0) {
+        return cmd_ltx25(argc, argv, 2);
     }
     if (std::strcmp(cmd, "tts") == 0) {
         return cmd_tts(argc, argv, 2);

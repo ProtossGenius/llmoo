@@ -149,6 +149,7 @@ add_library(llmoo STATIC
     src/model/model.cpp
     src/model/compiled_runner.cpp
     src/model/video_pipeline.cpp
+    src/model/ltx25_pipeline.cpp
     src/opt/stress_workload.cpp
     src/opt/hot_optimizer.cpp
     src/opt/mcp_opt_server.cpp
