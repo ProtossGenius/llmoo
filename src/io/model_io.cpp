@@ -1050,27 +1050,33 @@ void infer_minimax_h3_config(const TensorShapeMap& weight_shapes, ModelConfig& c
     int n_ff      = cfg.get_int("n_ff", 0);
     int n_layer   = cfg.get_int("n_layer", 0);
 
-    for (const char* pk : {"patch_embed.weight", "patch_embedding.weight", "patchify_proj.weight"}) {
+    for (const char* pk : {"video_patch_proj.weight", "patch_embed.weight", "patch_embedding.weight", "patchify_proj.weight"}) {
         if (auto it = weight_shapes.find(pk); it != weight_shapes.end() && it->second.dims.size() == 2) {
             if (patch_in <= 0) patch_in = static_cast<int>(it->second.dims[0]);
             if (n_embd <= 0)   n_embd   = static_cast<int>(it->second.dims[1]);
             break;
         }
     }
-    for (const char* tk : {"time_embed.0.weight", "time_embedding.0.weight",
+    for (const char* tk : {"time_embedder.proj_in.weight", "time_embed.0.weight", "time_embedding.0.weight",
                            "adaln_single.emb.timestep_embedder.linear_1.weight"}) {
         if (auto it = weight_shapes.find(tk); it != weight_shapes.end() && it->second.dims.size() == 2 && time_dim <= 0) {
             time_dim = static_cast<int>(it->second.dims[0]);
             break;
         }
     }
-    for (const char* ck : {"context_embedder.weight", "context_proj.weight", "text_embedding.0.weight",
+    for (const char* ck : {"condition_proj.weight", "text_proj.0.weight", "context_embedder.weight", "context_proj.weight", "text_embedding.0.weight",
                            "caption_projection.linear_1.weight", "blocks.0.cross_attn.k.weight",
                            "blocks.0.attn2.to_k.weight"}) {
         if (auto it = weight_shapes.find(ck); it != weight_shapes.end() && it->second.dims.size() == 2 && text_dim <= 0) {
             text_dim = static_cast<int>(it->second.dims[0]);
             break;
         }
+    }
+    if (auto it = weight_shapes.find("blocks.0.mlp.fc1.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2 && n_ff <= 0) {
+        // Real MiniMax-H3 fused SwiGLU fc1 has shape [n_embd, 2 * n_ff]
+        n_ff = static_cast<int>(it->second.dims[1]) / 2;
+        if (n_embd <= 0) n_embd = static_cast<int>(it->second.dims[0]);
     }
     for (const char* fk : {"blocks.0.ffn_gate.weight", "blocks.0.mlp.gate_proj.weight",
                            "blocks.0.ffn.gate_proj.weight", "blocks.0.ffn.w1.weight",
@@ -1081,7 +1087,7 @@ void infer_minimax_h3_config(const TensorShapeMap& weight_shapes, ModelConfig& c
             break;
         }
     }
-    for (const char* ok : {"proj_out.weight", "head.head.weight", "final_layer.linear.weight"}) {
+    for (const char* ok : {"final_layer.video_out.weight", "proj_out.weight", "head.head.weight", "final_layer.linear.weight"}) {
         if (auto it = weight_shapes.find(ok); it != weight_shapes.end() && it->second.dims.size() == 2 && patch_out <= 0) {
             patch_out = static_cast<int>(it->second.dims[1]);
             break;
@@ -1103,13 +1109,22 @@ void infer_minimax_h3_config(const TensorShapeMap& weight_shapes, ModelConfig& c
         if (max_l >= 0) n_layer = max_l + 1;
     }
     int head_dim = cfg.get_int("head_dim", 0);
+    int inner_attn_dim = n_embd;
+    if (auto it = weight_shapes.find("blocks.0.attn.q_norm.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 1 && head_dim <= 0) {
+        head_dim = static_cast<int>(it->second.dims[0]);
+    }
+    if (auto it = weight_shapes.find("blocks.0.attn.qkv_proj.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2) {
+        inner_attn_dim = static_cast<int>(it->second.dims[1]) / 3;
+    }
     if (head_dim <= 0 && n_embd > 0) {
         for (int cand : {128, 64, 32, 16, 8}) {
-            if (n_embd >= cand && (n_embd % cand) == 0) { head_dim = cand; break; }
+            if (inner_attn_dim >= cand && (inner_attn_dim % cand) == 0) { head_dim = cand; break; }
         }
         if (head_dim <= 0) head_dim = n_embd;
     }
-    const int n_head = (n_embd > 0 && head_dim > 0) ? std::max(1, n_embd / head_dim) : 40;
+    const int n_head = (inner_attn_dim > 0 && head_dim > 0) ? std::max(1, inner_attn_dim / head_dim) : 56;
     if (n_embd > 0)    cfg.set("n_embd", n_embd);
     if (n_layer > 0)   cfg.set("n_layer", n_layer);
     if (head_dim > 0)  cfg.set("head_dim", head_dim);
@@ -1120,8 +1135,13 @@ void infer_minimax_h3_config(const TensorShapeMap& weight_shapes, ModelConfig& c
     if (time_dim > 0)  cfg.set("time_dim", time_dim);
     if (text_dim > 0)  cfg.set("text_dim", text_dim);
     else if (n_embd > 0) cfg.set("text_dim", n_embd);
-    if (weight_shapes.count("audio_patch_embed.weight") > 0 ||
-        weight_shapes.count("audio_proj_out.weight") > 0) {
+    if (auto it = weight_shapes.find("audio_patch_proj.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2) {
+        cfg.set("audio_patch_dim", static_cast<int>(it->second.dims[0]));
+        cfg.set("has_audio_stream", true);
+    } else if (weight_shapes.count("audio_patch_embed.weight") > 0 ||
+               weight_shapes.count("audio_proj_out.weight") > 0 ||
+               weight_shapes.count("final_layer.audio_out.weight") > 0) {
         cfg.set("has_audio_stream", true);
     }
     if (!cfg.has("rope_base")) cfg.set("rope_base", 10000.0);
@@ -2614,6 +2634,9 @@ bool load_safetensors_reader(DataReader&                 r,
         !has_llmoo_meta && !is_hf_whisper &&
         (out.cfg.arch == "minimax_h3" || out.cfg.arch == "hailuo_h3" ||
          out.cfg.arch == "minimax_video" || out.cfg.arch == "h3_video" ||
+         (out.cfg.arch.empty() &&
+          raw_name_to_idx.count("video_patch_proj.weight") > 0 &&
+          raw_name_to_idx.count("blocks.0.attn.qkv_proj.weight") > 0) ||
          (out.cfg.arch.empty() && has_dit_swiglu_or_audio &&
           (raw_name_to_idx.count("patch_embed.weight") > 0 ||
            raw_name_to_idx.count("patch_embedding.weight") > 0 ||

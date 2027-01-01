@@ -8,6 +8,7 @@
 #include "llmoo/media/video_io.hpp"
 #include "llmoo/model/compiled_runner.hpp"
 #include "llmoo/model/ltx25_pipeline.hpp"
+#include "llmoo/model/minimax_h3_pipeline.hpp"
 #include "llmoo/model/video_pipeline.hpp"
 #include "llmoo/opt/hot_optimizer.hpp"
 #include "llmoo/opt/mcp_opt_server.hpp"
@@ -2965,6 +2966,102 @@ int cmd_ltx25(int argc, char* argv[], int start_idx) {
     return 0;
 }
 
+int cmd_minimax_h3(int argc, char* argv[], int start_idx) {
+    llmoo::MiniMaxH3ModelPaths paths;
+    std::string manifest_path;
+    std::string preferred_backend;
+    std::string combined_mp4;
+    std::string out_timings_json;
+
+    auto need = [&](const char* opt, int& i) -> std::string {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "[llmoo minimax_h3] Missing argument for %s\n", opt);
+            std::exit(1);
+        }
+        return argv[++i];
+    };
+    for (int i = start_idx; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--dit" || a == "-m") paths.dit_path = need(a.c_str(), i);
+        else if (a == "--lora") paths.lora_path = need(a.c_str(), i);
+        else if (a == "--lora-strength") paths.lora_strength = std::strtof(need(a.c_str(), i).c_str(), nullptr);
+        else if (a == "--video-vae" || a == "--vae") paths.video_vae_path = need(a.c_str(), i);
+        else if (a == "--audio-vae") paths.audio_vae_path = need(a.c_str(), i);
+        else if (a == "--manifest") manifest_path = need(a.c_str(), i);
+        else if (a == "--backend") preferred_backend = need(a.c_str(), i);
+        else if (a == "--out-mp4") combined_mp4 = need(a.c_str(), i);
+        else if (a == "--timings-json") out_timings_json = need(a.c_str(), i);
+        else if (a == "-h" || a == "--help") {
+            std::printf("Usage: llmoo minimax_h3 --dit <path> [--lora <path> --lora-strength 1.0] --video-vae <path> --audio-vae <path> --manifest <chain.json> [--out-mp4 <path>] [--timings-json <path>]\n");
+            return 0;
+        }
+    }
+    if (paths.dit_path.empty() || manifest_path.empty()) {
+        std::fprintf(stderr, "[llmoo minimax_h3] Required: --dit <path> and --manifest <chain.json>\n");
+        return 1;
+    }
+
+    std::ifstream mfs(manifest_path);
+    if (!mfs) {
+        std::fprintf(stderr, "[llmoo minimax_h3] Cannot open manifest: %s\n", manifest_path.c_str());
+        return 1;
+    }
+    nlohmann::json mj = nlohmann::json::parse(mfs);
+    if (combined_mp4.empty() && mj.contains("combined_mp4")) {
+        combined_mp4 = mj["combined_mp4"].get<std::string>();
+    }
+    if (out_timings_json.empty() && mj.contains("timings_json")) {
+        out_timings_json = mj["timings_json"].get<std::string>();
+    }
+    if (paths.lora_path.empty() && mj.contains("lora_path")) {
+        paths.lora_path = mj["lora_path"].get<std::string>();
+    }
+    if (mj.contains("lora_strength")) {
+        paths.lora_strength = mj["lora_strength"].get<float>();
+    }
+
+    std::vector<llmoo::MiniMaxH3ClipConfig> clips;
+    for (const auto& cj : mj.at("clips")) {
+        llmoo::MiniMaxH3ClipConfig c;
+        c.clip_name             = cj.value("clip_name", "clip");
+        c.out_dir               = cj.value("out_dir", "");
+        c.width                 = cj.value("width", 768);
+        c.height                = cj.value("height", 448);
+        c.num_frames            = cj.value("num_frames", 124);
+        c.fps                   = cj.value("fps", 24);
+        c.steps                 = cj.value("steps", 4);
+        c.sampler               = cj.value("sampler", "res_multistep");
+        c.seed                  = cj.value("seed", static_cast<uint64_t>(1017));
+        c.sigma_shift_video     = cj.value("sigma_shift_video", 12.0f);
+        c.sigma_shift_audio     = cj.value("sigma_shift_audio", 3.0f);
+        c.audio_scale           = cj.value("audio_scale", 4.0f);
+        c.visual_cond_noise_aug = cj.value("visual_cond_noise_aug", 0.999f);
+        if (cj.contains("sigmas") && cj["sigmas"].is_array()) {
+            for (const auto& sv : cj["sigmas"]) c.sigmas.push_back(sv.get<float>());
+        }
+        c.cond_raw_f32          = cj.value("cond_raw_f32", "");
+        c.token_tags_i32        = cj.value("token_tags_i32", "");
+        c.init_noise_video_f32  = cj.value("init_noise_video_f32", "");
+        c.init_noise_audio_f32  = cj.value("init_noise_audio_f32", "");
+        c.keyframe_latent_f32   = cj.value("keyframe_latent_f32", "");
+        c.chain_from_prev_tail  = cj.value("chain_from_prev_tail", false);
+        c.dump_latents          = cj.value("dump_latents", true);
+        clips.push_back(std::move(c));
+    }
+
+    llmoo::MiniMaxH3Pipeline pipe;
+    std::string err;
+    if (!pipe.init(paths, preferred_backend, &err)) {
+        std::fprintf(stderr, "[llmoo minimax_h3] init failed: %s\n", err.c_str());
+        return 1;
+    }
+    if (!pipe.generate_chain(clips, combined_mp4, out_timings_json, &err)) {
+        std::fprintf(stderr, "[llmoo minimax_h3] generate_chain failed: %s\n", err.c_str());
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -3023,6 +3120,9 @@ int main(int argc, char* argv[]) {
     }
     if (std::strcmp(cmd, "ltx25") == 0) {
         return cmd_ltx25(argc, argv, 2);
+    }
+    if (std::strcmp(cmd, "minimax_h3") == 0 || std::strcmp(cmd, "minimax-h3") == 0 || std::strcmp(cmd, "h3") == 0) {
+        return cmd_minimax_h3(argc, argv, 2);
     }
     if (std::strcmp(cmd, "tts") == 0) {
         return cmd_tts(argc, argv, 2);

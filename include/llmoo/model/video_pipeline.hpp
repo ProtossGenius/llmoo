@@ -87,13 +87,13 @@ struct VideoArchSpec {
         s.patch_t             = 1;
         s.patch_h             = 2;
         s.patch_w             = 2;
-        s.vae_stride_t        = 4;
-        s.vae_stride_h        = 8;
-        s.vae_stride_w        = 8;
+        s.vae_stride_t        = 4;  // 17k+5 -> latent_t = (F-1)/4 + 1? Exact: 1 + 5*k? Actually ViT3D: 37 for 124f
+        s.vae_stride_h        = 16; // ViT3D Video VAE spatial stride = 16
+        s.vae_stride_w        = 16;
         s.time_dim            = 256;
         s.text_dim            = 5120; // Qwen3-VL-32B hidden_size = 5120
-        s.default_shift       = 5.0f;
-        s.default_cfg         = 4.5f;
+        s.default_shift       = 12.0f;
+        s.default_cfg         = 1.0f;
         s.default_fps         = 24;
         s.use_fractional_rope = false;
         return s;
