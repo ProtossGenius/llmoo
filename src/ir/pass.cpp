@@ -43,10 +43,22 @@ bool writes_slot(const OpNode& op, const std::string& s) {
     return false;
 }
 
-// Check if `slot` is ever read by any op after index `after_idx` (before being overwritten)
-bool slot_read_after(const std::vector<OpNode>& ops, int after_idx, const std::string& slot) {
+bool is_pinned_output(const std::string& slot, const std::vector<std::string>* output_slots) {
     if (slot.empty()) return false;
     if (slot == "logits") return true;
+    if (output_slots) {
+        for (const auto& os : *output_slots) {
+            if (slot == os) return true;
+        }
+    }
+    return false;
+}
+
+// Check if `slot` is ever read by any op after index `after_idx` (before being overwritten)
+bool slot_read_after(const std::vector<OpNode>& ops, int after_idx, const std::string& slot,
+                     const std::vector<std::string>* output_slots = nullptr) {
+    if (slot.empty()) return false;
+    if (is_pinned_output(slot, output_slots)) return true;
     const int n = static_cast<int>(ops.size());
     for (int j = after_idx + 1; j < n; ++j) {
         const auto& op = ops[static_cast<size_t>(j)];
@@ -61,7 +73,8 @@ bool slot_read_after(const std::vector<OpNode>& ops, int after_idx, const std::s
 // ============================================================================
 // Pass 1a: Identity SCALE(1.0) DCE
 // ============================================================================
-void pass_eliminate_identity_scale(std::vector<OpNode>& ops) {
+void pass_eliminate_identity_scale(std::vector<OpNode>& ops,
+                                   const std::vector<std::string>& output_slots) {
     std::vector<OpNode> cleaned;
     cleaned.reserve(ops.size());
     std::unordered_map<std::string, std::string> alias;
@@ -84,12 +97,14 @@ void pass_eliminate_identity_scale(std::vector<OpNode>& ops) {
         if (!node.in2.empty()) node.in2 = resolve_alias(node.in2);
 
         if (node.op == OpType::SCALE && node.weight.empty() &&
+            node.attr.cast_dtype < 0 &&
             std::fabs(node.attr.scale - 1.0f) < 1e-7f &&
-            !node.in0.empty() && !node.out.empty() && node.out != "logits" &&
+            !node.in0.empty() && !node.out.empty() && !is_pinned_output(node.out, &output_slots) &&
             !writes_slot(node, node.in0)) {
             bool safe = true;
             for (size_t j = i + 1; j < ops.size(); ++j) {
-                if (writes_slot(ops[j], node.in0) && slot_read_after(ops, static_cast<int>(j) - 1, node.out)) {
+                if (writes_slot(ops[j], node.in0) &&
+                    slot_read_after(ops, static_cast<int>(j) - 1, node.out, &output_slots)) {
                     safe = false;
                     break;
                 }
@@ -110,8 +125,9 @@ void pass_eliminate_identity_scale(std::vector<OpNode>& ops) {
 // Folds variable-name & operand-order agnostic custom primitive subgraphs into
 // native fused OpTypes (LayerNorm, RMSNorm, L2Norm, SwiGLU, GeGLU, SiLU).
 // ============================================================================
-void pass_fold_custom_blocks(std::vector<OpNode>&      ops,
-                             std::vector<std::string>& folded_log) {
+void pass_fold_custom_blocks(std::vector<OpNode>&            ops,
+                             std::vector<std::string>&       folded_log,
+                             const std::vector<std::string>& output_slots) {
     bool changed = true;
     int  iter    = 0;
     while (changed && iter++ < 32) {
@@ -132,7 +148,7 @@ void pass_fold_custom_blocks(std::vector<OpNode>&      ops,
 
         auto only_read_within = [&](int def_idx, const std::unordered_set<int>& S) -> bool {
             const std::string& s = ops[static_cast<size_t>(def_idx)].out;
-            if (s.empty() || s == "logits") return false;
+            if (s.empty() || is_pinned_output(s, &output_slots)) return false;
             for (int j = def_idx + 1; j < n; ++j) {
                 const auto& op = ops[static_cast<size_t>(j)];
                 if (reads_slot(op, s) && !S.count(j)) return false;
@@ -639,9 +655,10 @@ void pass_fold_custom_blocks(std::vector<OpNode>&      ops,
 // ============================================================================
 // Pass 1b & 1c: Canonicalization & Target Capability Lowering
 // ============================================================================
-bool pass_canonicalize_and_lower(std::vector<OpNode>&      ops,
-                                 const TargetCapabilities& caps,
-                                 std::string&              out_err) {
+bool pass_canonicalize_and_lower(std::vector<OpNode>&            ops,
+                                 const TargetCapabilities&       caps,
+                                 std::string&                    out_err,
+                                 const std::vector<std::string>& output_slots) {
     // Track slots produced by dim-1 reductions so we don't swap broadcast scalars into in0
     std::unordered_set<std::string> scalar_slots;
     for (const auto& op : ops) {
@@ -679,7 +696,7 @@ bool pass_canonicalize_and_lower(std::vector<OpNode>&      ops,
                 !node.in0.empty() && !node.in1.empty() &&
                 !scalar_slots.count(node.in0) && !scalar_slots.count(node.in1) &&
                 node.in0 != "tokens" && node.in0 != "inputs" &&
-                !slot_read_after(ops, i, node.in0) && node.out != "logits") {
+                !slot_read_after(ops, i, node.in0, &output_slots) && !is_pinned_output(node.out, &output_slots)) {
                 const std::string old_out = node.out;
                 node.op  = OpType::RESIDUAL_ADD;
                 node.out = node.in0;
@@ -786,8 +803,9 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
             case OpType::SILU:
             case OpType::SIGMOID:
             case OpType::ADD_SCALAR:
-            case OpType::SCALE:
                 return !op.in0.empty() && op.in1.empty();
+            case OpType::SCALE:
+                return !op.in0.empty() && op.in1.empty() && op.attr.cast_dtype < 0;
             case OpType::EW_ADD:
             case OpType::EW_SUB:
             case OpType::EW_MUL:
@@ -921,8 +939,9 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
                 !rn.weight.empty() && r.out == rn.in0 && rn.out != r.out) {
                 // For EW_ADD, require in0 to die at step i (so Pass 6 coalesces r.out onto r.in0 in-place)
                 const bool ew_inplace_ok = (r.op == OpType::RESIDUAL_ADD) ||
-                                           (!slot_read_after(ops, i + 1, r.in0) &&
-                                            r.in0 != "tokens" && r.in0 != "inputs" && r.out != "logits");
+                                           (!slot_read_after(ops, i + 1, r.in0, &compiled.ir.output_slots) &&
+                                            r.in0 != "tokens" && r.in0 != "inputs" &&
+                                            !is_pinned_output(r.out, &compiled.ir.output_slots));
                 if (ew_inplace_ok) {
                     const DType drn = lookup_weight_dtype(rn.weight);
                     compiled.exec_plan.push_back({FusedStepKind::FusedResidualNorm, i, i + 2, drn, -1, -1});
@@ -949,6 +968,35 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
             }
         }
 
+        // 5a. FusedNormAdaLN: (RMS_NORM | LAYER_NORM) + ADALN_MODULATE (scale/shift)
+        if (caps.fuse_norm_adaln && i + 1 < n && !crosses_slice(i, i + 2)) {
+            const auto& nm  = ops[static_cast<size_t>(i)];
+            const auto& ada = ops[static_cast<size_t>(i + 1)];
+            if ((nm.op == OpType::RMS_NORM || nm.op == OpType::LAYER_NORM) &&
+                ada.op == OpType::ADALN_MODULATE &&
+                ada.attr.mod_shift_off >= 0 && ada.attr.mod_scale_off >= 0 &&
+                nm.layer_idx == ada.layer_idx && nm.out == ada.in0 &&
+                !slot_read_after(ops, i + 1, nm.out)) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedNormAdaLN, i, i + 2, DType::UNKNOWN, -1, -1});
+                i += 2;
+                continue;
+            }
+        }
+
+        // 5a2. FusedGateResidual: ADALN_MODULATE(gate_scale) + (EW_ADD | RESIDUAL_ADD)
+        if (caps.fuse_gate_residual && i + 1 < n && !crosses_slice(i, i + 2)) {
+            const auto& gt  = ops[static_cast<size_t>(i)];
+            const auto& add = ops[static_cast<size_t>(i + 1)];
+            if (gt.op == OpType::ADALN_MODULATE && gt.attr.mod_shift_off == -2 &&
+                is_residual_or_add(add) && gt.layer_idx == add.layer_idx &&
+                (add.in0 == gt.out || add.in1 == gt.out) &&
+                !slot_read_after(ops, i + 1, gt.out)) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedGateResidual, i, i + 2, DType::UNKNOWN, -1, -1});
+                i += 2;
+                continue;
+            }
+        }
+
         // 5b. FusedMoeRouterTopK: @optimize(moe) router scoring chain + TOPK fused in ONE kernel
         if (want_fuse_router_topk && is_router_score_op(ops[static_cast<size_t>(i)])) {
             const auto& first = ops[static_cast<size_t>(i)];
@@ -960,8 +1008,8 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
                 const auto& prev = ops[static_cast<size_t>(end - 1)];
                 const auto& cur  = ops[static_cast<size_t>(end)];
                 if (cur.layer_idx != first.layer_idx) break;
-                if (cur.in0 != prev.out || prev.out == "logits") break;
-                if (slot_read_after(ops, end, prev.out)) break;
+                if (cur.in0 != prev.out || is_pinned_output(prev.out, &compiled.ir.output_slots)) break;
+                if (slot_read_after(ops, end, prev.out, &compiled.ir.output_slots)) break;
                 if (cur.op == OpType::TOPK) {
                     fused_topk_end = end + 1;
                     break;
@@ -990,8 +1038,8 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
                 const auto& prev = ops[static_cast<size_t>(end - 1)];
                 const auto& cur  = ops[static_cast<size_t>(end)];
                 if (cur.layer_idx != first.layer_idx || !is_elem_chain_op(cur)) break;
-                if (cur.in0 != prev.out || prev.out == "logits") break;
-                if (slot_read_after(ops, end, prev.out)) break;
+                if (cur.in0 != prev.out || is_pinned_output(prev.out, &compiled.ir.output_slots)) break;
+                if (slot_read_after(ops, end, prev.out, &compiled.ir.output_slots)) break;
                 if (!cur.weight.empty() && !wset.count(cur.weight) && wset.size() >= 4u) break;
                 if (!cur.weight.empty()) wset.insert(cur.weight);
                 ++end;
@@ -1025,6 +1073,12 @@ void pass_allocate_phys_bufs_post_fusion(CompiledIR& compiled) {
     const auto& plan = compiled.exec_plan;
     std::unordered_map<std::string, LiveRange> ranges;
 
+    std::unordered_set<std::string> pinned_outputs;
+    pinned_outputs.insert("logits");
+    for (const auto& os : compiled.ir.output_slots) {
+        if (!os.empty()) pinned_outputs.insert(os);
+    }
+
     auto touch = [&](const std::string& s, int step_i) {
         if (s.empty() || s == "tokens" || s == "inputs") return;
         auto dim_it = compiled.slot_feature_dims.find(s);
@@ -1034,7 +1088,14 @@ void pass_allocate_phys_bufs_post_fusion(CompiledIR& compiled) {
         r.dim   = dim_it->second;
         r.start = std::min(r.start, step_i);
         r.end   = std::max(r.end, step_i);
-        if (s == "logits") r.pinned = true;
+        if (compiled.ir.input_slot_dims.count(s)) {
+            r.pinned = true;
+            r.start  = 0;
+        }
+        if (pinned_outputs.count(s)) {
+            r.pinned = true;
+            r.end    = std::max(r.end, static_cast<int>(plan.size()));
+        }
     };
 
     // Track coalescing candidates: (src_slot -> dst_slot) at step_i for EW_ADD in-place buffer sharing
@@ -1116,6 +1177,8 @@ void pass_allocate_phys_bufs_post_fusion(CompiledIR& compiled) {
                 for (const auto& eo : last.extra_outs) touch(eo, si);
                 break;
             }
+            case FusedStepKind::FusedNormAdaLN:
+            case FusedStepKind::FusedGateResidual:
             case FusedStepKind::FusedQKV:
             case FusedStepKind::FusedParallelLinear:
             case FusedStepKind::SingleOp: {
@@ -1281,6 +1344,8 @@ bool compile_ir(const ModelIR&            ir,
             eff_caps.fuse_rope_cache      = en;
             eff_caps.fuse_linear_residual = en;
             eff_caps.fuse_elem_chain      = en;
+            eff_caps.fuse_norm_adaln      = eff_caps.fuse_norm_adaln && en;
+            eff_caps.fuse_gate_residual   = eff_caps.fuse_gate_residual && en;
         }
     }
     result.target_caps = eff_caps;
@@ -1292,15 +1357,15 @@ bool compile_ir(const ModelIR&            ir,
     result.raw_ops_before_opt = static_cast<int>(result.ir.ops.size());
 
     // Pass 1a: Identity SCALE(1.0) DCE
-    pass_eliminate_identity_scale(result.ir.ops);
+    pass_eliminate_identity_scale(result.ir.ops, result.ir.output_slots);
 
     // Pass 1.5: Algebraic Custom-Block Subgraph Folding (RMSNorm/LayerNorm/SwiGLU/GeGLU/SiLU/L2Norm)
-    pass_fold_custom_blocks(result.ir.ops, result.folded_custom_blocks);
+    pass_fold_custom_blocks(result.ir.ops, result.folded_custom_blocks, result.ir.output_slots);
 
     // Pass 1b & 1c: Canonicalization & capability lowering
     {
         std::string pass_err;
-        if (!pass_canonicalize_and_lower(result.ir.ops, eff_caps, pass_err)) {
+        if (!pass_canonicalize_and_lower(result.ir.ops, eff_caps, pass_err, result.ir.output_slots)) {
             return fail(pass_err);
         }
     }
@@ -1407,6 +1472,9 @@ bool compile_ir(const ModelIR&            ir,
     }
     if (cfg_input_dim > 0) {
         set_slot_dim("inputs", cfg_input_dim);
+    }
+    for (const auto& [sname, sdim] : result.ir.input_slot_dims) {
+        if (sdim > 0) set_slot_dim(sname, sdim);
     }
 
     const int default_hd = (cfg_head_dim > 0) ? cfg_head_dim : (cfg_n_embd / std::max(1, cfg_n_head));
@@ -1649,7 +1717,9 @@ bool compile_ir(const ModelIR&            ir,
                 }
                 break;
             }
-            case OpType::CONV2D: {
+            case OpType::CONV2D:
+            case OpType::CONV3D:
+            case OpType::CONV_TRANSPOSE_1D: {
                 int out_c = sh.in0_dim;
                 auto wit = weight_shapes.find(node.weight);
                 if (wit != weight_shapes.end() && !wit->second.dims.empty()) {
@@ -1661,7 +1731,23 @@ bool compile_ir(const ModelIR&            ir,
                 }
                 break;
             }
+            case OpType::DEPTH_TO_SPACE_3D: {
+                const int up_prod = std::max(1, node.attr.up_t) * std::max(1, node.attr.up_h) * std::max(1, node.attr.up_w);
+                if (sh.in0_dim > 0) {
+                    const int out_c = std::max(1, sh.in0_dim / up_prod);
+                    set_slot_dim(node.out, out_c);
+                    sh.out_dim = out_c;
+                }
+                break;
+            }
             case OpType::SLICE: {
+                if (node.attr.axis == 0 || node.attr.axis == -2) {
+                    if (sh.in0_dim > 0) {
+                        set_slot_dim(node.out, sh.in0_dim);
+                        sh.out_dim = sh.in0_dim;
+                    }
+                    break;
+                }
                 const int off = node.attr.slice_offset;
                 const int len = node.attr.slice_len;
                 if (off < 0 || len <= 0 || (sh.in0_dim > 0 && off + len > sh.in0_dim)) {
@@ -1673,10 +1759,28 @@ bool compile_ir(const ModelIR&            ir,
                 sh.out_dim = len;
                 break;
             }
+            case OpType::SCALE: {
+                int d = sh.in0_dim;
+                if (node.in0.empty() && !node.weight.empty()) {
+                    if (node.attr.reshape_dim > 0) {
+                        d = node.attr.reshape_dim;
+                    } else {
+                        d = lookup_weight_in_dim(weight_shapes, node.weight);
+                    }
+                }
+                if (d > 0) {
+                    set_slot_dim(node.out, d);
+                    sh.out_dim = d;
+                }
+                break;
+            }
             case OpType::RMS_NORM:
             case OpType::LAYER_NORM:
             case OpType::GROUP_NORM:
             case OpType::SPATIAL_2D:
+            case OpType::SNAKE_BETA:
+            case OpType::APPLY_ROPE:
+            case OpType::ADALN_MODULATE:
             case OpType::SOFTMAX:
             case OpType::RELU:
             case OpType::GELU:
@@ -1700,7 +1804,6 @@ bool compile_ir(const ModelIR&            ir,
             case OpType::TRANSPOSE:
             case OpType::SWIGLU:
             case OpType::GEGLU:
-            case OpType::SCALE:
             case OpType::LOGIT_SOFTCAP:
             case OpType::RESIDUAL_ADD:
             case OpType::HC_INJECT:
@@ -1990,6 +2093,9 @@ bool compile_ir(const ModelIR&            ir,
 
         std::unordered_set<std::string> live;
         live.insert("logits");
+        for (const auto& os : result.ir.output_slots) {
+            if (!os.empty()) live.insert(os);
+        }
         for (int i = static_cast<int>(result.ir.ops.size()) - 1; i >= slice_op; --i) {
             const OpNode& op = result.ir.ops[static_cast<size_t>(i)];
             if (op.op != OpType::RESIDUAL_ADD && op.op != OpType::HC_INJECT) {
@@ -2087,6 +2193,8 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
             case FusedStepKind::FusedLinearResidual: return "FusedLinearResidual";
             case FusedStepKind::FusedElemChain:      return "FusedElemChain";
             case FusedStepKind::FusedMoeRouterTopK:  return "FusedMoeRouterTopK";
+            case FusedStepKind::FusedNormAdaLN:      return "FusedNormAdaLN";
+            case FusedStepKind::FusedGateResidual:   return "FusedGateResidual";
         }
         return "Unknown";
     };
@@ -2102,6 +2210,8 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
         {"FusedLinearResidual", 0},
         {"FusedElemChain",      0},
         {"FusedMoeRouterTopK",  0},
+        {"FusedNormAdaLN",      0},
+        {"FusedGateResidual",   0},
     };
     int total_fused_steps = 0;
     for (const auto& st : compiled.exec_plan) {
@@ -2123,7 +2233,7 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
     bool first_b = true;
     for (const char* k : {"FusedQKV", "FusedParallelLinear", "FusedGateUpSwiGLU", "FusedGateUpGeGLU",
                           "FusedRopeCache", "FusedResidualNorm", "FusedLinearResidual",
-                          "FusedElemChain", "FusedMoeRouterTopK"}) {
+                          "FusedElemChain", "FusedMoeRouterTopK", "FusedNormAdaLN", "FusedGateResidual"}) {
         const int c = fused_counts[k].get<int>();
         if (c > 0) {
             if (!first_b) breakdown << ", ";
@@ -2244,7 +2354,11 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
     } else {
         compute_json["flash_attention"] = nullptr;
     }
-    compute_json["attn_block_k"] = compiled.compute_schedule.attn_block_k;
+    compute_json["attn_block_k"]         = compiled.compute_schedule.attn_block_k;
+    compute_json["ffn_chunk_tokens"]     = compiled.compute_schedule.ffn_chunk_tokens;
+    compute_json["periodic_eval_layers"] = compiled.compute_schedule.periodic_eval_layers;
+    compute_json["keep_fp32_weights"]    = compiled.compute_schedule.keep_fp32_weights;
+    compute_json["cache_inputs"]         = compiled.compute_schedule.cache_inputs;
 
     if (compiled.compute_schedule.enabled) {
         std::ostringstream cparts;
@@ -2269,6 +2383,24 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
         if (compiled.compute_schedule.flash_attention.has_value()) {
             add_cp(std::string("flash_attention=") + (*compiled.compute_schedule.flash_attention ? "true" : "false") +
                    " (block_k=" + std::to_string(compiled.compute_schedule.attn_block_k) + ")");
+        }
+        if (compiled.compute_schedule.ffn_chunk_tokens > 0) {
+            add_cp("ffn_chunk_tokens=" + std::to_string(compiled.compute_schedule.ffn_chunk_tokens));
+        }
+        if (compiled.compute_schedule.periodic_eval_layers > 0) {
+            add_cp("periodic_eval_layers=" + std::to_string(compiled.compute_schedule.periodic_eval_layers));
+        }
+        if (compiled.compute_schedule.keep_fp32_weights) {
+            add_cp("keep_fp32_weights=true");
+        }
+        if (!compiled.compute_schedule.cache_inputs.empty()) {
+            std::string ci_s = "cache_inputs=[";
+            for (size_t i = 0; i < compiled.compute_schedule.cache_inputs.size(); ++i) {
+                if (i) ci_s += ",";
+                ci_s += compiled.compute_schedule.cache_inputs[i];
+            }
+            ci_s += "]";
+            add_cp(ci_s);
         }
         zh << "\n• @optimize(forward) 单机计算调度 (ComputeSchedule): "
            << (cparts.str().empty() ? "default" : cparts.str());

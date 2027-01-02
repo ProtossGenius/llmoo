@@ -19,6 +19,7 @@ public:
     void init(const VocabData& vocab);
     bool load_tiktoken(const std::string& model_dir);
     bool load_hf_tokenizer_json(const std::string& model_dir_or_file);
+    bool load_hf_vocab_merges(const std::string& model_dir);
 
     std::vector<int32_t> encode(const String& text, bool add_bos = true) const;
     String               decode_token(int32_t token_id) const;

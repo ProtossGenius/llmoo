@@ -413,12 +413,23 @@ bool kernel_shape_for_step(const CompiledIR& compiled, const FusedExecStep& step
     out = LinearShapeKey{};
     switch (step.kind) {
         case FusedStepKind::SingleOp: {
+            const auto& op0 = ops[static_cast<size_t>(step.op_begin)];
+            const auto& sh0 = compiled.op_shapes[static_cast<size_t>(step.op_begin)];
+            if ((op0.op == OpType::BIDIR_ATTENTION || op0.op == OpType::CROSS_ATTENTION) && sh0.head_dim > 0) {
+                const int nh  = std::max(1, sh0.n_head);
+                const int nkv = (sh0.n_head_kv > 0) ? sh0.n_head_kv : nh;
+                out.op_class  = KernelOpClass::Attention;
+                out.K         = sh0.head_dim;
+                out.N         = {nh, nkv};
+                out.dtype     = DType::F16;
+                return true;
+            }
             if (!lin_ok(step.op_begin)) return false;
             out.dtype = op_dt(step.op_begin);
             if (out.dtype == DType::UNKNOWN) return false;
             out.op_class = KernelOpClass::Linear;
-            out.K        = compiled.op_shapes[static_cast<size_t>(step.op_begin)].in0_dim;
-            out.N        = {compiled.op_shapes[static_cast<size_t>(step.op_begin)].out_dim};
+            out.K        = sh0.in0_dim;
+            out.N        = {sh0.out_dim};
             return true;
         }
         case FusedStepKind::FusedLinearResidual: {
@@ -571,39 +582,47 @@ int autotune_linear_kernels(Backend&                              be,
     // 逐形状加载（峰值显存 = 单形状 R 个副本 <= rep_budget_bytes），避免与已驻留的大模型争抢显存
     for (const auto& s : shapes) {
         if (s.K <= 0 || s.N.empty() || s.dtype == DType::UNKNOWN) continue;
-        const int K = s.K;
+        const bool is_attn = (s.op_class == KernelOpClass::Attention);
+        const int  attn_nh = is_attn ? std::max(1, s.N[0]) : 1;
+        const int  attn_hd = is_attn ? s.K : 0;
+        const int  K       = is_attn ? (attn_nh * attn_hd) : s.K;
 
-        // 每个 rep 内的权重矩阵（Linear: 1 个；GateUp: gate+up；QKV: q,k,v）及各自分支 dtype
+        // 每个 rep 内的权重矩阵（Linear: 1 个；GateUp: gate+up；QKV: q,k,v；Attention: 无额外线性权重）及各自分支 dtype
         std::vector<DType> part_dt;
-        if (s.op_class == KernelOpClass::GateUp) {
-            part_dt = (s.part_dtypes.size() == 2) ? s.part_dtypes : std::vector<DType>{s.dtype, s.dtype};
+        std::vector<int>   part_n;
+        int                reps = 1;
+        if (is_attn) {
+            reps = std::clamp(opts.max_reps, 1, 4);
         } else {
-            part_dt = (s.part_dtypes.size() == s.N.size()) ? s.part_dtypes : std::vector<DType>(s.N.size(), s.dtype);
-        }
-        size_t max_row_b = 1;
-        for (DType dt : part_dt) max_row_b = std::max(max_row_b, dtype_nbytes(dt, static_cast<size_t>(K)));
-        const size_t per_part_budget = opts.max_weight_bytes / std::max<size_t>(1, part_dt.size());
-        int n_cap = static_cast<int>(std::max<size_t>(64, per_part_budget / max_row_b));
-        n_cap     = (n_cap >= 128) ? (n_cap / 64) * 64 : n_cap;
+            if (s.op_class == KernelOpClass::GateUp) {
+                part_dt = (s.part_dtypes.size() == 2) ? s.part_dtypes : std::vector<DType>{s.dtype, s.dtype};
+            } else {
+                part_dt = (s.part_dtypes.size() == s.N.size()) ? s.part_dtypes : std::vector<DType>(s.N.size(), s.dtype);
+            }
+            size_t max_row_b = 1;
+            for (DType dt : part_dt) max_row_b = std::max(max_row_b, dtype_nbytes(dt, static_cast<size_t>(K)));
+            const size_t per_part_budget = opts.max_weight_bytes / std::max<size_t>(1, part_dt.size());
+            int n_cap = static_cast<int>(std::max<size_t>(64, per_part_budget / max_row_b));
+            n_cap     = (n_cap >= 128) ? (n_cap / 64) * 64 : n_cap;
 
-        std::vector<int> part_n;
-        if (s.op_class == KernelOpClass::GateUp) {
-            part_n = {std::min(s.N[0], n_cap), std::min(s.N[0], n_cap)};
-        } else {
-            for (int n : s.N) part_n.push_back(std::min(n, n_cap));
+            if (s.op_class == KernelOpClass::GateUp) {
+                part_n = {std::min(s.N[0], n_cap), std::min(s.N[0], n_cap)};
+            } else {
+                for (int n : s.N) part_n.push_back(std::min(n, n_cap));
+            }
+            size_t rep_bytes = 0;
+            for (size_t j = 0; j < part_n.size(); ++j) {
+                rep_bytes += std::max<size_t>(1, dtype_nbytes(part_dt[j], static_cast<size_t>(K))) *
+                             static_cast<size_t>(part_n[j]);
+            }
+            reps = static_cast<int>(std::clamp<size_t>(opts.rep_budget_bytes / std::max<size_t>(1, rep_bytes), 1,
+                                                       static_cast<size_t>(std::max(1, opts.max_reps))));
         }
-        size_t rep_bytes = 0;
-        for (size_t j = 0; j < part_n.size(); ++j) {
-            rep_bytes += std::max<size_t>(1, dtype_nbytes(part_dt[j], static_cast<size_t>(K))) *
-                         static_cast<size_t>(part_n[j]);
-        }
-        const int reps = static_cast<int>(std::clamp<size_t>(opts.rep_budget_bytes / std::max<size_t>(1, rep_bytes), 1,
-                                                             static_cast<size_t>(std::max(1, opts.max_reps))));
         auto wname = [](int r, size_t j) {
             return "tune.w" + std::to_string(r) + "_" + std::to_string(j) + ".weight";
         };
 
-        const int tail_dim    = part_n.back();
+        const int  tail_dim   = is_attn ? K : part_n.back();
         const bool use_lmhead = ((tail_dim % 32) == 0);
         constexpr int kTuneVocab = 64;
 
@@ -617,14 +636,19 @@ int autotune_linear_kernels(Backend&                              be,
                 .set("n_ctx", std::max(64, max_m * 2))
                 .set("n_vocab", use_lmhead ? kTuneVocab : tail_dim)
                 .set("n_embd", K);
+            if (is_attn) {
+                pm.cfg.set("n_head", attn_nh).set("n_head_kv", attn_nh).set("head_dim", attn_hd);
+            }
             auto ert = make_synthetic_weight_matrix("tune.embd.weight", K, 16, DType::F32);
             pm.weight_shapes["tune.embd.weight"] = TensorShape{{K, 16}, DType::F32, ert.bytes.size()};
             pm.tensors.push_back(std::move(ert));
-            for (int r = 0; r < reps; ++r) {
-                for (size_t j = 0; j < part_n.size(); ++j) {
-                    auto rt = make_synthetic_weight_matrix(wname(r, j), K, part_n[j], part_dt[j]);
-                    pm.weight_shapes[wname(r, j)] = TensorShape{{K, part_n[j]}, part_dt[j], rt.bytes.size()};
-                    pm.tensors.push_back(std::move(rt));
+            if (!is_attn) {
+                for (int r = 0; r < reps; ++r) {
+                    for (size_t j = 0; j < part_n.size(); ++j) {
+                        auto rt = make_synthetic_weight_matrix(wname(r, j), K, part_n[j], part_dt[j]);
+                        pm.weight_shapes[wname(r, j)] = TensorShape{{K, part_n[j]}, part_dt[j], rt.bytes.size()};
+                        pm.tensors.push_back(std::move(rt));
+                    }
                 }
             }
             if (use_lmhead) {
@@ -662,7 +686,14 @@ int autotune_linear_kernels(Backend&                              be,
             const bool last  = (r + 1 == reps);
             const auto rs    = std::to_string(r);
             Slot       rep_y{};
-            if (s.op_class == KernelOpClass::GateUp) {
+            if (is_attn) {
+                OpAttr a{};
+                a.n_head   = attn_nh;
+                a.head_dim = attn_hd;
+                a.scale    = 1.0f / std::sqrt(static_cast<float>(std::max(1, attn_hd)));
+                rep_y      = x0 >> bidir_attention(x0, x0, a) >>
+                             ((!use_lmhead && !chain_outputs && last) ? gb.logits : gb.var("tune.y" + rs));
+            } else if (s.op_class == KernelOpClass::GateUp) {
                 Slot g = x0 >> linear(wname(r, 0)) >> gb.var("tune.g" + rs);
                 Slot u = x0 >> linear(wname(r, 1)) >> gb.var("tune.u" + rs);
                 rep_y  = u >> swiglu(g) >> ((!use_lmhead && !chain_outputs && last) ? gb.logits : gb.var("tune.y" + rs));
@@ -713,6 +744,8 @@ int autotune_linear_kernels(Backend&                              be,
             const bool match =
                 (s.op_class == KernelOpClass::Linear && st.kind == FusedStepKind::SingleOp &&
                  op0.op == OpType::LINEAR) ||
+                (s.op_class == KernelOpClass::Attention && st.kind == FusedStepKind::SingleOp &&
+                 op0.op == OpType::BIDIR_ATTENTION) ||
                 (s.op_class == KernelOpClass::GateUp && st.kind == FusedStepKind::FusedGateUpSwiGLU) ||
                 (s.op_class == KernelOpClass::QKV && st.kind == FusedStepKind::FusedQKV);
             if (match) tgt_steps.push_back(si);

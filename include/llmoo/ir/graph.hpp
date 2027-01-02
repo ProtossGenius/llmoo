@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -66,20 +67,28 @@ struct ComputeScheduleSpec {
     std::optional<bool>  fuse_epilogues;               // toggles fuse_residual_norm, fuse_rope_cache, fuse_linear_residual, fuse_elem_chain
     std::optional<bool>  flash_attention;              // records flash attention preference
     int                  attn_block_k            = 64; // KV tile block size for flash attention
+    int                  ffn_chunk_tokens        = 0;  // >0: chunk large DiT FFN matmuls along token axis to cap peak activation RAM
+    int                  periodic_eval_layers    = 0;  // >0: lazily flush / materialize every N transformer layers (MLX)
+    bool                 keep_fp32_weights       = false; // true: keep F32 weights & FP32 input slots in IEEE-754 F32 (disables TF32/BF16 downcast)
+    std::vector<std::string> cache_inputs;             // loop-invariant conditioning input slots eligible for pure subgraph memoization across steps
 };
 
 struct ModelIR {
-    std::string                  arch_name;
-    int                          input_feature_dim  = 0;
-    int                          output_feature_dim = 0;
-    std::vector<CachedVarDecl>   cached_vars;
-    std::vector<OpNode>          ops;
-    std::vector<MoeScheduleSpec> moe_schedules;
-    ServingScheduleSpec          serving_schedule;
-    ComputeScheduleSpec          compute_schedule;
-    std::vector<std::string>     llm_end_flags;
-    std::string                  encoder_plugin;
-    std::string                  decoder_plugin;
+    std::string                             arch_name;
+    int                                     input_feature_dim  = 0;
+    int                                     output_feature_dim = 0;
+    std::unordered_map<std::string, int>    input_slot_dims;
+    std::unordered_map<std::string, DType>  input_slot_dtypes;
+    std::vector<std::string>                input_param_names;
+    std::vector<std::string>                output_slots;
+    std::vector<CachedVarDecl>              cached_vars;
+    std::vector<OpNode>                     ops;
+    std::vector<MoeScheduleSpec>            moe_schedules;
+    ServingScheduleSpec                     serving_schedule;
+    ComputeScheduleSpec                     compute_schedule;
+    std::vector<std::string>                llm_end_flags;
+    std::string                             encoder_plugin;
+    std::string                             decoder_plugin;
 };
 
 struct GraphBuilder;
@@ -107,7 +116,7 @@ struct CacheSetDesc     { std::string cache_name; };
 struct GqaAttnDesc      { std::string k_slot; std::string v_slot; OpAttr attr{}; };
 struct SwiGLUDesc       { std::string gate_slot; };
 struct ReluDesc         {};
-struct GeluDesc         {};
+struct GeluDesc         { bool tanh_approx = false; };
 struct SiluDesc         {};
 struct SigmoidDesc      {};
 struct ResidualDesc     { std::string target_slot; };
@@ -121,7 +130,7 @@ struct SparseMoeDesc    { std::string prefix; };
 struct CascadeGqaDesc   { std::string prefix_k_cache; std::string prefix_v_cache; std::string suffix_k_slot; std::string suffix_v_slot; };
 struct GegluDesc        { std::string gate_slot; };
 struct LayerNormDesc    { std::string weight; std::string bias; OpAttr attr{}; };
-struct SliceQkvDesc     { std::string k_slot; std::string v_slot; };
+struct SliceQkvDesc     { std::string k_slot; std::string v_slot; OpAttr attr{}; };
 struct SpatialMergeDesc {};
 struct BidirAttnDesc    { std::string k_slot; std::string v_slot; OpAttr attr{}; };
 struct LogitSoftcapDesc { float softcap = 0.0f; };
@@ -131,7 +140,7 @@ struct EwSubDesc        { std::string other_slot; std::string weight; };
 struct EwDivDesc        { std::string other_slot; std::string weight; };
 struct EwMinMaxDesc     { std::string other_slot; std::string weight; bool is_min = false; };
 struct ScaleDesc        { float factor = 1.0f; std::string weight_scalar; };
-struct SliceFeatDesc    { int offset = 0; int len = 0; };
+struct SliceFeatDesc    { int offset = 0; int len = 0; int axis = -1; std::string range_slot; };
 struct Conv1dDesc       { std::string weight; std::string bias; OpAttr attr{}; };
 struct CrossAttnDesc    { std::string k_slot; std::string v_slot; OpAttr attr{}; };
 struct MeanPoolDesc     {};
@@ -170,6 +179,12 @@ struct MoeDispatchDesc  {
     std::string down_weight;
     OpAttr      attr{};
 };
+struct Conv3dDesc          { std::string weight; std::string bias; OpAttr attr{}; };
+struct DepthToSpace3dDesc  { OpAttr attr{}; };
+struct ConvTranspose1dDesc { std::string weight; std::string bias; OpAttr attr{}; };
+struct SnakeBetaDesc       { std::string alpha_w; std::string beta_w; std::string up_filt; std::string down_filt; OpAttr attr{}; };
+struct ApplyRopeDesc       { std::string cos_slot; std::string sin_slot; OpAttr attr{}; };
+struct AdaLnModulateDesc   { std::string mod_slot; std::string idx_slot; std::string table_w; OpAttr attr{}; };
 
 inline EmbeddingDesc    embedding(std::string w) { return {std::move(w)}; }
 inline RmsNormDesc      rmsnorm(std::string w, OpAttr attr = {}) { return {std::move(w), attr}; }
@@ -181,7 +196,7 @@ inline CacheSetDesc     cache_set(const CachedVar& c) { return {c.name}; }
 inline GqaAttnDesc      gqa_attention(const Slot& k, const Slot& v, OpAttr attr = {}) { return {k.name, v.name, attr}; }
 inline SwiGLUDesc       swiglu(const Slot& gate) { return {gate.name}; }
 inline ReluDesc         relu() { return {}; }
-inline GeluDesc         gelu() { return {}; }
+inline GeluDesc         gelu(bool tanh_approx = false) { return {tanh_approx}; }
 inline SiluDesc         silu() { return {}; }
 inline SigmoidDesc      sigmoid() { return {}; }
 inline ResidualDesc     residual_add(const Slot& target) { return {target.name}; }
@@ -221,7 +236,7 @@ inline CascadeGqaDesc   cascade_gqa_attention(const CachedVar& prefix_k_cache,
 }
 inline GegluDesc        geglu(const Slot& gate) { return {gate.name}; }
 inline LayerNormDesc    layernorm(std::string w, std::string b = "", OpAttr attr = {}) { return {std::move(w), std::move(b), attr}; }
-inline SliceQkvDesc     slice_qkv(const Slot& k_out, const Slot& v_out) { return {k_out.name, v_out.name}; }
+inline SliceQkvDesc     slice_qkv(const Slot& k_out, const Slot& v_out, OpAttr attr = {}) { return {k_out.name, v_out.name, attr}; }
 inline SpatialMergeDesc spatial_merge() { return {}; }
 inline BidirAttnDesc    bidir_attention(const Slot& k, const Slot& v, OpAttr attr = {}) { return {k.name, v.name, attr}; }
 inline LogitSoftcapDesc logit_softcap(float cap = 0.0f) { return {cap}; }
@@ -239,7 +254,9 @@ inline EwMinMaxDesc     ew_max(const Slot& other) { return {other.name, "", fals
 inline EwMinMaxDesc     ew_min(const Slot& other) { return {other.name, "", true}; }
 inline ScaleDesc        scale(float factor) { return {factor, ""}; }
 inline ScaleDesc        scale_weight(std::string weight_scalar) { return {1.0f, std::move(weight_scalar)}; }
-inline SliceFeatDesc    slice_feat(int offset, int len) { return {offset, len}; }
+inline SliceFeatDesc    slice_feat(int offset, int len) { return {offset, len, -1, ""}; }
+inline SliceFeatDesc    slice_rows(int offset, int len = 0) { return {offset, len, 0, ""}; }
+inline SliceFeatDesc    slice_rows_dyn(const Slot& range_slot) { return {0, 0, 0, range_slot.name}; }
 inline Conv1dDesc       conv1d(std::string w, std::string b = "", OpAttr attr = {}) { return {std::move(w), std::move(b), attr}; }
 inline CrossAttnDesc    cross_attention(const Slot& k, const Slot& v, OpAttr attr = {}) { return {k.name, v.name, attr}; }
 inline MeanPoolDesc     mean_pool() { return {}; }
@@ -323,6 +340,38 @@ inline MoeDispatchDesc  moe_dispatch_prefix(const Slot& probs,
     a.n_experts   = n_experts;
     a.moe_block_m = block_m;
     return {probs.name, idx.name, std::move(prefix), "", "", a};
+}
+inline Conv3dDesc conv3d(std::string w, std::string b = "", OpAttr attr = {}) {
+    return {std::move(w), std::move(b), attr};
+}
+inline DepthToSpace3dDesc depth_to_space_3d(int up_t = 1, int up_h = 1, int up_w = 1, int drop_t = 0, int mode = 0) {
+    OpAttr a{};
+    a.up_t = up_t; a.up_h = up_h; a.up_w = up_w; a.drop_t = drop_t; a.spatial_mode = mode;
+    return {a};
+}
+inline ConvTranspose1dDesc conv_transpose1d(std::string w, std::string b = "", OpAttr attr = {}) {
+    return {std::move(w), std::move(b), attr};
+}
+inline SnakeBetaDesc snake_beta(std::string alpha_w, std::string beta_w,
+                                std::string up_filt = "", std::string down_filt = "", OpAttr attr = {}) {
+    return {std::move(alpha_w), std::move(beta_w), std::move(up_filt), std::move(down_filt), attr};
+}
+inline ApplyRopeDesc apply_rope(const Slot& cos_s, const Slot& sin_s, OpAttr attr = {}) {
+    return {cos_s.name, sin_s.name, attr};
+}
+inline AdaLnModulateDesc adaln_modulate(const Slot& mod_s, std::string table_w = "",
+                                        int scale_off = 0, int shift_off = 1, const std::string& idx_slot = "") {
+    OpAttr a{};
+    a.mod_scale_off = scale_off;
+    a.mod_shift_off = shift_off;
+    return {mod_s.name, idx_slot, std::move(table_w), a};
+}
+inline AdaLnModulateDesc gate_scale(const Slot& mod_s, std::string table_w = "",
+                                    int gate_off = 0, const std::string& idx_slot = "") {
+    OpAttr a{};
+    a.mod_scale_off = gate_off;
+    a.mod_shift_off = -2;
+    return {mod_s.name, idx_slot, std::move(table_w), a};
 }
 
 // ============================================================================
@@ -434,6 +483,7 @@ inline Slot operator>>(const PendingOp<LayerNormDesc>& p, const Slot& out) {
 inline Slot operator>>(const PendingOp<SliceQkvDesc>& p, const Slot& q_out) {
     OpNode n{OpType::SLICE_QKV, -1, p.in.name, "", "", q_out.name, "", "", "", {}};
     n.extra_outs = {p.desc.k_slot, p.desc.v_slot};
+    n.attr       = p.desc.attr;
     p.in.graph->emit(std::move(n));
     return q_out;
 }
@@ -662,9 +712,10 @@ inline Slot operator>>(const PendingOp<ScaleDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<SliceFeatDesc>& p, const Slot& out) {
-    OpNode n{OpType::SLICE, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    OpNode n{OpType::SLICE, -1, p.in.name, p.desc.range_slot, "", out.name, "", "", "", {}};
     n.attr.slice_offset = p.desc.offset;
     n.attr.slice_len    = p.desc.len;
+    n.attr.axis         = p.desc.axis;
     p.in.graph->emit(std::move(n));
     return out;
 }
@@ -757,7 +808,9 @@ inline Slot operator>>(const PendingOp<ReluDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<GeluDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::GELU, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    OpNode n{OpType::GELU, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.gelu_tanh = p.desc.tanh_approx;
+    p.in.graph->emit(std::move(n));
     return out;
 }
 
@@ -807,6 +860,50 @@ inline Slot operator>>(const PendingOp<SparseMoeDesc>& p, const Slot& out) {
 inline Slot operator>>(const PendingOp<CascadeGqaDesc>& p, const Slot& out) {
     p.in.graph->emit({OpType::CASCADE_GQA_ATTENTION, -1, p.in.name, p.desc.suffix_k_slot, p.desc.suffix_v_slot,
                       out.name, "", "", "", {p.desc.prefix_k_cache, p.desc.prefix_v_cache}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<Conv3dDesc>& p, const Slot& out) {
+    OpNode n{OpType::CONV3D, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias, "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<DepthToSpace3dDesc>& p, const Slot& out) {
+    OpNode n{OpType::DEPTH_TO_SPACE_3D, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<ConvTranspose1dDesc>& p, const Slot& out) {
+    OpNode n{OpType::CONV_TRANSPOSE_1D, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias, "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SnakeBetaDesc>& p, const Slot& out) {
+    OpNode n{OpType::SNAKE_BETA, -1, p.in.name, "", "", out.name, p.desc.alpha_w, p.desc.beta_w, "", {}};
+    n.attr        = p.desc.attr;
+    n.aux_weight  = p.desc.up_filt;
+    n.aux_weight2 = p.desc.down_filt;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<ApplyRopeDesc>& p, const Slot& out) {
+    OpNode n{OpType::APPLY_ROPE, -1, p.in.name, p.desc.cos_slot, p.desc.sin_slot, out.name, "", "", "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<AdaLnModulateDesc>& p, const Slot& out) {
+    OpNode n{OpType::ADALN_MODULATE, -1, p.in.name, p.desc.mod_slot, p.desc.idx_slot, out.name, p.desc.table_w, "", "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
     return out;
 }
 

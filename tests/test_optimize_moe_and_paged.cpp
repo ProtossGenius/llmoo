@@ -47,7 +47,7 @@ TEST(OptimizeMoeAndPagedTest, Step0_OpMask128BitBackwardsCompatibility) {
     FAIL() << "LLMOO_HAS_OPTIMIZE_OPS must be defined";
 #endif
     static_assert(kOpTypeCount <= 128, "OpType must fit in 128-bit OpMask");
-    EXPECT_EQ(kOpTypeCount, 66u);
+    EXPECT_EQ(kOpTypeCount, 72u);
 
     // Backwards-compatible legacy operations on OpMask
     TargetCapabilities caps;

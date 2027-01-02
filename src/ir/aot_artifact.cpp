@@ -66,6 +66,8 @@ const char* fused_step_kind_str(FusedStepKind k) noexcept {
         case FusedStepKind::FusedLinearResidual: return "FusedLinearResidual";
         case FusedStepKind::FusedElemChain:      return "FusedElemChain";
         case FusedStepKind::FusedMoeRouterTopK:  return "FusedMoeRouterTopK";
+        case FusedStepKind::FusedNormAdaLN:      return "FusedNormAdaLN";
+        case FusedStepKind::FusedGateResidual:   return "FusedGateResidual";
     }
     return "SingleOp";
 }
@@ -80,6 +82,8 @@ FusedStepKind parse_fused_step_kind(const std::string& s) noexcept {
     if (s == "FusedLinearResidual") return FusedStepKind::FusedLinearResidual;
     if (s == "FusedElemChain")      return FusedStepKind::FusedElemChain;
     if (s == "FusedMoeRouterTopK")  return FusedStepKind::FusedMoeRouterTopK;
+    if (s == "FusedNormAdaLN")      return FusedStepKind::FusedNormAdaLN;
+    if (s == "FusedGateResidual")   return FusedStepKind::FusedGateResidual;
     return FusedStepKind::SingleOp;
 }
 
@@ -167,6 +171,22 @@ nlohmann::json op_attr_to_json(const OpAttr& a) {
     put_b("moe_capacity_drop", a.moe_capacity_drop, def.moe_capacity_drop);
     put_b("moe_grouped_gemm",  a.moe_grouped_gemm,  def.moe_grouped_gemm);
     put_b("moe_fuse_gate_up",  a.moe_fuse_gate_up,  def.moe_fuse_gate_up);
+    put_i("kernel_t",          a.kernel_t,          def.kernel_t);
+    put_i("stride_t",          a.stride_t,          def.stride_t);
+    put_i("stride_h",          a.stride_h,          def.stride_h);
+    put_i("stride_w",          a.stride_w,          def.stride_w);
+    put_i("pad_t",             a.pad_t,             def.pad_t);
+    put_i("pad_h",             a.pad_h,             def.pad_h);
+    put_i("pad_w",             a.pad_w,             def.pad_w);
+    put_i("pad_mode",          a.pad_mode,          def.pad_mode);
+    put_i("up_t",              a.up_t,              def.up_t);
+    put_i("up_h",              a.up_h,              def.up_h);
+    put_i("up_w",              a.up_w,              def.up_w);
+    put_i("drop_t",            a.drop_t,            def.drop_t);
+    put_i("mod_scale_off",     a.mod_scale_off,     def.mod_scale_off);
+    put_i("mod_shift_off",     a.mod_shift_off,     def.mod_shift_off);
+    put_b("gelu_tanh",         a.gelu_tanh,         def.gelu_tanh);
+    put_i("cast_dtype",        a.cast_dtype,        def.cast_dtype);
     return j;
 }
 
@@ -219,6 +239,22 @@ OpAttr op_attr_from_json(const nlohmann::json& j) {
     a.moe_capacity_drop = j.value("moe_capacity_drop", a.moe_capacity_drop);
     a.moe_grouped_gemm  = j.value("moe_grouped_gemm",  a.moe_grouped_gemm);
     a.moe_fuse_gate_up  = j.value("moe_fuse_gate_up",  a.moe_fuse_gate_up);
+    a.kernel_t          = j.value("kernel_t",          a.kernel_t);
+    a.stride_t          = j.value("stride_t",          a.stride_t);
+    a.stride_h          = j.value("stride_h",          a.stride_h);
+    a.stride_w          = j.value("stride_w",          a.stride_w);
+    a.pad_t             = j.value("pad_t",             a.pad_t);
+    a.pad_h             = j.value("pad_h",             a.pad_h);
+    a.pad_w             = j.value("pad_w",             a.pad_w);
+    a.pad_mode          = j.value("pad_mode",          a.pad_mode);
+    a.up_t              = j.value("up_t",              a.up_t);
+    a.up_h              = j.value("up_h",              a.up_h);
+    a.up_w              = j.value("up_w",              a.up_w);
+    a.drop_t            = j.value("drop_t",            a.drop_t);
+    a.mod_scale_off     = j.value("mod_scale_off",     a.mod_scale_off);
+    a.mod_shift_off     = j.value("mod_shift_off",     a.mod_shift_off);
+    a.gelu_tanh         = j.value("gelu_tanh",         a.gelu_tanh);
+    a.cast_dtype        = j.value("cast_dtype",        a.cast_dtype);
     return a;
 }
 
@@ -684,8 +720,10 @@ nlohmann::json serialize_compiled_ir_json(const CompiledIR& c) {
         if (!op.weight.empty())       oj["weight"]     = op.weight;
         if (!op.bias.empty())         oj["bias"]       = op.bias;
         if (!op.out2.empty())         oj["out2"]       = op.out2;
-        if (!op.cache_refs.empty())   oj["cache_refs"] = op.cache_refs;
-        if (!op.extra_outs.empty())   oj["extra_outs"] = op.extra_outs;
+        if (!op.cache_refs.empty())   oj["cache_refs"]  = op.cache_refs;
+        if (!op.extra_outs.empty())   oj["extra_outs"]  = op.extra_outs;
+        if (!op.aux_weight.empty())   oj["aux_weight"]  = op.aux_weight;
+        if (!op.aux_weight2.empty())  oj["aux_weight2"] = op.aux_weight2;
         nlohmann::json attr_j = op_attr_to_json(op.attr);
         if (!attr_j.empty())          oj["attr"]       = std::move(attr_j);
         ops_j.push_back(std::move(oj));
@@ -783,8 +821,12 @@ nlohmann::json serialize_compiled_ir_json(const CompiledIR& c) {
     };
 
     nlohmann::json comp_j = {
-        {"enabled",      c.compute_schedule.enabled},
-        {"attn_block_k", c.compute_schedule.attn_block_k},
+        {"enabled",              c.compute_schedule.enabled},
+        {"attn_block_k",         c.compute_schedule.attn_block_k},
+        {"ffn_chunk_tokens",     c.compute_schedule.ffn_chunk_tokens},
+        {"periodic_eval_layers", c.compute_schedule.periodic_eval_layers},
+        {"keep_fp32_weights",    c.compute_schedule.keep_fp32_weights},
+        {"cache_inputs",         c.compute_schedule.cache_inputs},
     };
     if (c.compute_schedule.kv_precision.has_value()) {
         comp_j["kv_precision"] = dtype_name(*c.compute_schedule.kv_precision);
@@ -820,15 +862,26 @@ nlohmann::json serialize_compiled_ir_json(const CompiledIR& c) {
         {"fuse_linear_residual",     c.target_caps.fuse_linear_residual},
         {"fuse_elem_chain",          c.target_caps.fuse_elem_chain},
         {"fuse_moe_router_topk",     c.target_caps.fuse_moe_router_topk},
+        {"fuse_norm_adaln",          c.target_caps.fuse_norm_adaln},
+        {"fuse_gate_residual",       c.target_caps.fuse_gate_residual},
         {"allow_mixed_quant_fusion", c.target_caps.allow_mixed_quant_fusion},
         {"fast_quant_mask",          c.target_caps.fast_quant_mask},
         {"preferred_kv_dtype",       dtype_name(c.target_caps.preferred_kv_dtype)},
     };
 
+    nlohmann::json in_dt_j = nlohmann::json::object();
+    for (const auto& [k, v] : c.ir.input_slot_dtypes) {
+        in_dt_j[k] = dtype_name(v);
+    }
+
     return {
         {"arch_name",                    c.ir.arch_name},
         {"input_feature_dim",            c.ir.input_feature_dim},
         {"output_feature_dim",           c.ir.output_feature_dim},
+        {"input_slot_dims",              c.ir.input_slot_dims},
+        {"input_slot_dtypes",            std::move(in_dt_j)},
+        {"input_param_names",            c.ir.input_param_names},
+        {"output_slots",                 c.ir.output_slots},
         {"llm_end_flags",                c.ir.llm_end_flags},
         {"encoder_plugin",               c.ir.encoder_plugin},
         {"decoder_plugin",               c.ir.decoder_plugin},
@@ -863,6 +916,23 @@ bool deserialize_compiled_ir_json(const nlohmann::json& j, CompiledIR& out, std:
     c.ir.arch_name          = j.value("arch_name", std::string());
     c.ir.input_feature_dim  = j.value("input_feature_dim", 0);
     c.ir.output_feature_dim = j.value("output_feature_dim", 0);
+    if (j.contains("input_slot_dims") && j.at("input_slot_dims").is_object()) {
+        c.ir.input_slot_dims = j.at("input_slot_dims").get<std::unordered_map<std::string, int>>();
+    }
+    if (j.contains("input_slot_dtypes") && j.at("input_slot_dtypes").is_object()) {
+        for (auto it = j.at("input_slot_dtypes").begin(); it != j.at("input_slot_dtypes").end(); ++it) {
+            DType dt = DType::F32;
+            if (it.value().is_string() && parse_dtype_str(it.value().get<std::string>(), dt)) {
+                c.ir.input_slot_dtypes[it.key()] = dt;
+            }
+        }
+    }
+    if (j.contains("input_param_names") && j.at("input_param_names").is_array()) {
+        c.ir.input_param_names = j.at("input_param_names").get<std::vector<std::string>>();
+    }
+    if (j.contains("output_slots") && j.at("output_slots").is_array()) {
+        c.ir.output_slots = j.at("output_slots").get<std::vector<std::string>>();
+    }
     if (j.contains("llm_end_flags") && j.at("llm_end_flags").is_array()) {
         c.ir.llm_end_flags = j.at("llm_end_flags").get<std::vector<std::string>>();
     }
@@ -901,6 +971,8 @@ bool deserialize_compiled_ir_json(const nlohmann::json& j, CompiledIR& out, std:
             if (oj.contains("extra_outs") && oj.at("extra_outs").is_array()) {
                 n.extra_outs = oj.at("extra_outs").get<std::vector<std::string>>();
             }
+            n.aux_weight  = oj.value("aux_weight", std::string());
+            n.aux_weight2 = oj.value("aux_weight2", std::string());
             if (oj.contains("attr")) {
                 n.attr = op_attr_from_json(oj.at("attr"));
             }
@@ -988,6 +1060,8 @@ bool deserialize_compiled_ir_json(const nlohmann::json& j, CompiledIR& out, std:
         c.target_caps.fuse_linear_residual     = tc.value("fuse_linear_residual", false);
         c.target_caps.fuse_elem_chain          = tc.value("fuse_elem_chain", true);
         c.target_caps.fuse_moe_router_topk     = tc.value("fuse_moe_router_topk", true);
+        c.target_caps.fuse_norm_adaln          = tc.value("fuse_norm_adaln", false);
+        c.target_caps.fuse_gate_residual       = tc.value("fuse_gate_residual", false);
         c.target_caps.allow_mixed_quant_fusion = tc.value("allow_mixed_quant_fusion", false);
         c.target_caps.fast_quant_mask          = tc.value("fast_quant_mask", uint32_t{0});
         if (tc.contains("preferred_kv_dtype") && tc.at("preferred_kv_dtype").is_string()) {
@@ -1050,8 +1124,17 @@ bool deserialize_compiled_ir_json(const nlohmann::json& j, CompiledIR& out, std:
 
     if (j.contains("compute_schedule") && j.at("compute_schedule").is_object()) {
         const auto& cj = j.at("compute_schedule");
-        c.compute_schedule.enabled      = cj.value("enabled", false);
-        c.compute_schedule.attn_block_k = cj.value("attn_block_k", 64);
+        c.compute_schedule.enabled              = cj.value("enabled", false);
+        c.compute_schedule.attn_block_k         = cj.value("attn_block_k", 64);
+        c.compute_schedule.ffn_chunk_tokens     = cj.value("ffn_chunk_tokens", 0);
+        c.compute_schedule.periodic_eval_layers = cj.value("periodic_eval_layers", 0);
+        c.compute_schedule.keep_fp32_weights    = cj.value("keep_fp32_weights", false);
+        c.compute_schedule.cache_inputs.clear();
+        if (cj.contains("cache_inputs") && cj.at("cache_inputs").is_array()) {
+            for (const auto& item : cj.at("cache_inputs")) {
+                if (item.is_string()) c.compute_schedule.cache_inputs.push_back(item.get<std::string>());
+            }
+        }
         if (cj.contains("kv_precision") && cj.at("kv_precision").is_string()) {
             DType dt = DType::F16;
             if (parse_dtype_str(cj.at("kv_precision").get<std::string>(), dt)) {

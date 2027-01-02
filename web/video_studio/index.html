@@ -1,0 +1,1336 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>llmoo 视频生成工作室 · LTX-2.5 / MiniMax-H3</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #131823;
+      --panel-2: #1a2130;
+      --border: #263044;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #4f8cff;
+      --accent-hover: #3b78eb;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: radial-gradient(circle at top right, #162038 0%, var(--bg) 52%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(11, 14, 20, 0.85);
+      backdrop-filter: blur(10px);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .logo {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #4f8cff, #8b5cf6);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 16px;
+      color: #fff;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+    }
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .server-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .server-bar input {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 7px 11px;
+      font-size: 13px;
+      width: 220px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.ok { background: var(--green); box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
+    .dot.err { background: var(--red); }
+
+    main {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 22px 24px 56px;
+      display: grid;
+      grid-template-columns: 430px 1fr;
+      gap: 22px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 15px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    label.field-label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    textarea {
+      width: 100%;
+      min-height: 124px;
+      resize: vertical;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 12px;
+      font-size: 14px;
+      line-height: 1.55;
+      outline: none;
+    }
+    textarea:focus, select:focus, input[type="number"]:focus {
+      border-color: var(--accent);
+    }
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 10px 0 14px;
+    }
+    .chip {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .chip:hover {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+
+    .tail-box {
+      background: rgba(79, 140, 255, 0.08);
+      border: 1px solid rgba(79, 140, 255, 0.35);
+      border-radius: 11px;
+      padding: 12px 13px;
+      margin-bottom: 14px;
+    }
+    .tail-toggle {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .tail-toggle input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      margin-top: 2px;
+      accent-color: var(--accent);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .tail-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #fff;
+    }
+    .tail-desc {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 3px;
+      line-height: 1.45;
+    }
+    .tail-preview-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px dashed rgba(139, 155, 180, 0.25);
+    }
+    .tail-thumb {
+      width: 84px;
+      height: 49px;
+      border-radius: 6px;
+      object-fit: cover;
+      background: #0a0d12;
+      border: 1px solid var(--border);
+      display: none;
+      flex-shrink: 0;
+    }
+    .tail-status-text {
+      flex: 1;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .tail-status-text.active {
+      color: #86efac;
+    }
+    .btn-ghost {
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-ghost:hover:not(:disabled) {
+      color: var(--text);
+      border-color: var(--muted);
+    }
+    .btn-ghost:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .grid-2x2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .neg-textarea {
+      min-height: 66px;
+      font-size: 13px;
+    }
+    .neg-chip {
+      border-color: rgba(239, 68, 68, 0.35);
+      color: #fca5a5;
+    }
+    .neg-chip:hover {
+      border-color: var(--red);
+      color: #fecaca;
+    }
+    .field-hint {
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.45;
+      margin: -2px 0 12px;
+    }
+    .inline-field {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .inline-field input[type="number"] {
+      width: 68px;
+      padding: 6px 7px;
+      font-size: 12px;
+    }
+    .pill.cfg {
+      background: rgba(139, 92, 246, 0.22);
+      color: #c4b5fd;
+    }
+    select, input[type="number"] {
+      width: 100%;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 9px;
+      font-size: 13px;
+      outline: none;
+    }
+    .btn-primary {
+      width: 100%;
+      border: none;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent), #6366f1);
+      color: #fff;
+      font-size: 15px;
+      font-weight: 600;
+      padding: 12px 16px;
+      cursor: pointer;
+      transition: transform 0.1s, opacity 0.15s;
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-primary:active:not(:disabled) { transform: scale(0.99); }
+    .btn-primary:disabled { opacity: 0.55; cursor: wait; }
+
+    .btn-amber {
+      border: none;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #f59e0b, #ea580c);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 600;
+      padding: 10px 16px;
+      cursor: pointer;
+      transition: filter 0.15s;
+    }
+    .btn-amber:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-amber:disabled { opacity: 0.55; cursor: wait; }
+
+    .status-line {
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      min-height: 18px;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .status-line.error { color: #fca5a5; }
+
+    .player-wrap {
+      background: #06080d;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      aspect-ratio: 16 / 9;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      position: relative;
+    }
+    .player-wrap video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: none;
+    }
+    .empty-player {
+      text-align: center;
+      color: var(--muted);
+      font-size: 14px;
+      padding: 20px;
+      line-height: 1.6;
+    }
+    .meta-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .meta-bar a {
+      color: #93c5fd;
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .meta-bar a:hover { text-decoration: underline; }
+
+    /* Edit & Regenerate Selected Segment Panel */
+    .edit-panel {
+      display: none;
+      margin-top: 18px;
+      padding: 15px;
+      border-radius: 12px;
+      background: rgba(245, 158, 11, 0.06);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+    }
+    .edit-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .edit-header h3 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 700;
+      color: #fde68a;
+    }
+    .takes-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .take-pill {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .take-pill.active {
+      border-color: var(--amber);
+      background: rgba(245, 158, 11, 0.22);
+      color: #fde68a;
+      font-weight: 700;
+    }
+    .out-of-sync-banner {
+      display: none;
+      margin-bottom: 10px;
+      padding: 8px 11px;
+      border-radius: 8px;
+      background: rgba(245, 158, 11, 0.16);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .edit-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+    .edit-prev-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: 1;
+      min-width: 240px;
+    }
+    .edit-params-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .edit-params-row select { width: 132px; padding: 6px 8px; font-size: 12px; }
+    .edit-params-row input[type="number"] { width: 92px; padding: 6px 8px; font-size: 12px; }
+
+    .history-list {
+      margin-top: 12px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+      gap: 12px;
+    }
+    .hist-item {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      cursor: pointer;
+      transition: border-color 0.15s, transform 0.12s;
+      display: flex;
+      flex-direction: column;
+    }
+    .hist-item:hover, .hist-item.active {
+      border-color: var(--accent);
+    }
+    .hist-item.active {
+      box-shadow: 0 0 0 1px rgba(79, 140, 255, 0.45);
+    }
+    .hist-item img {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+      display: block;
+      background: #06080d;
+    }
+    .hist-body {
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1;
+    }
+    .hist-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.16);
+      color: #86efac;
+    }
+    .pill.fresh {
+      background: rgba(148, 163, 184, 0.16);
+      color: #cbd5e1;
+    }
+    .pill.warn {
+      background: rgba(245, 158, 11, 0.22);
+      color: #fde68a;
+    }
+    .pill.ver {
+      background: rgba(79, 140, 255, 0.2);
+      color: #93c5fd;
+    }
+    .hist-prompt {
+      font-size: 12px;
+      color: var(--text);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      line-height: 1.4;
+      flex: 1;
+    }
+    .hist-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding-top: 6px;
+      border-top: 1px solid rgba(139, 155, 180, 0.14);
+    }
+    .btn-mini {
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.12);
+      color: #fde68a;
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-mini:hover {
+      background: rgba(245, 158, 11, 0.25);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="logo">L</div>
+      <div>
+        <h1>llmoo 视频生成工作室</h1>
+        <p>100% 原生 .oom IR · 支持 LTX-2.5 / MiniMax-H3、连续尾帧衔接与分段修改重生成</p>
+      </div>
+    </div>
+    <div class="server-bar">
+      <input id="apiBaseInput" type="text" value="http://127.0.0.1:8080" title="llmoo 服务地址" />
+      <button class="btn-ghost" id="refreshBtn" type="button">刷新状态</button>
+      <div class="badge" id="serverBadge">
+        <span class="dot" id="statusDot"></span>
+        <span id="serverStatusText">连接中...</span>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>
+        <span>生成新视频片段</span>
+        <span id="engineTag" style="font-size:12px;color:var(--muted);">--</span>
+      </h2>
+
+      <label class="field-label" for="promptInput">视频提示词（英文或中英混合效果更佳，支持 Cmd/Ctrl + Enter 提交）</label>
+      <textarea id="promptInput" placeholder="例如：A cinematic wide tracking shot of a red wooden sailboat gliding smoothly across a golden sunset lake, gentle ripples reflecting warm clouds, 35mm film look..."></textarea>
+
+      <div class="presets">
+        <button class="chip" type="button" data-prompt="A serene golden sunset over a misty alpine lake, a small wooden boat drifting slowly across calm reflective water, soft wind rippling the surface, cinematic 35mm film">湖面日落</button>
+        <button class="chip" type="button" data-prompt="The camera smoothly pushes closer as glowing warm lanterns illuminate the wooden boat and golden sparks float into the twilight sky, cinematic continuity">衔接：灯火渐明</button>
+        <button class="chip" type="button" data-prompt="A cyberpunk neon street in Tokyo during light rain at night, reflections shimmering on wet asphalt, slow dolly forward shot, shallow depth of field">赛博雨夜</button>
+        <button class="chip" type="button" data-prompt="An ancient Chinese ink-wash mountain valley with swirling white clouds and waterfalls cascading down steep cliffs, smooth aerial drone shot">水墨山谷</button>
+      </div>
+
+      <label class="field-label" for="negPromptInput">反向提示词 / Negative Prompt（可选 · 抑制不想出现的瑕疵或画面元素）</label>
+      <textarea id="negPromptInput" class="neg-textarea" placeholder="例如：blurry, low quality, distorted, deformed, watermark, text, subtitle, flicker, jittery motion, artifacts..."></textarea>
+
+      <div class="presets" style="margin-top:8px;">
+        <button class="chip neg-chip" type="button" data-neg-prompt="blurry, low quality, distorted, deformed, watermark, text, subtitle, flicker, jittery motion, overexposed, compression artifacts">通用去瑕疵</button>
+        <button class="chip neg-chip" type="button" data-neg-prompt="bad anatomy, extra limbs, warped face, unnatural motion, morphing, static frozen frame, blurry, watermark">防畸变/崩坏</button>
+        <button class="chip" type="button" data-neg-prompt="">清空反向词</button>
+      </div>
+
+      <div class="tail-box">
+        <label class="tail-toggle" for="reuseTailCheckbox">
+          <input type="checkbox" id="reuseTailCheckbox" checked />
+          <div>
+            <div class="tail-title">下一个视频复用上一个视频的尾帧</div>
+            <div class="tail-desc">默认选中。开启后，本次生成会自动衔接上一条视频的尾帧状态，实现连续一镜到底效果；取消勾选则全新独立生成。</div>
+          </div>
+        </label>
+        <div class="tail-preview-row">
+          <img id="tailThumb" class="tail-thumb" alt="上一视频尾帧预览" />
+          <div id="tailStatusText" class="tail-status-text">当前无已缓存尾帧（首段将全新生成）</div>
+          <button class="btn-ghost" id="resetTailBtn" type="button" disabled>清空尾帧</button>
+        </div>
+      </div>
+
+      <div class="grid-2x2">
+        <div>
+          <label class="field-label" for="resSelect">分辨率</label>
+          <select id="resSelect">
+            <option value="768x448" selected>768 × 448 (标准)</option>
+            <option value="512x320">512 × 320 (快速)</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="framesSelect">帧数 / 时长 (24fps)</label>
+          <select id="framesSelect">
+            <option value="49" selected>49 帧 (~2.0s 快速)</option>
+            <option value="73">73 帧 (~3.0s)</option>
+            <option value="97">97 帧 (~4.0s 标准)</option>
+            <option value="121">121 帧 (~5.0s)</option>
+            <option value="209">209 帧 (~8.7s 长镜头)</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="cfgScaleInput">CFG 引导强度 (1.0=关闭)</label>
+          <input id="cfgScaleInput" type="number" step="0.5" min="1.0" max="10.0" value="1.0" />
+        </div>
+        <div>
+          <label class="field-label" for="seedInput">Seed (-1随机)</label>
+          <input id="seedInput" type="number" value="-1" />
+        </div>
+      </div>
+      <div class="field-hint">
+        CFG = 1.0 为极速单路蒸馏模式；填写反向提示词会自动切至 CFG = 2.0（在 Stage 1 启用双向引导，推荐 1.5~3.5；留空且 CFG = 1.0 保持最快速度）。
+      </div>
+
+      <button class="btn-primary" id="generateBtn" type="button">生成视频</button>
+      <div class="status-line" id="statusLine">
+        <span id="statusMsg">就绪</span>
+        <span id="timerText"></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>视频预览</span>
+        <span id="clipMetaBadge" style="font-size:12px;color:var(--muted);">尚未生成</span>
+      </h2>
+
+      <div class="player-wrap">
+        <video id="videoPlayer" controls autoplay loop playsinline></video>
+        <div class="empty-player" id="emptyPlayer">
+          输入提示词并点击「生成视频」<br />
+          生成完成后会自动播放；点击下方任意片段均可修改提示词并原地重新生成
+        </div>
+      </div>
+
+      <div class="meta-bar">
+        <span id="timingText">等待生成任务...</span>
+        <a id="downloadLink" href="#" download style="display:none;">下载 MP4</a>
+      </div>
+
+      <!-- Per-clip Prompt Editor & Regenerate Panel -->
+      <div class="edit-panel" id="editClipPanel">
+        <div class="edit-header">
+          <h3 id="editPanelTitle">编辑第 #1 段视频 · 修改提示词并重新生成</h3>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div class="takes-bar" id="editTakesBar"></div>
+            <button class="btn-ghost" id="setActiveTailBtn" type="button" title="将本段尾帧设为下一段新视频的续接起点">设为续接起点</button>
+          </div>
+        </div>
+
+        <div class="out-of-sync-banner" id="outOfSyncBanner">
+          注意：上一段视频已重新生成，其尾帧已更新。点击下方「重新生成本段视频」即可基于上一段最新尾帧重新无缝衔接。
+        </div>
+
+        <label class="field-label" for="editPromptInput">修改本段提示词（Cmd/Ctrl + Enter 立即重生成本段）</label>
+        <textarea id="editPromptInput" style="min-height:92px;"></textarea>
+
+        <label class="field-label" for="editNegPromptInput" style="margin-top:8px;">修改本段反向提示词（可选 · 留空不启用反向引导）</label>
+        <textarea id="editNegPromptInput" class="neg-textarea" style="min-height:58px;" placeholder="例如：blurry, low quality, distorted, watermark, flicker..."></textarea>
+
+        <div class="edit-controls">
+          <div class="edit-prev-row">
+            <img id="editPrevThumb" class="tail-thumb" alt="前段尾帧预览" />
+            <label class="tail-toggle" for="editReusePrevCheckbox" style="align-items:center;">
+              <input type="checkbox" id="editReusePrevCheckbox" />
+              <div>
+                <div id="editReuseTitle" style="font-size:13px;font-weight:600;color:#fff;">衔接上一段尾帧</div>
+                <div id="editReuseDesc" style="font-size:11px;color:var(--muted);"></div>
+              </div>
+            </label>
+          </div>
+
+          <div class="edit-params-row">
+            <select id="editFramesSelect" title="重生成帧数">
+              <option value="25">25 帧 (~1.0s)</option>
+              <option value="49">49 帧 (~2.0s)</option>
+              <option value="73">73 帧 (~3.0s)</option>
+              <option value="97">97 帧 (~4.0s)</option>
+              <option value="121">121 帧 (~5.0s)</option>
+              <option value="209">209 帧 (~8.7s)</option>
+            </select>
+            <label class="inline-field" title="CFG 引导强度（1.0 为关闭，填写反向词推荐 2.0~3.5）">
+              <span>CFG</span>
+              <input id="editCfgScaleInput" type="number" step="0.5" min="1.0" max="10.0" value="1.0" />
+            </label>
+            <input id="editSeedInput" type="number" value="-1" title="重生成 Seed (-1 为新随机 Seed)" />
+            <button class="btn-ghost" id="useOrigSeedBtn" type="button" title="填入本段原 Seed，微调提示词做对比">用原Seed</button>
+            <button class="btn-amber" id="regenerateBtn" type="button">重新生成第 #1 段</button>
+          </div>
+        </div>
+        <div class="status-line" id="editStatusLine" style="margin-top:8px;">
+          <span id="editStatusMsg"></span>
+          <span id="editTimerText"></span>
+        </div>
+      </div>
+
+      <div id="historySection" style="display:none; margin-top: 20px;">
+        <h2 style="margin-bottom: 6px;">
+          <span>生成历史（按镜头顺序 · 点击切换或修改某段重新生成）</span>
+          <span id="historyCount" style="font-size:12px;color:var(--muted);">0 段</span>
+        </h2>
+        <div class="history-list" id="historyList"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const historyItems = [];
+    let selectedClipIndex = -1;
+    let activeTailId = "";
+    let timerHandle = null;
+    let isGenerating = false;
+    let cfgAutoManaged = true;
+    let editCfgAutoManaged = true;
+
+    function parseCfgValue(el) {
+      const v = parseFloat(el.value);
+      if (!Number.isFinite(v)) return 1.0;
+      return Math.min(15.0, Math.max(1.0, v));
+    }
+
+    function syncCfgForNegPrompt(negEl, cfgEl, isEdit) {
+      const hasNeg = negEl.value.trim().length > 0;
+      const curCfg = parseCfgValue(cfgEl);
+      const autoFlag = isEdit ? editCfgAutoManaged : cfgAutoManaged;
+      if (hasNeg && (autoFlag || curCfg <= 1.0001)) {
+        cfgEl.value = "2.0";
+        if (isEdit) editCfgAutoManaged = true;
+        else cfgAutoManaged = true;
+      } else if (!hasNeg && autoFlag) {
+        cfgEl.value = "1.0";
+      }
+    }
+
+    function apiBase() {
+      return $("apiBaseInput").value.trim().replace(/\/+$/, "");
+    }
+
+    function fullMediaUrl(relOrAbs) {
+      if (!relOrAbs) return "";
+      if (/^https?:\/\//i.test(relOrAbs)) return relOrAbs;
+      return apiBase() + (relOrAbs.startsWith("/") ? relOrAbs : "/" + relOrAbs);
+    }
+
+    function isClipOutOfSync(idx) {
+      if (idx <= 0 || idx >= historyItems.length) return false;
+      const cur = historyItems[idx];
+      const prev = historyItems[idx - 1];
+      return !!(cur.reused && prev.tailId && cur.parentTailId && cur.parentTailId !== prev.tailId);
+    }
+
+    function updateTailUi(hasTail, tailUrl, tailW, tailH, tid) {
+      activeTailId = hasTail ? (tid || activeTailId) : "";
+      const thumb = $("tailThumb");
+      const txt = $("tailStatusText");
+      const resetBtn = $("resetTailBtn");
+      if (hasTail) {
+        txt.textContent = `已缓存尾帧 (${tailW || "?"}×${tailH || "?"})，下次勾选将无缝衔接`;
+        txt.classList.add("active");
+        resetBtn.disabled = false;
+        if (tailUrl) {
+          thumb.src = fullMediaUrl(tailUrl);
+          thumb.style.display = "block";
+        }
+      } else {
+        txt.textContent = "当前无已缓存尾帧（首段将全新生成）";
+        txt.classList.remove("active");
+        resetBtn.disabled = true;
+        thumb.style.display = "none";
+        thumb.removeAttribute("src");
+      }
+    }
+
+    async function refreshState() {
+      const dot = $("statusDot");
+      const st = $("serverStatusText");
+      const tag = $("engineTag");
+      try {
+        const resp = await fetch(apiBase() + "/api/v1/video/state");
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const data = await resp.json();
+        dot.className = "dot ok";
+        if (data.ready && data.engine) {
+          st.textContent = `${data.model || data.engine} · ${data.backend || "ready"}`;
+          tag.textContent = `引擎: ${data.engine}`;
+        } else {
+          st.textContent = "已连接（未检测到专用视频引擎）";
+          tag.textContent = "未就绪";
+        }
+        updateTailUi(!!data.has_tail_frame, data.tail_frame_url, data.tail_width, data.tail_height, data.active_tail_id || "");
+      } catch (e) {
+        dot.className = "dot err";
+        st.textContent = "未连接到 llmoo 服务";
+        tag.textContent = "离线";
+      }
+    }
+
+    function setButtonsBusy(busy, mode, clipIdx) {
+      isGenerating = busy;
+      $("generateBtn").disabled = busy;
+      $("regenerateBtn").disabled = busy;
+      $("resetTailBtn").disabled = busy || !activeTailId;
+      $("setActiveTailBtn").disabled = busy;
+      if (busy && mode === "new") {
+        $("generateBtn").textContent = "正在生成新视频...";
+      } else {
+        $("generateBtn").textContent = "生成视频";
+      }
+      if (busy && mode === "regen") {
+        $("regenerateBtn").textContent = `正在重生成第 #${clipIdx + 1} 段...`;
+      } else if (selectedClipIndex >= 0) {
+        $("regenerateBtn").textContent = `重新生成第 #${selectedClipIndex + 1} 段`;
+      }
+    }
+
+    function syncEditPanel(idx) {
+      const panel = $("editClipPanel");
+      if (idx < 0 || idx >= historyItems.length) {
+        panel.style.display = "none";
+        return;
+      }
+      const item = historyItems[idx];
+      panel.style.display = "block";
+      $("editPanelTitle").textContent = `编辑第 #${idx + 1} 段视频 (v${item.revision}) · 修改提示词并重新生成`;
+      $("editPromptInput").value = item.prompt;
+      $("editNegPromptInput").value = item.negativePrompt || "";
+      const initCfg = Number.isFinite(item.cfgScale) ? item.cfgScale : 1.0;
+      $("editCfgScaleInput").value = initCfg.toFixed(1);
+      editCfgAutoManaged = (!item.negativePrompt && initCfg <= 1.0001) || (!!item.negativePrompt && Math.abs(initCfg - 2.0) < 1e-3);
+      $("editSeedInput").value = "-1";
+      $("useOrigSeedBtn").textContent = `用原Seed (${item.seed})`;
+      $("regenerateBtn").textContent = `重新生成第 #${idx + 1} 段`;
+
+      // Match frames selector (add custom option if clip used a non-preset frame count)
+      const fSel = $("editFramesSelect");
+      const fStr = String(item.frames);
+      if (!Array.from(fSel.options).some((o) => o.value === fStr)) {
+        const opt = document.createElement("option");
+        opt.value = fStr;
+        opt.textContent = `${item.frames} 帧`;
+        fSel.appendChild(opt);
+      }
+      fSel.value = fStr;
+
+      // Render take version switcher pills (v1, v2, ...)
+      const takesBar = $("editTakesBar");
+      takesBar.innerHTML = "";
+      if (item.takes && item.takes.length > 1) {
+        item.takes.forEach((tk, ti) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "take-pill" + (tk.revision === item.revision ? " active" : "");
+          btn.textContent = `v${tk.revision}`;
+          btn.title = `切换查看第 v${tk.revision} 版（Seed ${tk.seed}）`;
+          btn.addEventListener("click", () => selectTake(idx, ti));
+          takesBar.appendChild(btn);
+        });
+      }
+
+      // Configure predecessor tail continuity option for segment #k
+      const prevCb = $("editReusePrevCheckbox");
+      const prevThumb = $("editPrevThumb");
+      const reuseTitle = $("editReuseTitle");
+      const reuseDesc = $("editReuseDesc");
+      if (idx === 0) {
+        prevCb.checked = false;
+        prevCb.disabled = true;
+        prevThumb.style.display = "none";
+        prevThumb.removeAttribute("src");
+        reuseTitle.textContent = "首段视频（无上一段尾帧）";
+        reuseDesc.textContent = "第 #1 段将按修改后的提示词全新重新生成";
+      } else {
+        const prev = historyItems[idx - 1];
+        prevCb.disabled = false;
+        prevCb.checked = item.reused !== false;
+        reuseTitle.textContent = `衔接第 #${idx} 段（v${prev.revision}）的尾帧`;
+        reuseDesc.textContent = "重生成时将自动以第 #" + idx + " 段的当前尾帧作为起始画面";
+        if (prev.tailUrl) {
+          prevThumb.src = prev.tailUrl;
+          prevThumb.style.display = "block";
+        } else {
+          prevThumb.style.display = "none";
+        }
+      }
+
+      $("outOfSyncBanner").style.display = isClipOutOfSync(idx) ? "block" : "none";
+    }
+
+    async function selectTake(clipIdx, takeIdx) {
+      const item = historyItems[clipIdx];
+      if (!item || !item.takes || !item.takes[takeIdx]) return;
+      const tk = item.takes[takeIdx];
+      Object.assign(item, {
+        prompt: tk.prompt,
+        negativePrompt: tk.negativePrompt || "",
+        cfgScale: Number.isFinite(tk.cfgScale) ? tk.cfgScale : 1.0,
+        videoUrl: tk.videoUrl,
+        downloadUrl: tk.downloadUrl,
+        tailUrl: tk.tailUrl,
+        tailId: tk.tailId,
+        parentTailId: tk.parentTailId,
+        width: tk.width,
+        height: tk.height,
+        frames: tk.frames,
+        fps: tk.fps,
+        seed: tk.seed,
+        reused: tk.reused,
+        totalSec: tk.totalSec,
+        revision: tk.revision
+      });
+      if (clipIdx === historyItems.length - 1 && tk.tailId) {
+        try {
+          const r = await fetch(apiBase() + "/api/v1/video/set_active_tail", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tail_id: tk.tailId })
+          });
+          if (r.ok) {
+            const st = await r.json();
+            updateTailUi(!!st.has_tail_frame, st.tail_frame_url, st.tail_width, st.tail_height, st.active_tail_id || tk.tailId);
+          }
+        } catch (_) {}
+      }
+      renderHistory();
+      showClip(clipIdx);
+    }
+
+    function showClip(idx, focusEditor = false) {
+      if (idx < 0 || idx >= historyItems.length) return;
+      selectedClipIndex = idx;
+      const item = historyItems[idx];
+      const player = $("videoPlayer");
+      const empty = $("emptyPlayer");
+      const dl = $("downloadLink");
+      player.src = item.videoUrl;
+      player.style.display = "block";
+      empty.style.display = "none";
+      player.play().catch(() => {});
+
+      dl.href = item.downloadUrl || item.videoUrl;
+      dl.style.display = "inline";
+      const cfgLabel = (item.cfgScale && item.cfgScale > 1.0001) ? ` · CFG ${Number(item.cfgScale).toFixed(1)}` : "";
+      $("clipMetaBadge").textContent =
+        `第 #${idx + 1} 段 (v${item.revision}) · ${item.width}×${item.height} · ${item.frames}帧 @ ${item.fps}fps${cfgLabel} · ${item.reused ? `衔接 #${idx} 尾帧` : "独立首镜"}`;
+      const negSummary = item.negativePrompt ? ` · 反向词已启用` : "";
+      $("timingText").textContent =
+        `耗时 ${item.totalSec.toFixed(2)}s · Seed ${item.seed}${cfgLabel}${negSummary} · 引擎 ${item.engine}`;
+
+      document.querySelectorAll(".hist-item").forEach((el) => {
+        el.classList.toggle("active", Number(el.dataset.idx) === idx);
+      });
+      syncEditPanel(idx);
+      if (focusEditor) {
+        $("editClipPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+        $("editPromptInput").focus();
+      }
+    }
+
+    function renderHistory() {
+      const sec = $("historySection");
+      const list = $("historyList");
+      if (!historyItems.length) {
+        sec.style.display = "none";
+        return;
+      }
+      sec.style.display = "block";
+      $("historyCount").textContent = `${historyItems.length} 段`;
+      list.innerHTML = "";
+      historyItems.forEach((item, idx) => {
+        const outOfSync = isClipOutOfSync(idx);
+        const div = document.createElement("div");
+        div.className = "hist-item" + (idx === selectedClipIndex ? " active" : "");
+        div.dataset.idx = String(idx);
+        const statusPill = outOfSync
+          ? `<span class="pill warn">前段尾帧已变 · 可重生成</span>`
+          : (item.reused
+              ? `<span class="pill">衔接 #${idx} 尾帧</span>`
+              : `<span class="pill fresh">全新生成</span>`);
+        const verPill = item.revision > 1 ? `<span class="pill ver">v${item.revision}</span>` : "";
+        const cfgPill = (item.cfgScale && item.cfgScale > 1.0001)
+          ? `<span class="pill cfg" title="${(item.negativePrompt || "无反向词").replace(/"/g, "&quot;")}">CFG ${Number(item.cfgScale).toFixed(1)}</span>`
+          : "";
+        div.innerHTML = `
+          <img src="${item.tailUrl || ""}" alt="尾帧缩略图" />
+          <div class="hist-body">
+            <div class="hist-top">
+              <span style="font-size:11px;color:var(--muted);">#${idx + 1} · ${item.totalSec.toFixed(1)}s</span>
+              <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">${verPill}${cfgPill}${statusPill}</div>
+            </div>
+            <div class="hist-prompt"></div>
+            <div class="hist-actions">
+              <span style="font-size:11px;color:var(--muted);">${item.width}×${item.height} · ${item.frames}f</span>
+              <button class="btn-mini" type="button">修改 / 重生成</button>
+            </div>
+          </div>
+        `;
+        div.querySelector(".hist-prompt").textContent = item.prompt;
+        div.addEventListener("click", () => showClip(idx, false));
+        div.querySelector(".btn-mini").addEventListener("click", (e) => {
+          e.stopPropagation();
+          showClip(idx, true);
+        });
+        list.appendChild(div);
+      });
+    }
+
+    async function generateVideo() {
+      if (isGenerating) return;
+      const prompt = $("promptInput").value.trim();
+      if (!prompt) {
+        $("statusLine").className = "status-line error";
+        $("statusMsg").textContent = "请先输入提示词";
+        return;
+      }
+      const [wStr, hStr] = $("resSelect").value.split("x");
+      const wantReuse = $("reuseTailCheckbox").checked;
+      const negativePrompt = $("negPromptInput").value.trim();
+      const cfgScale = parseCfgValue($("cfgScaleInput"));
+      const payload = {
+        prompt,
+        negative_prompt: negativePrompt,
+        cfg_scale: cfgScale,
+        width: Number(wStr),
+        height: Number(hStr),
+        num_frames: Number($("framesSelect").value),
+        fps: 24,
+        seed: Number($("seedInput").value),
+        reuse_last_frame: wantReuse,
+        set_as_latest_tail: true
+      };
+      if (wantReuse && activeTailId) {
+        payload.from_tail_id = activeTailId;
+      }
+
+      setButtonsBusy(true, "new", -1);
+      $("statusLine").className = "status-line";
+      $("statusMsg").textContent = wantReuse && activeTailId
+        ? "正在生成下一段（已启用上一尾帧衔接）..."
+        : "正在全新独立生成...";
+
+      const t0 = performance.now();
+      timerHandle = setInterval(() => {
+        $("timerText").textContent = `${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      }, 200);
+
+      try {
+        const resp = await fetch(apiBase() + "/v1/videos/generations", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          throw new Error(data?.error?.message || ("HTTP " + resp.status));
+        }
+        const entry = (data.data && data.data[0]) || {};
+        const take = {
+          revision: 1,
+          prompt,
+          negativePrompt: entry.negative_prompt ?? data.negative_prompt ?? negativePrompt,
+          cfgScale: Number(entry.cfg_scale ?? data.cfg_scale ?? cfgScale),
+          videoUrl: fullMediaUrl(entry.url),
+          downloadUrl: fullMediaUrl(entry.download_url || entry.url),
+          tailUrl: fullMediaUrl(entry.tail_frame_url || data.tail_frame_url),
+          tailId: entry.tail_id || data.tail_id || "",
+          parentTailId: entry.parent_tail_id || data.parent_tail_id || "",
+          width: entry.width || payload.width,
+          height: entry.height || payload.height,
+          frames: entry.frames || payload.num_frames,
+          fps: entry.fps || 24,
+          seed: entry.seed ?? payload.seed,
+          reused: !!data.reused_prev_tail,
+          totalSec: Number(data.total_sec || ((performance.now() - t0) / 1000))
+        };
+        const item = {
+          index: historyItems.length,
+          engine: data.engine || data.model || "llmoo",
+          ...take,
+          takes: [take]
+        };
+        historyItems.push(item);
+        selectedClipIndex = historyItems.length - 1;
+        renderHistory();
+        showClip(selectedClipIndex);
+        updateTailUi(
+          !!data.has_tail_frame,
+          data.active_tail_frame_url || data.tail_frame_url,
+          item.width,
+          item.height,
+          data.active_tail_id || item.tailId
+        );
+        $("statusMsg").textContent = item.reused
+          ? `第 #${item.index + 1} 段生成完成（已复用上一视频尾帧）`
+          : `第 #${item.index + 1} 段生成完成（已缓存本段尾帧供下一次衔接）`;
+      } catch (err) {
+        $("statusLine").className = "status-line error";
+        $("statusMsg").textContent = "生成失败: " + err.message;
+      } finally {
+        clearInterval(timerHandle);
+        timerHandle = null;
+        setButtonsBusy(false, "new", -1);
+      }
+    }
+
+    async function regenerateClip(idx) {
+      if (isGenerating || idx < 0 || idx >= historyItems.length) return;
+      const item = historyItems[idx];
+      const newPrompt = $("editPromptInput").value.trim();
+      if (!newPrompt) {
+        $("editStatusLine").className = "status-line error";
+        $("editStatusMsg").textContent = "修改后的提示词不能为空";
+        return;
+      }
+      const wantReusePrev = idx > 0 && $("editReusePrevCheckbox").checked;
+      const prevTailId = (wantReusePrev && historyItems[idx - 1].tailId) ? historyItems[idx - 1].tailId : "none";
+      const isLastClip = (idx === historyItems.length - 1);
+      const editNegPrompt = $("editNegPromptInput").value.trim();
+      const editCfgScale = parseCfgValue($("editCfgScaleInput"));
+
+      const payload = {
+        prompt: newPrompt,
+        negative_prompt: editNegPrompt,
+        cfg_scale: editCfgScale,
+        width: item.width,
+        height: item.height,
+        num_frames: Number($("editFramesSelect").value) || item.frames,
+        fps: item.fps || 24,
+        seed: Number($("editSeedInput").value),
+        reuse_last_frame: wantReusePrev,
+        from_tail_id: wantReusePrev ? prevTailId : "none",
+        set_as_latest_tail: isLastClip
+      };
+
+      setButtonsBusy(true, "regen", idx);
+      $("editStatusLine").className = "status-line";
+      $("editStatusMsg").textContent = wantReusePrev
+        ? `正在基于第 #${idx} 段当前尾帧重新生成第 #${idx + 1} 段...`
+        : `正在全新重新生成第 #${idx + 1} 段...`;
+
+      const t0 = performance.now();
+      timerHandle = setInterval(() => {
+        $("editTimerText").textContent = `${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      }, 200);
+
+      try {
+        const resp = await fetch(apiBase() + "/v1/videos/generations", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          throw new Error(data?.error?.message || ("HTTP " + resp.status));
+        }
+        const entry = (data.data && data.data[0]) || {};
+        const nextRev = (item.takes ? item.takes.length : item.revision) + 1;
+        const take = {
+          revision: nextRev,
+          prompt: newPrompt,
+          negativePrompt: entry.negative_prompt ?? data.negative_prompt ?? editNegPrompt,
+          cfgScale: Number(entry.cfg_scale ?? data.cfg_scale ?? editCfgScale),
+          videoUrl: fullMediaUrl(entry.url),
+          downloadUrl: fullMediaUrl(entry.download_url || entry.url),
+          tailUrl: fullMediaUrl(entry.tail_frame_url || data.tail_frame_url),
+          tailId: entry.tail_id || data.tail_id || "",
+          parentTailId: entry.parent_tail_id || data.parent_tail_id || "",
+          width: entry.width || payload.width,
+          height: entry.height || payload.height,
+          frames: entry.frames || payload.num_frames,
+          fps: entry.fps || payload.fps,
+          seed: entry.seed ?? payload.seed,
+          reused: !!data.reused_prev_tail,
+          totalSec: Number(data.total_sec || ((performance.now() - t0) / 1000))
+        };
+        if (!item.takes) item.takes = [];
+        item.takes.push(take);
+        Object.assign(item, take);
+
+        if (isLastClip) {
+          updateTailUi(
+            !!data.has_tail_frame,
+            data.active_tail_frame_url || data.tail_frame_url,
+            item.width,
+            item.height,
+            data.active_tail_id || item.tailId
+          );
+        }
+        renderHistory();
+        showClip(idx);
+        $("editStatusMsg").textContent = !isLastClip
+          ? `第 #${idx + 1} 段已更新为 v${nextRev}（若需让第 #${idx + 2} 段衔接新尾帧，点击第 #${idx + 2} 段重生成即可）`
+          : `第 #${idx + 1} 段已更新为 v${nextRev}，后续新视频将自动衔接此新版尾帧`;
+      } catch (err) {
+        $("editStatusLine").className = "status-line error";
+        $("editStatusMsg").textContent = "重生成失败: " + err.message;
+      } finally {
+        clearInterval(timerHandle);
+        timerHandle = null;
+        setButtonsBusy(false, "regen", idx);
+      }
+    }
+
+    $("generateBtn").addEventListener("click", generateVideo);
+    $("regenerateBtn").addEventListener("click", () => regenerateClip(selectedClipIndex));
+    $("useOrigSeedBtn").addEventListener("click", () => {
+      if (selectedClipIndex >= 0 && historyItems[selectedClipIndex]) {
+        $("editSeedInput").value = String(historyItems[selectedClipIndex].seed);
+      }
+    });
+    $("setActiveTailBtn").addEventListener("click", async () => {
+      if (selectedClipIndex < 0 || !historyItems[selectedClipIndex]) return;
+      const item = historyItems[selectedClipIndex];
+      if (!item.tailId) return;
+      try {
+        const resp = await fetch(apiBase() + "/api/v1/video/set_active_tail", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tail_id: item.tailId })
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data?.error?.message || ("HTTP " + resp.status));
+        updateTailUi(!!data.has_tail_frame, data.tail_frame_url, data.tail_width, data.tail_height, data.active_tail_id || item.tailId);
+        $("editStatusLine").className = "status-line";
+        $("editStatusMsg").textContent = `已将第 #${selectedClipIndex + 1} 段 (v${item.revision}) 的尾帧设为下一段续接起点`;
+      } catch (e) {
+        $("editStatusLine").className = "status-line error";
+        $("editStatusMsg").textContent = "设置续接起点失败: " + e.message;
+      }
+    });
+    $("refreshBtn").addEventListener("click", refreshState);
+    $("resetTailBtn").addEventListener("click", async () => {
+      try {
+        const resp = await fetch(apiBase() + "/api/v1/video/reset_tail", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ clear_all: false })
+        });
+        const data = await resp.json();
+        updateTailUi(!!data.has_tail_frame, data.tail_frame_url, data.tail_width, data.tail_height, data.active_tail_id || "");
+        $("statusLine").className = "status-line";
+        $("statusMsg").textContent = "已清空当前续接尾帧（历史片段仍可单独修改并重新生成）";
+      } catch (e) {
+        $("statusLine").className = "status-line error";
+        $("statusMsg").textContent = "清空尾帧失败: " + e.message;
+      }
+    });
+    document.querySelectorAll(".chip[data-prompt]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("promptInput").value = btn.dataset.prompt || "";
+        $("promptInput").focus();
+      });
+    });
+    document.querySelectorAll(".chip[data-neg-prompt]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("negPromptInput").value = btn.dataset.negPrompt || "";
+        syncCfgForNegPrompt($("negPromptInput"), $("cfgScaleInput"), false);
+        $("negPromptInput").focus();
+      });
+    });
+    $("negPromptInput").addEventListener("input", () => {
+      syncCfgForNegPrompt($("negPromptInput"), $("cfgScaleInput"), false);
+    });
+    $("cfgScaleInput").addEventListener("input", () => {
+      const v = parseCfgValue($("cfgScaleInput"));
+      cfgAutoManaged = (!$("negPromptInput").value.trim() && v <= 1.0001);
+    });
+    $("editNegPromptInput").addEventListener("input", () => {
+      syncCfgForNegPrompt($("editNegPromptInput"), $("editCfgScaleInput"), true);
+    });
+    $("editCfgScaleInput").addEventListener("input", () => {
+      const v = parseCfgValue($("editCfgScaleInput"));
+      editCfgAutoManaged = (!$("editNegPromptInput").value.trim() && v <= 1.0001);
+    });
+    $("promptInput").addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        generateVideo();
+      }
+    });
+    $("negPromptInput").addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        generateVideo();
+      }
+    });
+    $("editPromptInput").addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        regenerateClip(selectedClipIndex);
+      }
+    });
+    $("editNegPromptInput").addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        regenerateClip(selectedClipIndex);
+      }
+    });
+
+    refreshState();
+  </script>
+</body>
+</html>

@@ -78,7 +78,13 @@ namespace llmoo {
     X(GROUP_NORM)        \
     X(SPATIAL_2D)        \
     X(TOPK)              \
-    X(MOE_DISPATCH)
+    X(MOE_DISPATCH)      \
+    X(CONV3D)            \
+    X(DEPTH_TO_SPACE_3D) \
+    X(CONV_TRANSPOSE_1D) \
+    X(SNAKE_BETA)        \
+    X(APPLY_ROPE)        \
+    X(ADALN_MODULATE)
 
 enum class OpType : uint8_t {
 #define LLMOO_ENUM_ITEM(NAME) NAME,
@@ -173,7 +179,14 @@ constexpr OpTraits op_traits(OpType op) noexcept {
         case OpType::CONV2D:
         case OpType::GROUP_NORM:
         case OpType::SPATIAL_2D:
+        case OpType::CONV3D:
+        case OpType::DEPTH_TO_SPACE_3D:
+        case OpType::CONV_TRANSPOSE_1D:
+        case OpType::SNAKE_BETA:
             return {false, false, true,  false, false};
+        case OpType::APPLY_ROPE:
+        case OpType::ADALN_MODULATE:
+            return {false, false, false, false, false};
         case OpType::REDUCE_MEAN:
         case OpType::REDUCE_SUM:
         case OpType::REDUCE_MAX:
@@ -301,6 +314,22 @@ struct OpAttr {
     bool  moe_capacity_drop = false;
     bool  moe_grouped_gemm  = false; // MOE_DISPATCH: true when scheduled via MoeScheduleSpec grouped GEMM
     bool  moe_fuse_gate_up  = false; // MOE_DISPATCH: true when scheduled with fuse_gate_up_act
+    int   kernel_t          = 0;     // CONV3D temporal kernel size (0 => infer from weight shape)
+    int   stride_t          = 1;     // CONV3D temporal stride
+    int   stride_h          = 1;     // CONV3D/CONV2D height stride
+    int   stride_w          = 1;     // CONV3D/CONV2D width stride
+    int   pad_t             = 0;     // CONV3D temporal pad
+    int   pad_h             = 0;     // CONV3D/CONV2D height pad
+    int   pad_w             = 0;     // CONV3D/CONV2D width pad
+    int   pad_mode          = 0;     // CONV3D/CONV2D: 0=zeros, 1=replicate_t, 2=causal_reflect_hw, 3=asym_down2_hw
+    int   up_t              = 1;     // DEPTH_TO_SPACE_3D temporal upsample factor
+    int   up_h              = 1;     // DEPTH_TO_SPACE_3D height upsample factor
+    int   up_w              = 1;     // DEPTH_TO_SPACE_3D width upsample factor
+    int   drop_t            = 0;     // DEPTH_TO_SPACE_3D leading frames to drop after temporal upsample
+    int   mod_scale_off     = -1;    // ADALN_MODULATE scale (or gate) slot offset
+    int   mod_shift_off     = -1;    // ADALN_MODULATE shift slot offset (-2 => gate_scale mode: x * gate)
+    bool  gelu_tanh         = false; // GELU: true => tanh approximation (PyTorch approximate="tanh")
+    int   cast_dtype        = -1;    // SCALE: -1 = none, 0 = F32, 1 = F16, 2 = BF16
 };
 
 struct OpNode {
@@ -310,12 +339,14 @@ struct OpNode {
     std::string              in1;
     std::string              in2;
     std::string              out;
-    std::string              weight;     // LINEAR/RMS_NORM/EMBEDDING 权重名；CACHE_* 对应 cached_var 名；复合算子对应模块前缀
+    std::string              weight;      // LINEAR/RMS_NORM/EMBEDDING 权重名；CACHE_* 对应 cached_var 名；复合算子对应模块前缀
     std::string              bias;
-    std::string              out2;       // 兼容旧多输出算子第二输出槽位
-    std::vector<std::string> cache_refs; // 复合有状态算子绑定的 cached_var 名称列表（由 compile_ir 自动解析尺寸）
-    std::vector<std::string> extra_outs; // IR v2 显式多输出槽位列表（如 SLICE_QKV -> {k, v}）
-    OpAttr                   attr;       // IR v2 强类型算子属性
+    std::string              out2;        // 兼容旧多输出算子第二输出槽位
+    std::vector<std::string> cache_refs;  // 复合有状态算子绑定的 cached_var 名称列表（由 compile_ir 自动解析尺寸）
+    std::vector<std::string> extra_outs;  // IR v2 显式多输出槽位列表（如 SLICE_QKV -> {k, v}）
+    OpAttr                   attr;        // IR v2 强类型算子属性
+    std::string              aux_weight;  // 辅助权重名（如 SNAKE_BETA upsample.filter）
+    std::string              aux_weight2; // 第二辅助权重名（如 SNAKE_BETA downsample.lowpass.filter）
 };
 
 template <typename Handler, typename ExecCtx>

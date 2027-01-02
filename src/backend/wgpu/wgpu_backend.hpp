@@ -113,6 +113,14 @@ public:
                        int                       batch_size,
                        std::vector<float>&       out_logits) override;
 
+    bool execute_subgraph(const CompiledIR&                                          compiled,
+                          int                                                        op_begin,
+                          int                                                        op_end,
+                          const std::vector<int32_t>&                                tokens,
+                          int                                                        n_past,
+                          const std::unordered_map<std::string, std::vector<float>>& in_slots,
+                          std::unordered_map<std::string, std::vector<float>>&       out_slots) override;
+
     bool train_step(const CompiledIR&           compiled,
                     const std::vector<float>&   inputs,
                     const std::vector<int32_t>& labels,

@@ -1,0 +1,183 @@
+#!/usr/bin/env llmoo
+
+@arch("minimax_h3_vae_enc")
+
+fn arch(cfg: Config) -> Arch {
+    let in_ch = cfg.int("in_ch", 3);
+
+    weight conv_in("encoder.conv_in.weight"):     f32[in_ch, 3, 3, 3, 128];
+    weight conv_in_b("encoder.conv_in.bias"):     f32[128];
+
+    // Level 0: 128 -> 128, downsample stride 2
+    layer d0[2]("encoder.down.0.block.{l}.") {
+        weight n1_w("norm1.weight"): f32[128]; weight n1_b("norm1.bias"): f32[128];
+        weight c1_w("conv1.weight"): f32[128, 3, 3, 3, 128]; weight c1_b("conv1.bias"): f32[128];
+        weight n2_w("norm2.weight"): f32[128]; weight n2_b("norm2.bias"): f32[128];
+        weight c2_w("conv2.weight"): f32[128, 3, 3, 3, 128]; weight c2_b("conv2.bias"): f32[128];
+    }
+    weight ds0_w("encoder.down.0.downsample.conv.weight"): f32[128, 3, 3, 3, 128];
+    weight ds0_b("encoder.down.0.downsample.conv.bias"):   f32[128];
+
+    // Level 1: 128 -> 256 (block 0 has nin_shortcut), downsample stride 2
+    weight d1_0_n1w("encoder.down.1.block.0.norm1.weight"): f32[128];
+    weight d1_0_n1b("encoder.down.1.block.0.norm1.bias"):   f32[128];
+    weight d1_0_c1w("encoder.down.1.block.0.conv1.weight"): f32[128, 3, 3, 3, 256];
+    weight d1_0_c1b("encoder.down.1.block.0.conv1.bias"):   f32[256];
+    weight d1_0_n2w("encoder.down.1.block.0.norm2.weight"): f32[256];
+    weight d1_0_n2b("encoder.down.1.block.0.norm2.bias"):   f32[256];
+    weight d1_0_c2w("encoder.down.1.block.0.conv2.weight"): f32[256, 3, 3, 3, 256];
+    weight d1_0_c2b("encoder.down.1.block.0.conv2.bias"):   f32[256];
+    weight d1_0_scw("encoder.down.1.block.0.nin_shortcut.weight"): f32[128, 1, 1, 1, 256];
+    weight d1_0_scb("encoder.down.1.block.0.nin_shortcut.bias"):   f32[256];
+
+    weight d1_1_n1w("encoder.down.1.block.1.norm1.weight"): f32[256];
+    weight d1_1_n1b("encoder.down.1.block.1.norm1.bias"):   f32[256];
+    weight d1_1_c1w("encoder.down.1.block.1.conv1.weight"): f32[256, 3, 3, 3, 256];
+    weight d1_1_c1b("encoder.down.1.block.1.conv1.bias"):   f32[256];
+    weight d1_1_n2w("encoder.down.1.block.1.norm2.weight"): f32[256];
+    weight d1_1_n2b("encoder.down.1.block.1.norm2.bias"):   f32[256];
+    weight d1_1_c2w("encoder.down.1.block.1.conv2.weight"): f32[256, 3, 3, 3, 256];
+    weight d1_1_c2b("encoder.down.1.block.1.conv2.bias"):   f32[256];
+    weight ds1_w("encoder.down.1.downsample.conv.weight"):  f32[256, 3, 3, 3, 256];
+    weight ds1_b("encoder.down.1.downsample.conv.bias"):    f32[256];
+
+    // Level 2: 256 -> 256, downsample stride 2
+    layer d2[2]("encoder.down.2.block.{l}.") {
+        weight n1_w("norm1.weight"): f32[256]; weight n1_b("norm1.bias"): f32[256];
+        weight c1_w("conv1.weight"): f32[256, 3, 3, 3, 256]; weight c1_b("conv1.bias"): f32[256];
+        weight n2_w("norm2.weight"): f32[256]; weight n2_b("norm2.bias"): f32[256];
+        weight c2_w("conv2.weight"): f32[256, 3, 3, 3, 256]; weight c2_b("conv2.bias"): f32[256];
+    }
+    weight ds2_w("encoder.down.2.downsample.conv.weight"): f32[256, 3, 3, 3, 256];
+    weight ds2_b("encoder.down.2.downsample.conv.bias"):   f32[256];
+
+    // Level 3: 256 -> 512 (block 0 has nin_shortcut), downsample stride 2
+    weight d3_0_n1w("encoder.down.3.block.0.norm1.weight"): f32[256];
+    weight d3_0_n1b("encoder.down.3.block.0.norm1.bias"):   f32[256];
+    weight d3_0_c1w("encoder.down.3.block.0.conv1.weight"): f32[256, 3, 3, 3, 512];
+    weight d3_0_c1b("encoder.down.3.block.0.conv1.bias"):   f32[512];
+    weight d3_0_n2w("encoder.down.3.block.0.norm2.weight"): f32[512];
+    weight d3_0_n2b("encoder.down.3.block.0.norm2.bias"):   f32[512];
+    weight d3_0_c2w("encoder.down.3.block.0.conv2.weight"): f32[512, 3, 3, 3, 512];
+    weight d3_0_c2b("encoder.down.3.block.0.conv2.bias"):   f32[512];
+    weight d3_0_scw("encoder.down.3.block.0.nin_shortcut.weight"): f32[256, 1, 1, 1, 512];
+    weight d3_0_scb("encoder.down.3.block.0.nin_shortcut.bias"):   f32[512];
+
+    weight d3_1_n1w("encoder.down.3.block.1.norm1.weight"): f32[512];
+    weight d3_1_n1b("encoder.down.3.block.1.norm1.bias"):   f32[512];
+    weight d3_1_c1w("encoder.down.3.block.1.conv1.weight"): f32[512, 3, 3, 3, 512];
+    weight d3_1_c1b("encoder.down.3.block.1.conv1.bias"):   f32[512];
+    weight d3_1_n2w("encoder.down.3.block.1.norm2.weight"): f32[512];
+    weight d3_1_n2b("encoder.down.3.block.1.norm2.bias"):   f32[512];
+    weight d3_1_c2w("encoder.down.3.block.1.conv2.weight"): f32[512, 3, 3, 3, 512];
+    weight d3_1_c2b("encoder.down.3.block.1.conv2.bias"):   f32[512];
+    weight ds3_w("encoder.down.3.downsample.conv.weight"):  f32[512, 3, 3, 3, 512];
+    weight ds3_b("encoder.down.3.downsample.conv.bias"):    f32[512];
+
+    // Level 4: 512 -> 512, no spatial downsample
+    layer d4[2]("encoder.down.4.block.{l}.") {
+        weight n1_w("norm1.weight"): f32[512]; weight n1_b("norm1.bias"): f32[512];
+        weight c1_w("conv1.weight"): f32[512, 3, 3, 3, 512]; weight c1_b("conv1.bias"): f32[512];
+        weight n2_w("norm2.weight"): f32[512]; weight n2_b("norm2.bias"): f32[512];
+        weight c2_w("conv2.weight"): f32[512, 3, 3, 3, 512]; weight c2_b("conv2.bias"): f32[512];
+    }
+
+    // Level 5: 512 -> 1024 (block 0 has nin_shortcut), no spatial downsample
+    weight d5_0_n1w("encoder.down.5.block.0.norm1.weight"): f32[512];
+    weight d5_0_n1b("encoder.down.5.block.0.norm1.bias"):   f32[512];
+    weight d5_0_c1w("encoder.down.5.block.0.conv1.weight"): f32[512, 3, 3, 3, 1024];
+    weight d5_0_c1b("encoder.down.5.block.0.conv1.bias"):   f32[1024];
+    weight d5_0_n2w("encoder.down.5.block.0.norm2.weight"): f32[1024];
+    weight d5_0_n2b("encoder.down.5.block.0.norm2.bias"):   f32[1024];
+    weight d5_0_c2w("encoder.down.5.block.0.conv2.weight"): f32[1024, 3, 3, 3, 1024];
+    weight d5_0_c2b("encoder.down.5.block.0.conv2.bias"):   f32[1024];
+    weight d5_0_scw("encoder.down.5.block.0.nin_shortcut.weight"): f32[512, 1, 1, 1, 1024];
+    weight d5_0_scb("encoder.down.5.block.0.nin_shortcut.bias"):   f32[1024];
+
+    weight d5_1_n1w("encoder.down.5.block.1.norm1.weight"): f32[1024];
+    weight d5_1_n1b("encoder.down.5.block.1.norm1.bias"):   f32[1024];
+    weight d5_1_c1w("encoder.down.5.block.1.conv1.weight"): f32[1024, 3, 3, 3, 1024];
+    weight d5_1_c1b("encoder.down.5.block.1.conv1.bias"):   f32[1024];
+    weight d5_1_n2w("encoder.down.5.block.1.norm2.weight"): f32[1024];
+    weight d5_1_n2b("encoder.down.5.block.1.norm2.bias"):   f32[1024];
+    weight d5_1_c2w("encoder.down.5.block.1.conv2.weight"): f32[1024, 3, 3, 3, 1024];
+    weight d5_1_c2b("encoder.down.5.block.1.conv2.bias"):   f32[1024];
+
+    weight norm_out_w("encoder.norm_out.weight"): f32[1024];
+    weight norm_out_b("encoder.norm_out.bias"):   f32[1024];
+    weight conv_out_w("encoder.conv_out.weight"): f32[1024, 3, 3, 3, 48];
+    weight conv_out_b("encoder.conv_out.bias"):   f32[48];
+    weight quant_w("quant_conv.weight"):          f32[48, 1, 1, 1, 48];
+    weight quant_b("quant_conv.bias"):            f32[48];
+}
+
+fn forward(a: Arch, rgb: f32[.., a.in_ch]) -> f32[.., 48] {
+    let mut h0 = rgb >> conv3d(a.conv_in, a.conv_in_b, padding=1, pad_mode="causal_reflect_hw");
+
+    for l in 0..2 {
+        let b = a.d0[l];
+        let t = h0 >> groupnorm(b.n1_w, b.n1_b, groups=32, eps=1e-6) >> silu()
+                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="causal_reflect_hw")
+                   >> groupnorm(b.n2_w, b.n2_b, groups=32, eps=1e-6) >> silu()
+                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="causal_reflect_hw");
+        h0 = h0 + t;
+    }
+    let s0 = h0 >> conv3d(a.ds0_w, a.ds0_b, stride_t=1, stride_h=2, stride_w=2, pad_mode="asym_down2_hw");
+
+    let t1_0 = s0 >> groupnorm(a.d1_0_n1w, a.d1_0_n1b, groups=32, eps=1e-6) >> silu()
+                  >> conv3d(a.d1_0_c1w, a.d1_0_c1b, padding=1, pad_mode="causal_reflect_hw")
+                  >> groupnorm(a.d1_0_n2w, a.d1_0_n2b, groups=32, eps=1e-6) >> silu()
+                  >> conv3d(a.d1_0_c2w, a.d1_0_c2b, padding=1, pad_mode="causal_reflect_hw");
+    let h1_0 = t1_0 + (s0 >> conv3d(a.d1_0_scw, a.d1_0_scb, padding=0));
+    let t1_1 = h1_0 >> groupnorm(a.d1_1_n1w, a.d1_1_n1b, groups=32, eps=1e-6) >> silu()
+                    >> conv3d(a.d1_1_c1w, a.d1_1_c1b, padding=1, pad_mode="causal_reflect_hw")
+                    >> groupnorm(a.d1_1_n2w, a.d1_1_n2b, groups=32, eps=1e-6) >> silu()
+                    >> conv3d(a.d1_1_c2w, a.d1_1_c2b, padding=1, pad_mode="causal_reflect_hw");
+    let mut h2 = (h1_0 + t1_1) >> conv3d(a.ds1_w, a.ds1_b, stride_t=1, stride_h=2, stride_w=2, pad_mode="asym_down2_hw");
+
+    for l in 0..2 {
+        let b = a.d2[l];
+        let t = h2 >> groupnorm(b.n1_w, b.n1_b, groups=32, eps=1e-6) >> silu()
+                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="causal_reflect_hw")
+                   >> groupnorm(b.n2_w, b.n2_b, groups=32, eps=1e-6) >> silu()
+                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="causal_reflect_hw");
+        h2 = h2 + t;
+    }
+    let s2 = h2 >> conv3d(a.ds2_w, a.ds2_b, stride_t=1, stride_h=2, stride_w=2, pad_mode="asym_down2_hw");
+
+    let t3_0 = s2 >> groupnorm(a.d3_0_n1w, a.d3_0_n1b, groups=32, eps=1e-6) >> silu()
+                  >> conv3d(a.d3_0_c1w, a.d3_0_c1b, padding=1, pad_mode="causal_reflect_hw")
+                  >> groupnorm(a.d3_0_n2w, a.d3_0_n2b, groups=32, eps=1e-6) >> silu()
+                  >> conv3d(a.d3_0_c2w, a.d3_0_c2b, padding=1, pad_mode="causal_reflect_hw");
+    let h3_0 = t3_0 + (s2 >> conv3d(a.d3_0_scw, a.d3_0_scb, padding=0));
+    let t3_1 = h3_0 >> groupnorm(a.d3_1_n1w, a.d3_1_n1b, groups=32, eps=1e-6) >> silu()
+                    >> conv3d(a.d3_1_c1w, a.d3_1_c1b, padding=1, pad_mode="causal_reflect_hw")
+                    >> groupnorm(a.d3_1_n2w, a.d3_1_n2b, groups=32, eps=1e-6) >> silu()
+                    >> conv3d(a.d3_1_c2w, a.d3_1_c2b, padding=1, pad_mode="causal_reflect_hw");
+    let mut h4 = (h3_0 + t3_1) >> conv3d(a.ds3_w, a.ds3_b, stride_t=1, stride_h=2, stride_w=2, pad_mode="asym_down2_hw");
+
+    for l in 0..2 {
+        let b = a.d4[l];
+        let t = h4 >> groupnorm(b.n1_w, b.n1_b, groups=32, eps=1e-6) >> silu()
+                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="causal_reflect_hw")
+                   >> groupnorm(b.n2_w, b.n2_b, groups=32, eps=1e-6) >> silu()
+                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="causal_reflect_hw");
+        h4 = h4 + t;
+    }
+
+    let t5_0 = h4 >> groupnorm(a.d5_0_n1w, a.d5_0_n1b, groups=32, eps=1e-6) >> silu()
+                  >> conv3d(a.d5_0_c1w, a.d5_0_c1b, padding=1, pad_mode="causal_reflect_hw")
+                  >> groupnorm(a.d5_0_n2w, a.d5_0_n2b, groups=32, eps=1e-6) >> silu()
+                  >> conv3d(a.d5_0_c2w, a.d5_0_c2b, padding=1, pad_mode="causal_reflect_hw");
+    let h5_0 = t5_0 + (h4 >> conv3d(a.d5_0_scw, a.d5_0_scb, padding=0));
+    let t5_1 = h5_0 >> groupnorm(a.d5_1_n1w, a.d5_1_n1b, groups=32, eps=1e-6) >> silu()
+                    >> conv3d(a.d5_1_c1w, a.d5_1_c1b, padding=1, pad_mode="causal_reflect_hw")
+                    >> groupnorm(a.d5_1_n2w, a.d5_1_n2b, groups=32, eps=1e-6) >> silu()
+                    >> conv3d(a.d5_1_c2w, a.d5_1_c2b, padding=1, pad_mode="causal_reflect_hw");
+    let h5 = h5_0 + t5_1;
+
+    return h5
+        >> groupnorm(a.norm_out_w, a.norm_out_b, groups=32, eps=1e-6) >> silu()
+        >> conv3d(a.conv_out_w, a.conv_out_b, padding=1, pad_mode="causal_reflect_hw")
+        >> conv3d(a.quant_w, a.quant_b, padding=0);
+}

@@ -263,6 +263,8 @@ inline nlohmann::json to_json_target_caps(const TargetCapabilities& c) {
         {"fuse_linear_residual", c.fuse_linear_residual},
         {"fuse_elem_chain", c.fuse_elem_chain},
         {"fuse_moe_router_topk", c.fuse_moe_router_topk},
+        {"fuse_norm_adaln", c.fuse_norm_adaln},
+        {"fuse_gate_residual", c.fuse_gate_residual},
         {"allow_mixed_quant_fusion", c.allow_mixed_quant_fusion},
         {"fast_quant_mask", c.fast_quant_mask},
         {"preferred_kv_dtype", static_cast<int>(c.preferred_kv_dtype)},
@@ -290,6 +292,8 @@ inline TargetCapabilities from_json_target_caps(const nlohmann::json& j) {
     c.fuse_linear_residual     = j.value("fuse_linear_residual", false);
     c.fuse_elem_chain          = j.value("fuse_elem_chain", true);
     c.fuse_moe_router_topk     = j.value("fuse_moe_router_topk", true);
+    c.fuse_norm_adaln          = j.value("fuse_norm_adaln", false);
+    c.fuse_gate_residual       = j.value("fuse_gate_residual", false);
     c.allow_mixed_quant_fusion = j.value("allow_mixed_quant_fusion", false);
     c.fast_quant_mask          = j.value("fast_quant_mask", uint32_t{0});
     c.preferred_kv_dtype       = static_cast<DType>(j.value("preferred_kv_dtype", static_cast<int>(DType::F16)));
@@ -598,6 +602,22 @@ inline nlohmann::json to_json_op_attr(const OpAttr& a) {
         {"moe_capacity_drop", a.moe_capacity_drop},
         {"moe_grouped_gemm", a.moe_grouped_gemm},
         {"moe_fuse_gate_up", a.moe_fuse_gate_up},
+        {"kernel_t", a.kernel_t},
+        {"stride_t", a.stride_t},
+        {"stride_h", a.stride_h},
+        {"stride_w", a.stride_w},
+        {"pad_t", a.pad_t},
+        {"pad_h", a.pad_h},
+        {"pad_w", a.pad_w},
+        {"pad_mode", a.pad_mode},
+        {"up_t", a.up_t},
+        {"up_h", a.up_h},
+        {"up_w", a.up_w},
+        {"drop_t", a.drop_t},
+        {"mod_scale_off", a.mod_scale_off},
+        {"mod_shift_off", a.mod_shift_off},
+        {"gelu_tanh", a.gelu_tanh},
+        {"cast_dtype", a.cast_dtype},
     };
 }
 
@@ -658,6 +678,22 @@ inline OpAttr from_json_op_attr(const nlohmann::json& j) {
     a.moe_capacity_drop = j.value("moe_capacity_drop", false);
     a.moe_grouped_gemm  = j.value("moe_grouped_gemm", false);
     a.moe_fuse_gate_up  = j.value("moe_fuse_gate_up", false);
+    a.kernel_t          = j.value("kernel_t", 0);
+    a.stride_t          = j.value("stride_t", 1);
+    a.stride_h          = j.value("stride_h", 1);
+    a.stride_w          = j.value("stride_w", 1);
+    a.pad_t             = j.value("pad_t", 0);
+    a.pad_h             = j.value("pad_h", 0);
+    a.pad_w             = j.value("pad_w", 0);
+    a.pad_mode          = j.value("pad_mode", 0);
+    a.up_t              = j.value("up_t", 1);
+    a.up_h              = j.value("up_h", 1);
+    a.up_w              = j.value("up_w", 1);
+    a.drop_t            = j.value("drop_t", 0);
+    a.mod_scale_off     = j.value("mod_scale_off", -1);
+    a.mod_shift_off     = j.value("mod_shift_off", -1);
+    a.gelu_tanh         = j.value("gelu_tanh", false);
+    a.cast_dtype        = j.value("cast_dtype", -1);
     return a;
 }
 
@@ -746,6 +782,10 @@ inline nlohmann::json to_json_compute_schedule(const ComputeScheduleSpec& s) {
     nlohmann::json j = nlohmann::json{
         {"enabled", s.enabled},
         {"attn_block_k", s.attn_block_k},
+        {"ffn_chunk_tokens", s.ffn_chunk_tokens},
+        {"periodic_eval_layers", s.periodic_eval_layers},
+        {"keep_fp32_weights", s.keep_fp32_weights},
+        {"cache_inputs", s.cache_inputs},
     };
     if (s.kv_precision.has_value())            j["kv_precision"]            = static_cast<int>(*s.kv_precision);
     if (s.prefill_last_token_only.has_value()) j["prefill_last_token_only"] = *s.prefill_last_token_only;
@@ -758,8 +798,17 @@ inline nlohmann::json to_json_compute_schedule(const ComputeScheduleSpec& s) {
 inline ComputeScheduleSpec from_json_compute_schedule(const nlohmann::json& j) {
     ComputeScheduleSpec s;
     if (!j.is_object()) return s;
-    s.enabled      = j.value("enabled", false);
-    s.attn_block_k = j.value("attn_block_k", 64);
+    s.enabled              = j.value("enabled", false);
+    s.attn_block_k         = j.value("attn_block_k", 64);
+    s.ffn_chunk_tokens     = j.value("ffn_chunk_tokens", 0);
+    s.periodic_eval_layers = j.value("periodic_eval_layers", 0);
+    s.keep_fp32_weights    = j.value("keep_fp32_weights", false);
+    s.cache_inputs.clear();
+    if (j.find("cache_inputs") != j.end() && j["cache_inputs"].is_array()) {
+        for (const auto& item : j["cache_inputs"]) {
+            if (item.is_string()) s.cache_inputs.push_back(item.get<std::string>());
+        }
+    }
     if (j.find("kv_precision") != j.end() && j["kv_precision"].is_number_integer()) {
         s.kv_precision = static_cast<DType>(j["kv_precision"].get<int>());
     }
@@ -805,13 +854,25 @@ inline nlohmann::json to_json_compiled_ir(const CompiledIR& c) {
             {"cache_refs", n.cache_refs},
             {"extra_outs", n.extra_outs},
             {"attr", to_json_op_attr(n.attr)},
+            {"aux_weight", n.aux_weight},
+            {"aux_weight2", n.aux_weight2},
         });
+    }
+
+    nlohmann::json in_dtypes_j = nlohmann::json::object();
+    for (std::unordered_map<std::string, DType>::const_iterator it = c.ir.input_slot_dtypes.begin();
+         it != c.ir.input_slot_dtypes.end(); ++it) {
+        in_dtypes_j[it->first] = static_cast<int>(it->second);
     }
 
     j["ir"] = nlohmann::json{
         {"arch_name", c.ir.arch_name},
         {"input_feature_dim", c.ir.input_feature_dim},
         {"output_feature_dim", c.ir.output_feature_dim},
+        {"input_slot_dims", c.ir.input_slot_dims},
+        {"input_slot_dtypes", std::move(in_dtypes_j)},
+        {"input_param_names", c.ir.input_param_names},
+        {"output_slots", c.ir.output_slots},
         {"cached_vars", std::move(cv_arr)},
         {"ops", std::move(ops_arr)},
         {"moe_schedules", to_json_moe_schedules(c.ir.moe_schedules)},
@@ -898,6 +959,17 @@ inline CompiledIR from_json_compiled_ir(const nlohmann::json& j) {
         c.ir.arch_name          = irj.value("arch_name", std::string{});
         c.ir.input_feature_dim  = irj.value("input_feature_dim", 0);
         c.ir.output_feature_dim = irj.value("output_feature_dim", 0);
+        if (irj.find("input_slot_dims") != irj.end() && irj["input_slot_dims"].is_object()) {
+            c.ir.input_slot_dims = irj["input_slot_dims"].get<std::unordered_map<std::string, int>>();
+        }
+        if (irj.find("input_slot_dtypes") != irj.end() && irj["input_slot_dtypes"].is_object()) {
+            for (nlohmann::json::const_iterator dit = irj["input_slot_dtypes"].begin();
+                 dit != irj["input_slot_dtypes"].end(); ++dit) {
+                c.ir.input_slot_dtypes[dit.key()] = static_cast<DType>(dit.value().get<int>());
+            }
+        }
+        c.ir.input_param_names = irj.value("input_param_names", std::vector<std::string>{});
+        c.ir.output_slots      = irj.value("output_slots", std::vector<std::string>{});
         if (irj.find("cached_vars") != irj.end() && irj["cached_vars"].is_array()) {
             for (const auto& cv : irj["cached_vars"]) {
                 CachedVarDecl d;
@@ -923,6 +995,8 @@ inline CompiledIR from_json_compiled_ir(const nlohmann::json& j) {
                 n.cache_refs = nj.value("cache_refs", std::vector<std::string>{});
                 n.extra_outs = nj.value("extra_outs", std::vector<std::string>{});
                 if (nj.find("attr") != nj.end()) n.attr = from_json_op_attr(nj["attr"]);
+                n.aux_weight  = nj.value("aux_weight", std::string{});
+                n.aux_weight2 = nj.value("aux_weight2", std::string{});
                 c.ir.ops.push_back(std::move(n));
             }
         }
@@ -1150,6 +1224,16 @@ inline uint64_t hash_compiled_ir(const CompiledIR& c) noexcept {
     fnv1a_mix_u64(h, static_cast<uint64_t>(c.serving_schedule.ragged_batch ? 1 : 0));
     fnv1a_mix_u64(h, static_cast<uint64_t>(c.compute_schedule.enabled ? 1 : 0));
     fnv1a_mix_u64(h, static_cast<uint64_t>(c.compute_schedule.attn_block_k));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(c.compute_schedule.ffn_chunk_tokens));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(c.compute_schedule.periodic_eval_layers));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(c.compute_schedule.keep_fp32_weights ? 1 : 0));
+    for (size_t i = 0; i < c.compute_schedule.cache_inputs.size(); ++i) {
+        fnv1a_mix_str(h, c.compute_schedule.cache_inputs[i]);
+    }
+    for (size_t i = 0; i < c.ir.input_param_names.size(); ++i) fnv1a_mix_str(h, c.ir.input_param_names[i]);
+    for (size_t i = 0; i < c.ir.output_slots.size(); ++i) fnv1a_mix_str(h, c.ir.output_slots[i]);
+    fnv1a_mix_u64(h, static_cast<uint64_t>(c.ir.input_slot_dims.size()));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(c.ir.input_slot_dtypes.size()));
 
     for (const auto& op : c.ir.ops) {
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.op));
@@ -1217,6 +1301,24 @@ inline uint64_t hash_compiled_ir(const CompiledIR& c) noexcept {
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.moe_capacity_drop ? 1 : 0));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.moe_grouped_gemm ? 1 : 0));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.moe_fuse_gate_up ? 1 : 0));
+        fnv1a_mix_str(h, op.aux_weight);
+        fnv1a_mix_str(h, op.aux_weight2);
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.kernel_t));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.stride_t));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.stride_h));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.stride_w));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.pad_t));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.pad_h));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.pad_w));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.pad_mode));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.up_t));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.up_h));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.up_w));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.drop_t));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.mod_scale_off));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.mod_shift_off));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.gelu_tanh ? 1 : 0));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.cast_dtype + 2));
     }
     for (const auto& sh : c.op_shapes) {
         fnv1a_mix_u64(h, static_cast<uint64_t>(sh.in0_dim));
@@ -1399,7 +1501,11 @@ struct PluginVtableBuilder {
     static int32_t probe_available() {
         try {
             return Traits::probe_available() ? 1 : 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1429,7 +1535,11 @@ struct PluginVtableBuilder {
                 json = s_json;
             }
             return emit_string(json, out_sink, sink_ctx);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1468,7 +1578,11 @@ struct PluginVtableBuilder {
         try {
             const std::string s = plugin_codec::to_json_hw_spec(h->backend->hardware_spec()).dump();
             return emit_string(s, out_sink, sink_ctx);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1481,7 +1595,11 @@ struct PluginVtableBuilder {
         try {
             const std::string s = plugin_codec::to_json_target_caps(h->backend->capabilities()).dump();
             return emit_string(s, out_sink, sink_ctx);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1546,7 +1664,7 @@ struct PluginVtableBuilder {
                     io::RawTensorData rt;
                     rt.name  = tv.name;
                     rt.dtype = static_cast<DType>(tv.dtype);
-                    const int nd = std::clamp(static_cast<int>(tv.n_dims), 0, 4);
+                    const int nd = std::clamp(static_cast<int>(tv.n_dims), 0, 8);
                     rt.dims.assign(tv.dims, tv.dims + nd);
                     if (tv.data && tv.byte_size > 0) {
                         rt.bytes.assign(tv.data, tv.data + tv.byte_size);
@@ -1585,7 +1703,11 @@ struct PluginVtableBuilder {
             if (!emit_string(plugin_codec::serialize_vocab(out_vocab), out_vocab_sink, out_vocab_ctx)) return 0;
             if (!emit_string(plugin_codec::serialize_tensor_shapes(out_shapes), out_shapes_sink, out_shapes_ctx)) return 0;
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1610,7 +1732,11 @@ struct PluginVtableBuilder {
             if (!emit_string(plugin_codec::serialize_vocab(out_vocab), out_vocab_sink, out_vocab_ctx)) return 0;
             if (!emit_string(plugin_codec::serialize_tensor_shapes(out_shapes), out_shapes_sink, out_shapes_ctx)) return 0;
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1648,7 +1774,11 @@ struct PluginVtableBuilder {
             if (!emit_string(plugin_codec::serialize_vocab(out_vocab), out_vocab_sink, out_vocab_ctx)) return 0;
             if (!emit_string(plugin_codec::serialize_tensor_shapes(out_shapes), out_shapes_sink, out_shapes_ctx)) return 0;
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1669,7 +1799,11 @@ struct PluginVtableBuilder {
             TensorShapeMap         out_shapes;
             if (!h->backend->init_empty(cfg, params, seed, out_shapes)) return 0;
             return emit_string(plugin_codec::serialize_tensor_shapes(out_shapes), out_shapes_sink, out_shapes_ctx);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1685,7 +1819,11 @@ struct PluginVtableBuilder {
             const CompiledIR* ir = resolve_ir(h, ir_key, compiled_ir_json, compiled_ir_json_len, scratch);
             if (!ir) return 0;
             return h->backend->init_caches(*ir) ? 1 : 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1726,7 +1864,11 @@ struct PluginVtableBuilder {
             if (!h->backend->execute(*ir, tok_vec, n_past, logits)) return 0;
             if (out_logits_sink && !out_logits_sink(out_logits_ctx, logits.data(), logits.size())) return 0;
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1751,7 +1893,11 @@ struct PluginVtableBuilder {
             if (!h->backend->execute_greedy(*ir, tok_vec, n_past, next_tok)) return 0;
             *out_next_token = next_tok;
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1781,7 +1927,11 @@ struct PluginVtableBuilder {
             }
             if (out_tokens_sink && !out_tokens_sink(out_tokens_ctx, out_toks.data(), out_toks.size())) return 0;
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1812,7 +1962,11 @@ struct PluginVtableBuilder {
             }
             return h->backend->decode_greedy_steps_stream(*ir, first_token, n_past, n_steps,
                                                           eos_id, bos_id, stop_on_eos != 0, cb) ? 1 : 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1851,7 +2005,11 @@ struct PluginVtableBuilder {
                 return 0;
             }
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1899,7 +2057,11 @@ struct PluginVtableBuilder {
                 }
             }
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1925,7 +2087,11 @@ struct PluginVtableBuilder {
             if (!h->backend->forward_batch(*ir, in_vec, batch_size, out_logits)) return 0;
             if (out_logits_sink && !out_logits_sink(out_logits_ctx, out_logits.data(), out_logits.size())) return 0;
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1962,7 +2128,11 @@ struct PluginVtableBuilder {
                 out_metrics->total    = m.total;
             }
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -1999,7 +2169,11 @@ struct PluginVtableBuilder {
                 out_metrics->total    = m.total;
             }
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -2037,7 +2211,11 @@ struct PluginVtableBuilder {
                 out_metrics->total    = m.total;
             }
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -2051,7 +2229,11 @@ struct PluginVtableBuilder {
         try {
             ModelConfig cfg = plugin_codec::deserialize_model_config(cfg_json, cfg_json_len);
             return h->backend->save_gguf(gguf_path, cfg) ? 1 : 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -2077,7 +2259,11 @@ struct PluginVtableBuilder {
                 }
             }
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -2095,7 +2281,11 @@ struct PluginVtableBuilder {
         try {
             auto entries = h->backend->take_step_telemetry();
             return emit_string(plugin_codec::serialize_telemetry(entries), out_sink, sink_ctx);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -2153,7 +2343,11 @@ struct PluginVtableBuilder {
             std::vector<int32_t> tok_vec;
             if (tokens && n_tokens > 0) tok_vec.assign(tokens, tokens + n_tokens);
             return h->backend->save_prefix_state(std::string(path), tok_vec) ? 1 : 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -2169,7 +2363,11 @@ struct PluginVtableBuilder {
             if (!h->backend->load_prefix_state(std::string(path), out_toks)) return 0;
             if (out_tokens_sink && !out_tokens_sink(out_tokens_ctx, out_toks.data(), out_toks.size())) return 0;
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -2229,7 +2427,11 @@ struct PluginVtableBuilder {
             }
             return emit_string(plugin_codec::serialize_shared_prefix_result(res),
                                out_result_json_sink, out_result_json_ctx);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }
@@ -2341,7 +2543,11 @@ struct PluginVtableBuilder {
 
             if (out_logits_sink && !out_logits_sink(out_logits_ctx, out_logits.data(), out_logits.size())) return 0;
             return 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge exception: %s\n", e.what());
+            return 0;
         } catch (...) {
+            std::fprintf(stderr, "[llmoo/plugin] bridge unknown exception\n");
             return 0;
         }
     }

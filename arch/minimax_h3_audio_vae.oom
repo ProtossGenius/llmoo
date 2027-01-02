@@ -1,0 +1,119 @@
+#!/usr/bin/env llmoo
+
+@arch("minimax_h3_audio_vae")
+
+fn arch(cfg: Config) -> Arch {
+    let lat_ch = cfg.int("lat_ch", 32);
+    let pre_ch = cfg.int("pre_ch", 2048);
+
+    weight latents_mean("latents_mean"):          f32[lat_ch];
+    weight latents_std("latents_std"):            f32[lat_ch];
+    weight dec_in_w("dec_in_proj.weight"):        f32[lat_ch, 1, pre_ch];
+    weight dec_in_b("dec_in_proj.bias"):          f32[pre_ch];
+    weight conv_pre_w("decoder.conv_pre.weight"): f32[pre_ch, 7, 1024];
+    weight conv_pre_b("decoder.conv_pre.bias"):   f32[1024];
+
+    layer ups[7]("decoder.ups.{l}.0.") {
+        weight w("weight"): f32[_, _, _];
+        weight b("bias"):   f32[_];
+    }
+
+    layer resblocks[21]("decoder.resblocks.{l}.") {
+        weight c1_0("convs1.0.weight"): f32[_, _, _];
+        weight c1_0_b("convs1.0.bias"): f32[_];
+        weight c1_1("convs1.1.weight"): f32[_, _, _];
+        weight c1_1_b("convs1.1.bias"): f32[_];
+        weight c1_2("convs1.2.weight"): f32[_, _, _];
+        weight c1_2_b("convs1.2.bias"): f32[_];
+
+        weight c2_0("convs2.0.weight"): f32[_, _, _];
+        weight c2_0_b("convs2.0.bias"): f32[_];
+        weight c2_1("convs2.1.weight"): f32[_, _, _];
+        weight c2_1_b("convs2.1.bias"): f32[_];
+        weight c2_2("convs2.2.weight"): f32[_, _, _];
+        weight c2_2_b("convs2.2.bias"): f32[_];
+
+        weight a0("activations.0.act.alpha"):                   f32[_];
+        weight b0("activations.0.act.beta"):                    f32[_];
+        weight u0("activations.0.upsample.filter"):             f32[12, 1, 1];
+        weight d0("activations.0.downsample.lowpass.filter"):   f32[12, 1, 1];
+
+        weight a1("activations.1.act.alpha"):                   f32[_];
+        weight b1("activations.1.act.beta"):                    f32[_];
+        weight u1("activations.1.upsample.filter"):             f32[12, 1, 1];
+        weight d1("activations.1.downsample.lowpass.filter"):   f32[12, 1, 1];
+
+        weight a2("activations.2.act.alpha"):                   f32[_];
+        weight b2("activations.2.act.beta"):                    f32[_];
+        weight u2("activations.2.upsample.filter"):             f32[12, 1, 1];
+        weight d2("activations.2.downsample.lowpass.filter"):   f32[12, 1, 1];
+
+        weight a3("activations.3.act.alpha"):                   f32[_];
+        weight b3("activations.3.act.beta"):                    f32[_];
+        weight u3("activations.3.upsample.filter"):             f32[12, 1, 1];
+        weight d3("activations.3.downsample.lowpass.filter"):   f32[12, 1, 1];
+
+        weight a4("activations.4.act.alpha"):                   f32[_];
+        weight b4("activations.4.act.beta"):                    f32[_];
+        weight u4("activations.4.upsample.filter"):             f32[12, 1, 1];
+        weight d4("activations.4.downsample.lowpass.filter"):   f32[12, 1, 1];
+
+        weight a5("activations.5.act.alpha"):                   f32[_];
+        weight b5("activations.5.act.beta"):                    f32[_];
+        weight u5("activations.5.upsample.filter"):             f32[12, 1, 1];
+        weight d5("activations.5.downsample.lowpass.filter"):   f32[12, 1, 1];
+    }
+
+    weight post_a("decoder.activation_post.act.alpha"):                 f32[8];
+    weight post_b("decoder.activation_post.act.beta"):                  f32[8];
+    weight post_u("decoder.activation_post.upsample.filter"):           f32[12, 1, 1];
+    weight post_d("decoder.activation_post.downsample.lowpass.filter"): f32[12, 1, 1];
+    weight conv_post_w("decoder.conv_post.weight"):                     f32[8, 7, 1];
+    weight conv_post_b("decoder.conv_post.bias"):                       f32[1] optional;
+}
+
+@optimize(forward)
+fn opt(s: ComputeSchedule) {
+    s.keep_fp32_weights(true);
+}
+
+fn forward(a: Arch, z: f32[.., a.lat_ch]) -> f32[.., 1] {
+    let mut x: f32[.., _] = (z * a.latents_std + a.latents_mean)
+        >> conv1d(a.dec_in_w, a.dec_in_b, stride=1, padding=0)
+        >> conv1d(a.conv_pre_w, a.conv_pre_b, stride=1, padding=3);
+
+    for i in 0..7 {
+        let u = a.ups[i];
+        let st = (i < 2) ? 5 : 2;
+        let pd = (i < 2) ? 2 : 1;
+        let xin = x >> conv_transpose1d(u.w, u.b, stride=st, padding=pd);
+        let mut acc = xin >> scale(0.0);
+        for j in 0..3 {
+            let b = a.resblocks[i * 3 + j];
+            let p2   = (j == 0) ? 1 : ((j == 1) ? 3 : 5);
+            let p1_0 = p2;
+            let p1_1 = p2 * 3;
+            let p1_2 = p2 * 5;
+            let c0 = xin + (xin >> snake_beta(b.a0, b.b0, b.u0, b.d0)
+                                >> conv1d(b.c1_0, b.c1_0_b, stride=1, padding=p1_0, dilation=1)
+                                >> snake_beta(b.a1, b.b1, b.u1, b.d1)
+                                >> conv1d(b.c2_0, b.c2_0_b, stride=1, padding=p2, dilation=1));
+            let c1 = c0 + (c0 >> snake_beta(b.a2, b.b2, b.u2, b.d2)
+                              >> conv1d(b.c1_1, b.c1_1_b, stride=1, padding=p1_1, dilation=3)
+                              >> snake_beta(b.a3, b.b3, b.u3, b.d3)
+                              >> conv1d(b.c2_1, b.c2_1_b, stride=1, padding=p2, dilation=1));
+            let c2 = c1 + (c1 >> snake_beta(b.a4, b.b4, b.u4, b.d4)
+                              >> conv1d(b.c1_2, b.c1_2_b, stride=1, padding=p1_2, dilation=5)
+                              >> snake_beta(b.a5, b.b5, b.u5, b.d5)
+                              >> conv1d(b.c2_2, b.c2_2_b, stride=1, padding=p2, dilation=1));
+            acc = acc + c2;
+        }
+        x = acc >> scale(0.33333334);
+    }
+
+    let post_act = x >> snake_beta(a.post_a, a.post_b, a.post_u, a.post_d);
+    let wave = exists(a.conv_post_b)
+        ? (post_act >> conv1d(a.conv_post_w, a.conv_post_b, stride=1, padding=3))
+        : (post_act >> conv1d(a.conv_post_w, stride=1, padding=3));
+    return wave >> clamp(-1.0, 1.0);
+}

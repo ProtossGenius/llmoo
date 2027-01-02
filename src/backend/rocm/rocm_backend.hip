@@ -52,6 +52,8 @@ const char* rocm_fused_step_kind_name(FusedStepKind k) {
         case FusedStepKind::FusedLinearResidual: return "FusedLinearResidual";
         case FusedStepKind::FusedElemChain:      return "FusedElemChain";
         case FusedStepKind::FusedMoeRouterTopK:  return "FusedMoeRouterTopK";
+        case FusedStepKind::FusedNormAdaLN:      return "FusedNormAdaLN";
+        case FusedStepKind::FusedGateResidual:   return "FusedGateResidual";
         default:                                 return "Unknown";
     }
 }
@@ -459,6 +461,13 @@ public:
         caps.allow_op(OpType::MEAN_POOL);
         caps.allow_op(OpType::L2_NORM);
         caps.allow_op(OpType::TRANSPOSE);
+        caps.allow_op(OpType::GROUP_NORM);
+        caps.allow_op(OpType::CONV3D);
+        caps.allow_op(OpType::DEPTH_TO_SPACE_3D);
+        caps.allow_op(OpType::CONV_TRANSPOSE_1D);
+        caps.allow_op(OpType::SNAKE_BETA);
+        caps.allow_op(OpType::APPLY_ROPE);
+        caps.allow_op(OpType::ADALN_MODULATE);
 
         caps.fuse_qkv                 = true;
         caps.fuse_gate_up_swiglu      = true;
@@ -467,6 +476,8 @@ public:
         caps.fuse_rope_cache          = true;
         caps.fuse_linear_residual     = true;
         caps.fuse_elem_chain          = false;
+        caps.fuse_norm_adaln          = true;
+        caps.fuse_gate_residual       = true;
         caps.allow_mixed_quant_fusion = true;
         caps.fast_quant_mask          = dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) |
                                         dtype_bit(DType::Q5_0) | dtype_bit(DType::Q4_K) |
@@ -897,7 +908,7 @@ public:
             if (!tv.name) continue;
             const std::string tname(tv.name);
             if (!allow_set.empty() && allow_set.find(tname) == allow_set.end()) continue;
-            const int nd = std::clamp(static_cast<int>(tv.n_dims), 0, 4);
+            const int nd = std::clamp(static_cast<int>(tv.n_dims), 0, 8);
             std::vector<int64_t> dims(tv.dims, tv.dims + nd);
             if (!upload_one_tensor_view(
                     tname, dims, static_cast<DType>(tv.dtype), tv.data, tv.byte_size,
@@ -1722,15 +1733,30 @@ public:
             slot_rows["tokens"] = static_cast<int>(tokens.size());
         }
         int explicit_batch_B = 0;
+        Grid3D init_grid;
         cross_attn_valid_lens_.clear();
+        slot_grid_3d_.clear();
         struct CrossAttnLensGuard {
             std::vector<int>& ref;
-            ~CrossAttnLensGuard() { ref.clear(); }
-        } cross_attn_guard{cross_attn_valid_lens_};
+            std::unordered_map<std::string, Grid3D>& gref;
+            ~CrossAttnLensGuard() { ref.clear(); gref.clear(); }
+        } cross_attn_guard{cross_attn_valid_lens_, slot_grid_3d_};
+        const std::string first_param_alias = (!compiled.ir.input_param_names.empty() &&
+                                               compiled.ir.input_param_names[0] != "inputs")
+                                                  ? compiled.ir.input_param_names[0]
+                                                  : std::string();
         for (const auto& kv : in_slots) {
             if (kv.first == "__batch_size") {
                 if (!kv.second.empty()) {
                     explicit_batch_B = std::max(1, static_cast<int>(std::lround(kv.second[0])));
+                }
+                continue;
+            }
+            if (kv.first == "__grid_thw") {
+                if (kv.second.size() >= 3u) {
+                    init_grid.t = std::max(1, static_cast<int>(std::lround(kv.second[0])));
+                    init_grid.h = std::max(1, static_cast<int>(std::lround(kv.second[1])));
+                    init_grid.w = std::max(1, static_cast<int>(std::lround(kv.second[2])));
                 }
                 continue;
             }
@@ -1740,8 +1766,13 @@ public:
                 continue;
             }
             if (kv.second.empty()) continue;
+            const std::string mapped = (!first_param_alias.empty() && kv.first == first_param_alias &&
+                                        in_slots.find("inputs") == in_slots.end())
+                                           ? std::string("inputs")
+                                           : kv.first;
             int feat = 0;
-            auto dit = compiled.slot_feature_dims.find(kv.first);
+            auto dit = compiled.slot_feature_dims.find(mapped);
+            if (dit == compiled.slot_feature_dims.end()) dit = compiled.slot_feature_dims.find(kv.first);
             if (dit != compiled.slot_feature_dims.end() && dit->second > 0) {
                 feat = dit->second;
             }
@@ -1754,7 +1785,12 @@ public:
                 rows = 1;
             }
             if (rows > 0) {
-                slot_rows[kv.first] = rows;
+                slot_rows[mapped] = rows;
+                if (mapped != kv.first) slot_rows[kv.first] = rows;
+                if (init_grid.valid() && (rows % (init_grid.t * init_grid.h * init_grid.w)) == 0) {
+                    slot_grid_3d_[mapped] = init_grid;
+                    if (mapped != kv.first) slot_grid_3d_[kv.first] = init_grid;
+                }
                 if (rows > max_rows) max_rows = rows;
             }
         }
@@ -1802,6 +1838,11 @@ public:
                 if (!nd.in2.empty()) needed_after.insert(nd.in2);
             }
             if (written.count("logits")) needed_after.insert("logits");
+            if (op_end == total_ops && !compiled.ir.output_slots.empty()) {
+                for (const auto& os : compiled.ir.output_slots) {
+                    if (!os.empty() && written.count(os)) needed_after.insert(os);
+                }
+            }
             for (const auto& s : written) {
                 if (needed_after.count(s)) wanted_outs.push_back(s);
             }
@@ -1883,8 +1924,14 @@ public:
                                                hipMemcpyHostToDevice, stream_));
             }
             for (const auto& kv : in_slots) {
-                if (kv.first == "__batch_size" || kv.first == "__cross_attn_valid_lens" || kv.second.empty()) continue;
-                auto bit = slot_bufs_.find(kv.first);
+                if (kv.first == "__batch_size" || kv.first == "__cross_attn_valid_lens" ||
+                    kv.first == "__grid_thw" || kv.second.empty()) continue;
+                const std::string mapped = (!first_param_alias.empty() && kv.first == first_param_alias &&
+                                            slot_bufs_.find(kv.first) == slot_bufs_.end() &&
+                                            slot_bufs_.find("inputs") != slot_bufs_.end())
+                                               ? std::string("inputs")
+                                               : kv.first;
+                auto bit = slot_bufs_.find(mapped);
                 if (bit == slot_bufs_.end()) {
                     bool used_by_op = false;
                     for (const auto& nd : run_ir->ir.ops) {
@@ -5052,6 +5099,64 @@ private:
                 }
             }
 
+            if (step.kind == FusedStepKind::FusedNormAdaLN) {
+                const auto& n0 = ops[static_cast<size_t>(step.op_begin)];
+                const auto& n1 = ops[static_cast<size_t>(step.op_begin + 1)];
+                const auto& s0 = compiled.op_shapes[static_cast<size_t>(step.op_begin)];
+                const int op_L = get_rows(n0.in0);
+                const int D    = (s0.out_dim > 0) ? s0.out_dim : cfg_.get_int("n_embd", 0);
+                const float eps = (s0.eps > 0.0f) ? s0.eps : 1e-6f;
+                const DeviceWeight* nw = n0.weight.empty() ? nullptr : find_weight(n0.weight);
+                const DeviceWeight* nb = n0.bias.empty() ? nullptr : find_weight(n0.bias);
+                float* tmp_out = slot_bufs_.at(n0.out);
+                if (n0.op == OpType::RMS_NORM) {
+                    hipLaunchKernelGGL(rocm_kernels::rmsnorm_f32_kernel, dim3(op_L), dim3(256), 0, stream_,
+                                       slot_bufs_.at(n0.in0), nw ? nw->d_f32 : nullptr, tmp_out, op_L, D, eps, n0.attr.add_one_weight);
+                } else {
+                    hipLaunchKernelGGL(rocm_kernels::layernorm_f32_kernel, dim3(op_L), dim3(256), 0, stream_,
+                                       slot_bufs_.at(n0.in0), nw ? nw->d_f32 : nullptr, nb ? nb->d_f32 : nullptr, tmp_out, op_L, D, eps);
+                }
+                const float* mp = (!n1.in1.empty() && slot_bufs_.count(n1.in1)) ? slot_bufs_.at(n1.in1) : nullptr;
+                const float* ip = (!n1.in2.empty() && slot_bufs_.count(n1.in2)) ? slot_bufs_.at(n1.in2) : nullptr;
+                const DeviceWeight* tw = n1.weight.empty() ? nullptr : find_weight(n1.weight);
+                const int mr = mp ? get_rows(n1.in1) : 0;
+                const int mc = mp ? compiled.slot_feature_dims.at(n1.in1) : 0;
+                const int ir = ip ? get_rows(n1.in2) : 0;
+                const int sr = (tw && D > 0) ? static_cast<int>((static_cast<size_t>(tw->out_dim) * static_cast<size_t>(std::max(1, tw->in_dim))) / static_cast<size_t>(D)) : 0;
+                const size_t tot = static_cast<size_t>(op_L) * static_cast<size_t>(D);
+                hipLaunchKernelGGL(rocm_kernels::adaln_modulate_f32_kernel, dim3((tot + 255u) / 256u), dim3(256), 0, stream_,
+                                   tmp_out, mp, ip, tw ? tw->d_f32 : nullptr, nullptr, slot_bufs_.at(n1.out),
+                                   op_L, D, mr, mc, ir, std::max(0, n1.attr.mod_scale_off), n1.attr.mod_shift_off, sr);
+                if (prefill_f16_slot_ == n1.out) prefill_f16_slot_.clear();
+                if (prefill_q8_slot_ == n1.out)  prefill_q8_slot_.clear();
+                set_rows(n1.out, op_L);
+                continue;
+            }
+
+            if (step.kind == FusedStepKind::FusedGateResidual) {
+                const auto& n0 = ops[static_cast<size_t>(step.op_begin)];
+                const auto& n1 = ops[static_cast<size_t>(step.op_begin + 1)];
+                const auto& s0 = compiled.op_shapes[static_cast<size_t>(step.op_begin)];
+                const std::string& res_slot = (n1.in0 == n0.out) ? n1.in1 : n1.in0;
+                const int op_L = get_rows(n0.in0);
+                const int D    = (s0.out_dim > 0) ? s0.out_dim : compiled.slot_feature_dims.at(n1.out);
+                const float* mp = (!n0.in1.empty() && slot_bufs_.count(n0.in1)) ? slot_bufs_.at(n0.in1) : nullptr;
+                const float* ip = (!n0.in2.empty() && slot_bufs_.count(n0.in2)) ? slot_bufs_.at(n0.in2) : nullptr;
+                const DeviceWeight* tw = n0.weight.empty() ? nullptr : find_weight(n0.weight);
+                const int mr = mp ? get_rows(n0.in1) : 0;
+                const int mc = mp ? compiled.slot_feature_dims.at(n0.in1) : 0;
+                const int ir = ip ? get_rows(n0.in2) : 0;
+                const int sr = (tw && D > 0) ? static_cast<int>((static_cast<size_t>(tw->out_dim) * static_cast<size_t>(std::max(1, tw->in_dim))) / static_cast<size_t>(D)) : 0;
+                const size_t tot = static_cast<size_t>(op_L) * static_cast<size_t>(D);
+                hipLaunchKernelGGL(rocm_kernels::adaln_modulate_f32_kernel, dim3((tot + 255u) / 256u), dim3(256), 0, stream_,
+                                   slot_bufs_.at(n0.in0), mp, ip, tw ? tw->d_f32 : nullptr, slot_bufs_.at(res_slot),
+                                   slot_bufs_.at(n1.out), op_L, D, mr, mc, ir, std::max(0, n0.attr.mod_scale_off), -2, sr);
+                if (prefill_f16_slot_ == n1.out) prefill_f16_slot_.clear();
+                if (prefill_q8_slot_ == n1.out)  prefill_q8_slot_.clear();
+                set_rows(n1.out, op_L);
+                continue;
+            }
+
             if (step.kind == FusedStepKind::FusedResidualNorm) {
                 const auto& nr = ops[static_cast<size_t>(step.op_begin)];
                 const auto& nn = ops[static_cast<size_t>(step.op_begin + 1)];
@@ -6035,8 +6140,13 @@ private:
                 const std::string& v_slot = (node.extra_outs.size() >= 2) ? node.extra_outs[1] : "";
                 const int d = sh.out_dim;
                 const int total = L * d;
-                hipLaunchKernelGGL(rocm_kernels::slice_qkv_f32_kernel, dim3((total + 255) / 256), dim3(256), 0, stream_,
-                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.out), slot_bufs_.at(k_slot), slot_bufs_.at(v_slot), L, d);
+                if (node.attr.head_dim > 0 && (d % node.attr.head_dim) == 0) {
+                    hipLaunchKernelGGL(rocm_kernels::slice_qkv_head_interleaved_f32_kernel, dim3((total + 255) / 256), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in0), slot_bufs_.at(node.out), slot_bufs_.at(k_slot), slot_bufs_.at(v_slot), L, d, node.attr.head_dim);
+                } else {
+                    hipLaunchKernelGGL(rocm_kernels::slice_qkv_f32_kernel, dim3((total + 255) / 256), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in0), slot_bufs_.at(node.out), slot_bufs_.at(k_slot), slot_bufs_.at(v_slot), L, d);
+                }
                 invalidate_act(node.out);
                 invalidate_act(k_slot);
                 invalidate_act(v_slot);
@@ -6241,8 +6351,25 @@ private:
                 return true;
             }
             case OpType::SCALE: {
+                const DeviceWeight* w = !node.weight.empty() ? find_weight(node.weight) : nullptr;
+                if (node.in0.empty() || !slot_bufs_.count(node.in0)) {
+                    if (!w || !w->d_f32) return false;
+                    const int C = (node.attr.reshape_dim > 0) ? node.attr.reshape_dim : std::max(1, sh.out_dim);
+                    const size_t nel = static_cast<size_t>(std::max(1, w->out_dim)) * static_cast<size_t>(std::max(1, w->in_dim));
+                    const int R = std::max(1, static_cast<int>(nel / static_cast<size_t>(C)));
+                    const size_t tot = static_cast<size_t>(R) * static_cast<size_t>(C);
+                    if (node.attr.scale != 0.0f && node.attr.scale != 1.0f) {
+                        hipLaunchKernelGGL(rocm_kernels::scale_f32_kernel, dim3((tot + 255u) / 256u), dim3(256), 0, stream_,
+                                           w->d_f32, nullptr, node.attr.scale, slot_bufs_.at(node.out), static_cast<int>(tot));
+                    } else {
+                        LLMOO_HIP_CHECK(hipMemcpyAsync(slot_bufs_.at(node.out), w->d_f32, tot * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+                    }
+                    invalidate_act(node.out);
+                    set_r(node.out, R);
+                    return true;
+                }
                 const int n = L * sh.out_dim;
-                const float* ws = (!node.weight.empty() && find_weight(node.weight)) ? find_weight(node.weight)->d_f32 : nullptr;
+                const float* ws = w ? w->d_f32 : nullptr;
                 hipLaunchKernelGGL(rocm_kernels::scale_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), ws, sh.scale, slot_bufs_.at(node.out), n);
                 invalidate_act(node.out);
@@ -6250,6 +6377,33 @@ private:
                 return true;
             }
             case OpType::SLICE: {
+                if (node.attr.axis == 0 || node.attr.axis == -2) {
+                    const int in_rows = get_r(node.in0);
+                    const int D = (sh.out_dim > 0) ? sh.out_dim : sh.in0_dim;
+                    int off = node.attr.slice_offset;
+                    int len = node.attr.slice_len;
+                    if (!node.in1.empty() && slot_bufs_.count(node.in1)) {
+                        float rv[2] = {0.0f, 0.0f};
+                        const int rcols = std::min(2, std::max(1, get_r(node.in1) * (slot_dims_cache_.count(node.in1) ? slot_dims_cache_.at(node.in1) : 1)));
+                        LLMOO_HIP_CHECK(hipMemcpyAsync(rv, slot_bufs_.at(node.in1), static_cast<size_t>(rcols) * sizeof(float), hipMemcpyDeviceToHost, stream_));
+                        LLMOO_HIP_CHECK(hipStreamSynchronize(stream_));
+                        off = static_cast<int>(std::lround(rv[0]));
+                        if (rcols >= 2) len = static_cast<int>(std::lround(rv[1]));
+                    }
+                    if (off < 0) off += in_rows;
+                    off = std::max(0, std::min(in_rows, off));
+                    if (len <= 0) len = in_rows - off;
+                    len = std::max(0, std::min(in_rows - off, len));
+                    if (len > 0) {
+                        LLMOO_HIP_CHECK(hipMemcpyAsync(slot_bufs_.at(node.out),
+                                                       slot_bufs_.at(node.in0) + static_cast<size_t>(off) * D,
+                                                       static_cast<size_t>(len) * D * sizeof(float),
+                                                       hipMemcpyDeviceToDevice, stream_));
+                    }
+                    invalidate_act(node.out);
+                    set_r(node.out, std::max(1, len));
+                    return true;
+                }
                 const int n = L * sh.out_dim;
                 hipLaunchKernelGGL(rocm_kernels::slice_feat_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), L, sh.in0_dim, node.attr.slice_offset, sh.out_dim);
@@ -6399,6 +6553,193 @@ private:
                 set_r(node.out, L);
                 return true;
             }
+            case OpType::GROUP_NORM: {
+                const int in_rows = get_r(node.in0);
+                const int C = (sh.out_dim > 0) ? sh.out_dim : sh.in0_dim;
+                int G = (node.attr.groups > 0) ? node.attr.groups : 32;
+                while (G > 1 && (C % G) != 0) --G;
+                int spatial = 1;
+                if (node.attr.in_h > 0 || node.attr.in_w > 0) {
+                    const int H = (node.attr.in_h > 0) ? node.attr.in_h : std::max(1, in_rows / node.attr.in_w);
+                    const int W = (node.attr.in_w > 0) ? node.attr.in_w : std::max(1, in_rows / node.attr.in_h);
+                    if (H * W > 0 && (in_rows % (H * W)) == 0) spatial = H * W;
+                } else {
+                    auto git = slot_grid_3d_.find(node.in0);
+                    if (git != slot_grid_3d_.end() && git->second.valid()) {
+                        const int sp = git->second.t * git->second.h * git->second.w;
+                        if (sp > 0 && (in_rows % sp) == 0) spatial = sp;
+                    }
+                }
+                const int N = std::max(1, in_rows / spatial);
+                const DeviceWeight* ww = node.weight.empty() ? nullptr : find_weight(node.weight);
+                const DeviceWeight* wb = node.bias.empty() ? nullptr : find_weight(node.bias);
+                const float eps = (node.attr.eps > 0.0f) ? node.attr.eps : 1e-5f;
+                hipLaunchKernelGGL(rocm_kernels::group_norm_3d_f32_kernel, dim3(G, N), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), ww ? ww->d_f32 : nullptr, wb ? wb->d_f32 : nullptr,
+                                   slot_bufs_.at(node.out), N, spatial, C, G, eps);
+                invalidate_act(node.out);
+                set_r(node.out, in_rows);
+                if (slot_grid_3d_.count(node.in0)) slot_grid_3d_[node.out] = slot_grid_3d_[node.in0];
+                return true;
+            }
+            case OpType::CONV3D: {
+                const DeviceWeight* w = find_weight(node.weight);
+                if (!w || !w->d_f32) return false;
+                const DeviceWeight* b = node.bias.empty() ? nullptr : find_weight(node.bias);
+                const int in_rows = get_r(node.in0);
+                const int C_in = sh.in0_dim;
+                int T_in = (node.attr.in_t > 0) ? node.attr.in_t : 1, H_in = node.attr.in_h, W_in = node.attr.in_w;
+                auto git = slot_grid_3d_.find(node.in0);
+                if (git != slot_grid_3d_.end() && git->second.valid()) { T_in = git->second.t; H_in = git->second.h; W_in = git->second.w; }
+                const int hw = std::max(1, in_rows / std::max(1, T_in));
+                if (H_in <= 0 && W_in <= 0) { H_in = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw))))); W_in = std::max(1, hw / H_in); }
+                else if (H_in <= 0) H_in = std::max(1, hw / W_in);
+                else if (W_in <= 0) W_in = std::max(1, hw / H_in);
+                const int N = std::max(1, in_rows / std::max(1, T_in * H_in * W_in));
+                const int groups = std::max(1, node.attr.groups);
+                int w_cin = std::max(1, C_in / groups);
+                int kT = std::max(1, node.attr.kernel_t), kH = std::max(1, node.attr.kernel_h), kW = std::max(1, node.attr.kernel_w);
+                int C_out = sh.out_dim;
+                if (w->dims.size() == 5u) { w_cin = static_cast<int>(w->dims[0]); kW = static_cast<int>(w->dims[1]); kH = static_cast<int>(w->dims[2]); kT = static_cast<int>(w->dims[3]); C_out = static_cast<int>(w->dims[4]); }
+                const int st = std::max(1, node.attr.stride_t), sh_s = std::max(1, node.attr.stride_h), sw = std::max(1, node.attr.stride_w);
+                const int dil = std::max(1, node.attr.dilation), pmode = node.attr.pad_mode;
+                int pt = std::max(0, node.attr.pad_t), ph = std::max(0, node.attr.pad_h), pw = std::max(0, node.attr.pad_w);
+                if (pmode == 2) { if (ph <= 0) ph = ((kH - 1) * dil) / 2; if (pw <= 0) pw = ((kW - 1) * dil) / 2; }
+                const int pad_t_tot = (pmode == 2 || pmode == 3) ? ((kT - 1) * dil) : (2 * pt);
+                const int pad_h_tot = (pmode == 3) ? 1 : (2 * ph);
+                const int pad_w_tot = (pmode == 3) ? 1 : (2 * pw);
+                const int T_out = std::max(1, (T_in + pad_t_tot - ((kT - 1) * dil + 1)) / st + 1);
+                const int H_out = std::max(1, (H_in + pad_h_tot - ((kH - 1) * dil + 1)) / sh_s + 1);
+                const int W_out = std::max(1, (W_in + pad_w_tot - ((kW - 1) * dil + 1)) / sw + 1);
+                const int M_out = N * T_out * H_out * W_out;
+                const size_t tot = static_cast<size_t>(M_out) * C_out;
+                hipLaunchKernelGGL(rocm_kernels::conv3d_direct_f32_kernel, dim3((tot + 255u) / 256u), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), w->d_f32, b ? b->d_f32 : nullptr, slot_bufs_.at(node.out),
+                                   N, T_in, H_in, W_in, C_in, T_out, H_out, W_out, C_out,
+                                   kT, kH, kW, st, sh_s, sw, dil, pt, ph, pw, pmode, groups, w_cin);
+                slot_grid_3d_[node.out] = Grid3D{T_out, H_out, W_out};
+                invalidate_act(node.out);
+                set_r(node.out, M_out);
+                return true;
+            }
+            case OpType::DEPTH_TO_SPACE_3D: {
+                const int in_rows = get_r(node.in0);
+                const int ut = std::max(1, node.attr.up_t), uh = std::max(1, node.attr.up_h), uw = std::max(1, node.attr.up_w);
+                const int drop_t = std::max(0, node.attr.drop_t);
+                int T = (node.attr.in_t > 0) ? node.attr.in_t : 1, H = node.attr.in_h, W = node.attr.in_w;
+                auto git = slot_grid_3d_.find(node.in0);
+                if (git != slot_grid_3d_.end() && git->second.valid()) { T = git->second.t; H = git->second.h; W = git->second.w; }
+                const int hw = std::max(1, in_rows / std::max(1, T));
+                if (H <= 0 && W <= 0) { H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw))))); W = std::max(1, hw / H); }
+                else if (H <= 0) H = std::max(1, hw / W);
+                else if (W <= 0) W = std::max(1, hw / H);
+                const int N = std::max(1, in_rows / std::max(1, T * H * W));
+                const int C_in = sh.in0_dim, C_out = std::max(1, C_in / (ut * uh * uw));
+                const int T_out = std::max(1, T * ut - drop_t), H_out = H * uh, W_out = W * uw;
+                const size_t tot = static_cast<size_t>(N) * T_out * H_out * W_out * C_out;
+                hipLaunchKernelGGL(rocm_kernels::depth_to_space_3d_f32_kernel, dim3((tot + 255u) / 256u), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.out),
+                                   N, T, H, W, C_in, C_out, ut, uh, uw, drop_t, node.attr.spatial_mode, T_out);
+                slot_grid_3d_[node.out] = Grid3D{T_out, H_out, W_out};
+                invalidate_act(node.out);
+                set_r(node.out, N * T_out * H_out * W_out);
+                return true;
+            }
+            case OpType::CONV_TRANSPOSE_1D: {
+                const DeviceWeight* w = find_weight(node.weight);
+                if (!w || !w->d_f32) return false;
+                const DeviceWeight* b = node.bias.empty() ? nullptr : find_weight(node.bias);
+                const int in_rows = get_r(node.in0);
+                const int B = (batch_B > 1 && (in_rows % batch_B) == 0) ? batch_B : 1;
+                const int L_in = std::max(1, in_rows / B);
+                int w_cin = sh.in0_dim, K = 1, C_out = sh.out_dim;
+                if (w->dims.size() == 3u) { w_cin = static_cast<int>(w->dims[0]); K = static_cast<int>(w->dims[1]); C_out = static_cast<int>(w->dims[2]); }
+                const int st = std::max(1, node.attr.stride), pad = std::max(0, node.attr.padding), dil = std::max(1, node.attr.dilation);
+                const int L_out = std::max(1, (L_in - 1) * st - 2 * pad + dil * (K - 1) + 1);
+                const size_t tot = static_cast<size_t>(B) * L_out * C_out;
+                hipLaunchKernelGGL(rocm_kernels::conv_transpose1d_f32_kernel, dim3((tot + 255u) / 256u), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), w->d_f32, b ? b->d_f32 : nullptr, slot_bufs_.at(node.out),
+                                   B, L_in, sh.in0_dim, L_out, C_out, K, st, pad, dil, std::max(1, node.attr.groups), w_cin);
+                invalidate_act(node.out);
+                set_r(node.out, B * L_out);
+                return true;
+            }
+            case OpType::SNAKE_BETA: {
+                const DeviceWeight* aw = find_weight(node.weight);
+                const DeviceWeight* bw = find_weight(node.bias);
+                if (!aw || !aw->d_f32 || !bw || !bw->d_f32) return false;
+                const DeviceWeight* ufw = node.aux_weight.empty()  ? nullptr : find_weight(node.aux_weight);
+                const DeviceWeight* dfw = node.aux_weight2.empty() ? nullptr : find_weight(node.aux_weight2);
+                const int in_rows = get_r(node.in0);
+                const int B = (batch_B > 1 && (in_rows % batch_B) == 0) ? batch_B : 1;
+                const int L_in = std::max(1, in_rows / B), C = sh.out_dim;
+                if (ufw && ufw->d_f32 && dfw && dfw->d_f32) {
+                    const int ku = std::max(1, ufw->in_dim * std::max(1, ufw->out_dim));
+                    const int kd = std::max(1, dfw->in_dim * std::max(1, dfw->out_dim));
+                    const int pad_u = std::max(0, ku / 2 - 1), trim = std::max(0, ku + ku / 4);
+                    const int L_up = std::max(1, (L_in + 2 * pad_u - 1) * 2 + ku - 2 * trim);
+                    const size_t up_el = static_cast<size_t>(B) * L_up * C;
+                    float* d_tmp = nullptr;
+                    LLMOO_HIP_CHECK(hipMalloc(&d_tmp, up_el * 2u * sizeof(float)));
+                    float* d_up = d_tmp; float* d_act = d_tmp + up_el;
+                    hipLaunchKernelGGL(rocm_kernels::snake_up_down_1d_f32_kernel, dim3((up_el + 255u) / 256u), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in0), ufw->d_f32, d_up, B, L_in, C, L_up, ku, 0, pad_u, trim);
+                    hipLaunchKernelGGL(rocm_kernels::snake_beta_core_f32_kernel, dim3((up_el + 255u) / 256u), dim3(256), 0, stream_,
+                                       d_up, aw->d_f32, bw->d_f32, d_act, B * L_up, C);
+                    const int pl = std::max(0, kd / 2 - 1), pr = std::max(0, kd / 2);
+                    const int L_out = std::max(1, (L_up + pl + pr - kd) / 2 + 1);
+                    const size_t out_el = static_cast<size_t>(B) * L_out * C;
+                    hipLaunchKernelGGL(rocm_kernels::snake_up_down_1d_f32_kernel, dim3((out_el + 255u) / 256u), dim3(256), 0, stream_,
+                                       d_act, dfw->d_f32, slot_bufs_.at(node.out), B, L_up, C, L_out, kd, 1, pl, 0);
+                    LLMOO_HIP_CHECK(hipStreamSynchronize(stream_));
+                    hipFree(d_tmp);
+                    invalidate_act(node.out);
+                    set_r(node.out, B * L_out);
+                } else {
+                    const size_t tot = static_cast<size_t>(in_rows) * C;
+                    hipLaunchKernelGGL(rocm_kernels::snake_beta_core_f32_kernel, dim3((tot + 255u) / 256u), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in0), aw->d_f32, bw->d_f32, slot_bufs_.at(node.out), in_rows, C);
+                    invalidate_act(node.out);
+                    set_r(node.out, in_rows);
+                }
+                return true;
+            }
+            case OpType::APPLY_ROPE: {
+                const int S = get_r(node.in0), D = sh.out_dim;
+                const int hd = (node.attr.head_dim > 0) ? node.attr.head_dim : ((sh.n_head > 0) ? std::max(1, D / sh.n_head) : D);
+                const int H = std::max(1, D / std::max(1, hd));
+                const int cos_cols = compiled.slot_feature_dims.at(node.in1);
+                const int cos_rows = get_r(node.in1);
+                int half = (node.attr.rope_rotary > 0.0f && node.attr.rope_rotary < 1.0f)
+                               ? std::max(1, static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary)) / 2)
+                               : ((cos_cols <= hd / 2) ? cos_cols : (((cos_cols % H) == 0 && (cos_cols / H) <= hd / 2) ? (cos_cols / H) : (hd / 2)));
+                half = std::min(half, hd / 2);
+                const int per_head = (cos_cols == H * half && H > 1) ? 1 : 0;
+                const size_t tot = static_cast<size_t>(S) * D;
+                hipLaunchKernelGGL(rocm_kernels::apply_rope_f32_kernel, dim3((tot + 255u) / 256u), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.in2), slot_bufs_.at(node.out),
+                                   S, H, hd, half, cos_cols, per_head, node.attr.rope_interleaved ? 1 : 0, cos_rows);
+                invalidate_act(node.out);
+                set_r(node.out, S);
+                return true;
+            }
+            case OpType::ADALN_MODULATE: {
+                const int S = get_r(node.in0), D = sh.out_dim;
+                const float* mp = (!node.in1.empty() && slot_bufs_.count(node.in1)) ? slot_bufs_.at(node.in1) : nullptr;
+                const float* ip = (!node.in2.empty() && slot_bufs_.count(node.in2)) ? slot_bufs_.at(node.in2) : nullptr;
+                const DeviceWeight* tw = node.weight.empty() ? nullptr : find_weight(node.weight);
+                const int mr = mp ? get_r(node.in1) : 0;
+                const int mc = mp ? compiled.slot_feature_dims.at(node.in1) : 0;
+                const int ir = ip ? get_r(node.in2) : 0;
+                const int sr = (tw && D > 0) ? static_cast<int>((static_cast<size_t>(tw->out_dim) * static_cast<size_t>(std::max(1, tw->in_dim))) / static_cast<size_t>(D)) : 0;
+                const size_t tot = static_cast<size_t>(S) * D;
+                hipLaunchKernelGGL(rocm_kernels::adaln_modulate_f32_kernel, dim3((tot + 255u) / 256u), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), mp, ip, tw ? tw->d_f32 : nullptr, nullptr, slot_bufs_.at(node.out),
+                                   S, D, mr, mc, ir, std::max(0, node.attr.mod_scale_off), node.attr.mod_shift_off, sr);
+                invalidate_act(node.out);
+                set_r(node.out, S);
+                return true;
+            }
             case OpType::RELU:
             case OpType::SILU:
             case OpType::SIGMOID:
@@ -6416,6 +6757,8 @@ private:
                     hipLaunchKernelGGL(rocm_kernels::silu_kernel, dim3(blk), dim3(256), 0, stream_, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
                 } else if (node.op == OpType::SIGMOID) {
                     hipLaunchKernelGGL(rocm_kernels::sigmoid_kernel, dim3(blk), dim3(256), 0, stream_, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
+                } else if (node.attr.gelu_tanh) {
+                    hipLaunchKernelGGL(rocm_kernels::gelu_tanh_f32_kernel, dim3(blk), dim3(256), 0, stream_, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), static_cast<size_t>(n));
                 } else {
                     hipLaunchKernelGGL(rocm_kernels::gelu_kernel, dim3(blk), dim3(256), 0, stream_, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
                 }
@@ -6518,6 +6861,14 @@ private:
     std::unordered_map<std::string, float*>       adam_m_;
     std::unordered_map<std::string, float*>       adam_v_;
     int                                           adam_step_ = 0;
+
+    struct Grid3D {
+        int t = 0;
+        int h = 0;
+        int w = 0;
+        bool valid() const noexcept { return t > 0 && h > 0 && w > 0; }
+    };
+    std::unordered_map<std::string, Grid3D>                      slot_grid_3d_;
 
     std::unordered_map<std::string, DeviceCache>                 caches_;
     RingBackup                                                   ring_backups_[2];

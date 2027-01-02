@@ -3,338 +3,405 @@
 @arch("ltx2_5", "ltx_2_5", "ltx2", "ltx_2", "ltx-2.5", "ltx-2")
 
 fn arch(cfg: Config) -> Arch {
-    let n_embd              = cfg.int("n_embd", 4096);
-    let n_layer             = cfg.int("n_layer", 48);
-    let n_head              = cfg.int("n_head", 32);
-    let head_dim            = cfg.int("head_dim", n_embd / max(1, n_head));
-    let n_ff                = cfg.int("n_ff", 16384);
-    let patch_in_dim        = cfg.int("patch_in_dim", 128);
-    let patch_out_dim       = cfg.int("patch_out_dim", 128);
-    let time_dim            = cfg.int("time_dim", 256);
-    let text_dim            = cfg.int("text_dim", 3840);
-    let audio_embd          = cfg.int("audio_embd", 0);
-    let audio_n_head        = cfg.int("audio_n_head", 16);
-    let audio_head_dim      = cfg.int("audio_head_dim", 128);
-    let audio_n_ff          = cfg.int("audio_n_ff", 8192);
-    let audio_patch_in_dim  = cfg.int("audio_patch_in_dim", patch_in_dim);
-    let audio_patch_out_dim = cfg.int("audio_patch_out_dim", patch_out_dim);
-    let has_audio_stream    = cfg.bool("has_audio_stream", false);
-    let aud_flag            = min(1, max(0, audio_embd));
-    let eff_aud_in          = aud_flag * audio_patch_in_dim;
-    let eff_aud_out         = aud_flag * audio_patch_out_dim;
-    let eff_aud_ff          = aud_flag * audio_n_ff;
-    let rope_base           = cfg.float("rope_base", 10000.0);
-    let grid_t              = cfg.int("grid_t", 1);
-    let grid_h              = cfg.int("grid_h", 0);
-    let grid_w              = cfg.int("grid_w", 0);
-    let rope_dim_t          = cfg.int("rope_dim_t", 0);
-    let rope_dim_h          = cfg.int("rope_dim_h", 0);
-    let rope_dim_w          = cfg.int("rope_dim_w", 0);
-    let rope_scale_t        = cfg.float("rope_scale_t", 1.0);
-    let rope_scale_h        = cfg.float("rope_scale_h", 1.0);
-    let rope_scale_w        = cfg.float("rope_scale_w", 1.0);
+    let n_layer          = cfg.int("n_layer", 48);
+    let n_head           = cfg.int("n_head", 32);
+    let head_dim         = cfg.int("head_dim", 128);
+    let n_embd           = n_head * head_dim;
+    let v_rope_dim       = n_embd / 2;
+    let n_ff             = cfg.int("n_ff", 16384);
+    let patch_in_dim     = cfg.int("patch_in_dim", 128);
+    let patch_out_dim    = cfg.int("patch_out_dim", 128);
+    let time_dim         = cfg.int("time_dim", 256);
 
-    // Video pathway stem & head (~14B stream)
-    weight patchify_proj("patchify_proj.weight"):                               f32[patch_in_dim, n_embd];
-    weight patchify_proj_b("patchify_proj.bias"):                               f32[n_embd] optional init(zeros);
+    let audio_n_head     = cfg.int("audio_n_head", 32);
+    let audio_head_dim   = cfg.int("audio_head_dim", 64);
+    let audio_embd       = audio_n_head * audio_head_dim;
+    let a_rope_dim       = audio_embd / 2;
+    let audio_n_ff       = cfg.int("audio_n_ff", 8192);
+    let audio_patch_in   = cfg.int("audio_patch_in_dim", 128);
+    let audio_patch_out  = cfg.int("audio_patch_out_dim", 128);
 
-    weight time_embed_1("adaln_single.emb.timestep_embedder.linear_1.weight"):   f32[time_dim, n_embd];
-    weight time_embed_1_b("adaln_single.emb.timestep_embedder.linear_1.bias"):   f32[n_embd] optional init(zeros);
-    weight time_embed_2("adaln_single.emb.timestep_embedder.linear_2.weight"):   f32[n_embd, n_embd];
-    weight time_embed_2_b("adaln_single.emb.timestep_embedder.linear_2.bias"):   f32[n_embd] optional init(zeros);
-    weight adaln_linear("adaln_single.linear.weight"):                          f32[n_embd, 6 * n_embd];
-    weight adaln_linear_b("adaln_single.linear.bias"):                          f32[6 * n_embd] optional init(zeros);
+    // Patchify & Output Heads
+    weight v_patchify("patchify_proj.weight"):       f32[patch_in_dim, n_embd];
+    weight v_patchify_b("patchify_proj.bias"):       f32[n_embd];
+    weight v_proj_out("proj_out.weight"):            f32[n_embd, patch_out_dim];
+    weight v_proj_out_b("proj_out.bias"):            f32[patch_out_dim];
 
-    weight caption_proj_1("caption_projection.linear_1.weight"):                f32[text_dim, n_embd];
-    weight caption_proj_1_b("caption_projection.linear_1.bias"):                f32[n_embd] optional init(zeros);
-    weight caption_proj_2("caption_projection.linear_2.weight"):                f32[n_embd, n_embd];
-    weight caption_proj_2_b("caption_projection.linear_2.bias"):                f32[n_embd] optional init(zeros);
+    weight a_patchify("audio_patchify_proj.weight"): f32[audio_patch_in, audio_embd];
+    weight a_patchify_b("audio_patchify_proj.bias"): f32[audio_embd];
+    weight a_proj_out("audio_proj_out.weight"):      f32[audio_embd, audio_patch_out];
+    weight a_proj_out_b("audio_proj_out.bias"):      f32[audio_patch_out];
 
-    weight head_scale_shift("scale_shift_table"):                               f32[n_embd + n_embd] init(zeros);
-    weight norm_out("norm_out.weight"):                                         f32[n_embd] optional init(ones);
-    weight proj_out("proj_out.weight"):                                         f32[n_embd, patch_out_dim];
-    weight proj_out_b("proj_out.bias"):                                         f32[patch_out_dim] optional init(zeros);
+    // Optional First-Frame Keyframe Position Embedding
+    weight kf_abs_pos("keyframes_abs_pos_embedding"): f32[n_embd, 1] optional;
 
-    // Optional Audio pathway stem & head (~5B stream; skipped cleanly when audio_embd == 0)
-    weight audio_patchify_proj("audio_patchify_proj.weight"):                   f32[eff_aud_in, audio_embd] optional;
-    weight audio_patchify_proj_b("audio_patchify_proj.bias"):                   f32[audio_embd] optional init(zeros);
+    // Video & Audio Global AdaLN-Single Embedders (9 modulation slots)
+    weight v_ada_l1("adaln_single.emb.timestep_embedder.linear_1.weight"): f32[time_dim, n_embd];
+    weight v_ada_l1_b("adaln_single.emb.timestep_embedder.linear_1.bias"): f32[n_embd];
+    weight v_ada_l2("adaln_single.emb.timestep_embedder.linear_2.weight"): f32[n_embd, n_embd];
+    weight v_ada_l2_b("adaln_single.emb.timestep_embedder.linear_2.bias"): f32[n_embd];
+    weight v_ada_proj("adaln_single.linear.weight"):                       f32[n_embd, 9 * n_embd];
+    weight v_ada_proj_b("adaln_single.linear.bias"):                       f32[9 * n_embd];
 
-    weight audio_time_1("audio_adaln_single.emb.timestep_embedder.linear_1.weight"): f32[time_dim, audio_embd] optional;
-    weight audio_time_1_b("audio_adaln_single.emb.timestep_embedder.linear_1.bias"): f32[audio_embd] optional init(zeros);
-    weight audio_time_2("audio_adaln_single.emb.timestep_embedder.linear_2.weight"): f32[audio_embd, audio_embd] optional;
-    weight audio_time_2_b("audio_adaln_single.emb.timestep_embedder.linear_2.bias"): f32[audio_embd] optional init(zeros);
-    weight audio_adaln_lin("audio_adaln_single.linear.weight"):                 f32[audio_embd, audio_embd * 6] optional;
-    weight audio_adaln_lin_b("audio_adaln_single.linear.bias"):                 f32[audio_embd * 6] optional init(zeros);
+    weight a_ada_l1("audio_adaln_single.emb.timestep_embedder.linear_1.weight"): f32[time_dim, audio_embd];
+    weight a_ada_l1_b("audio_adaln_single.emb.timestep_embedder.linear_1.bias"): f32[audio_embd];
+    weight a_ada_l2("audio_adaln_single.emb.timestep_embedder.linear_2.weight"): f32[audio_embd, audio_embd];
+    weight a_ada_l2_b("audio_adaln_single.emb.timestep_embedder.linear_2.bias"): f32[audio_embd];
+    weight a_ada_proj("audio_adaln_single.linear.weight"):                       f32[audio_embd, 9 * audio_embd];
+    weight a_ada_proj_b("audio_adaln_single.linear.bias"):                       f32[9 * audio_embd];
 
-    weight audio_cap_1("audio_caption_projection.linear_1.weight"):             f32[text_dim, audio_embd] optional;
-    weight audio_cap_1_b("audio_caption_projection.linear_1.bias"):             f32[audio_embd] optional init(zeros);
-    weight audio_cap_2("audio_caption_projection.linear_2.weight"):             f32[audio_embd, audio_embd] optional;
-    weight audio_cap_2_b("audio_caption_projection.linear_2.bias"):             f32[audio_embd] optional init(zeros);
+    // Optional Prompt AdaLN-Single (2 slots: shift, scale)
+    weight vp_ada_l1("prompt_adaln_single.emb.timestep_embedder.linear_1.weight"): f32[time_dim, n_embd] optional;
+    weight vp_ada_l1_b("prompt_adaln_single.emb.timestep_embedder.linear_1.bias"): f32[n_embd] optional;
+    weight vp_ada_l2("prompt_adaln_single.emb.timestep_embedder.linear_2.weight"): f32[n_embd, n_embd] optional;
+    weight vp_ada_l2_b("prompt_adaln_single.emb.timestep_embedder.linear_2.bias"): f32[n_embd] optional;
+    weight vp_ada_proj("prompt_adaln_single.linear.weight"):                       f32[n_embd, 2 * n_embd] optional;
+    weight vp_ada_proj_b("prompt_adaln_single.linear.bias"):                       f32[2 * n_embd] optional;
 
-    weight audio_head_scale_shift("audio_scale_shift_table"):                   f32[audio_embd + audio_embd] optional init(zeros);
-    weight audio_norm_out("audio_norm_out.weight"):                             f32[audio_embd] optional init(ones);
-    weight audio_proj_out("audio_proj_out.weight"):                             f32[audio_embd, eff_aud_out] optional;
-    weight audio_proj_out_b("audio_proj_out.bias"):                             f32[eff_aud_out] optional init(zeros);
+    weight ap_ada_l1("audio_prompt_adaln_single.emb.timestep_embedder.linear_1.weight"): f32[time_dim, audio_embd] optional;
+    weight ap_ada_l1_b("audio_prompt_adaln_single.emb.timestep_embedder.linear_1.bias"): f32[audio_embd] optional;
+    weight ap_ada_l2("audio_prompt_adaln_single.emb.timestep_embedder.linear_2.weight"): f32[audio_embd, audio_embd] optional;
+    weight ap_ada_l2_b("audio_prompt_adaln_single.emb.timestep_embedder.linear_2.bias"): f32[audio_embd] optional;
+    weight ap_ada_proj("audio_prompt_adaln_single.linear.weight"):                       f32[audio_embd, 2 * audio_embd] optional;
+    weight ap_ada_proj_b("audio_prompt_adaln_single.linear.bias"):                       f32[2 * audio_embd] optional;
 
-    layer transformer_blocks[n_layer]("transformer_blocks.{l}.") {
-        // Video stream block weights
-        weight scale_shift_table("scale_shift_table"):                          f32[6 * n_embd] init(zeros);
-        weight norm1("norm1.weight"):                                           f32[n_embd] optional init(ones);
+    // Bidirectional AV Cross-Attention AdaLN Embedders (4 scale/shift slots + 1 gate slot)
+    weight ca_v_l1("av_ca_video_scale_shift_adaln_single.emb.timestep_embedder.linear_1.weight"): f32[time_dim, n_embd];
+    weight ca_v_l1_b("av_ca_video_scale_shift_adaln_single.emb.timestep_embedder.linear_1.bias"): f32[n_embd];
+    weight ca_v_l2("av_ca_video_scale_shift_adaln_single.emb.timestep_embedder.linear_2.weight"): f32[n_embd, n_embd];
+    weight ca_v_l2_b("av_ca_video_scale_shift_adaln_single.emb.timestep_embedder.linear_2.bias"): f32[n_embd];
+    weight ca_v_proj("av_ca_video_scale_shift_adaln_single.linear.weight"):                       f32[n_embd, 4 * n_embd];
+    weight ca_v_proj_b("av_ca_video_scale_shift_adaln_single.linear.bias"):                       f32[4 * n_embd];
 
-        weight sa_q("attn1.to_q.weight"):                                       f32[n_embd, n_embd];
-        weight sa_q_b("attn1.to_q.bias"):                                       f32[n_embd] optional init(zeros);
-        weight sa_k("attn1.to_k.weight"):                                       f32[n_embd, n_embd];
-        weight sa_k_b("attn1.to_k.bias"):                                       f32[n_embd] optional init(zeros);
-        weight sa_v("attn1.to_v.weight"):                                       f32[n_embd, n_embd];
-        weight sa_v_b("attn1.to_v.bias"):                                       f32[n_embd] optional init(zeros);
-        weight sa_o("attn1.to_out.0.weight"):                                   f32[n_embd, n_embd];
-        weight sa_o_b("attn1.to_out.0.bias"):                                   f32[n_embd] optional init(zeros);
-        weight sa_q_norm("attn1.q_norm.weight"):                                f32[n_embd] init(ones);
-        weight sa_k_norm("attn1.k_norm.weight"):                                f32[n_embd] init(ones);
+    weight ca_a_l1("av_ca_audio_scale_shift_adaln_single.emb.timestep_embedder.linear_1.weight"): f32[time_dim, audio_embd];
+    weight ca_a_l1_b("av_ca_audio_scale_shift_adaln_single.emb.timestep_embedder.linear_1.bias"): f32[audio_embd];
+    weight ca_a_l2("av_ca_audio_scale_shift_adaln_single.emb.timestep_embedder.linear_2.weight"): f32[audio_embd, audio_embd];
+    weight ca_a_l2_b("av_ca_audio_scale_shift_adaln_single.emb.timestep_embedder.linear_2.bias"): f32[audio_embd];
+    weight ca_a_proj("av_ca_audio_scale_shift_adaln_single.linear.weight"):                       f32[audio_embd, 4 * audio_embd];
+    weight ca_a_proj_b("av_ca_audio_scale_shift_adaln_single.linear.bias"):                       f32[4 * audio_embd];
 
-        weight ca_q("attn2.to_q.weight"):                                       f32[n_embd, n_embd];
-        weight ca_q_b("attn2.to_q.bias"):                                       f32[n_embd] optional init(zeros);
-        weight ca_k("attn2.to_k.weight"):                                       f32[n_embd, n_embd];
-        weight ca_k_b("attn2.to_k.bias"):                                       f32[n_embd] optional init(zeros);
-        weight ca_v("attn2.to_v.weight"):                                       f32[n_embd, n_embd];
-        weight ca_v_b("attn2.to_v.bias"):                                       f32[n_embd] optional init(zeros);
-        weight ca_o("attn2.to_out.0.weight"):                                   f32[n_embd, n_embd];
-        weight ca_o_b("attn2.to_out.0.bias"):                                   f32[n_embd] optional init(zeros);
-        weight ca_q_norm("attn2.q_norm.weight"):                                f32[n_embd] init(ones);
-        weight ca_k_norm("attn2.k_norm.weight"):                                f32[n_embd] init(ones);
+    weight ca_a2v_l1("av_ca_a2v_gate_adaln_single.emb.timestep_embedder.linear_1.weight"): f32[time_dim, n_embd];
+    weight ca_a2v_l1_b("av_ca_a2v_gate_adaln_single.emb.timestep_embedder.linear_1.bias"): f32[n_embd];
+    weight ca_a2v_l2("av_ca_a2v_gate_adaln_single.emb.timestep_embedder.linear_2.weight"): f32[n_embd, n_embd];
+    weight ca_a2v_l2_b("av_ca_a2v_gate_adaln_single.emb.timestep_embedder.linear_2.bias"): f32[n_embd];
+    weight ca_a2v_proj("av_ca_a2v_gate_adaln_single.linear.weight"):                       f32[n_embd, n_embd];
+    weight ca_a2v_proj_b("av_ca_a2v_gate_adaln_single.linear.bias"):                       f32[n_embd];
 
-        weight norm2("norm2.weight"):                                           f32[n_embd] optional init(ones);
-        weight ff_0("ff.net.0.proj.weight"):                                    f32[n_embd, n_ff];
-        weight ff_0_b("ff.net.0.proj.bias"):                                    f32[n_ff] optional init(zeros);
-        weight ff_2("ff.net.2.weight"):                                         f32[n_ff, n_embd];
-        weight ff_2_b("ff.net.2.bias"):                                         f32[n_embd] optional init(zeros);
+    weight ca_v2a_l1("av_ca_v2a_gate_adaln_single.emb.timestep_embedder.linear_1.weight"): f32[time_dim, audio_embd];
+    weight ca_v2a_l1_b("av_ca_v2a_gate_adaln_single.emb.timestep_embedder.linear_1.bias"): f32[audio_embd];
+    weight ca_v2a_l2("av_ca_v2a_gate_adaln_single.emb.timestep_embedder.linear_2.weight"): f32[audio_embd, audio_embd];
+    weight ca_v2a_l2_b("av_ca_v2a_gate_adaln_single.emb.timestep_embedder.linear_2.bias"): f32[audio_embd];
+    weight ca_v2a_proj("av_ca_v2a_gate_adaln_single.linear.weight"):                       f32[audio_embd, audio_embd];
+    weight ca_v2a_proj_b("av_ca_v2a_gate_adaln_single.linear.bias"):                       f32[audio_embd];
 
-        // Optional Audio stream block weights & bidirectional Audio <-> Video bridges
-        weight audio_scale_shift("audio_scale_shift_table"):                    f32[audio_embd * 6] optional init(zeros);
-        weight audio_norm1("audio_norm1.weight"):                               f32[audio_embd] optional init(ones);
+    // Output Head Scale/Shift Tables (flattened 1D by model_io)
+    weight v_head_sst("scale_shift_table"):       f32[2 * n_embd];
+    weight a_head_sst("audio_scale_shift_table"): f32[2 * audio_embd];
 
-        weight asa_q("audio_attn1.to_q.weight"):                                f32[audio_embd, audio_embd] optional;
-        weight asa_q_b("audio_attn1.to_q.bias"):                                f32[audio_embd] optional init(zeros);
-        weight asa_k("audio_attn1.to_k.weight"):                                f32[audio_embd, audio_embd] optional;
-        weight asa_k_b("audio_attn1.to_k.bias"):                                f32[audio_embd] optional init(zeros);
-        weight asa_v("audio_attn1.to_v.weight"):                                f32[audio_embd, audio_embd] optional;
-        weight asa_v_b("audio_attn1.to_v.bias"):                                f32[audio_embd] optional init(zeros);
-        weight asa_o("audio_attn1.to_out.0.weight"):                            f32[audio_embd, audio_embd] optional;
-        weight asa_o_b("audio_attn1.to_out.0.bias"):                            f32[audio_embd] optional init(zeros);
-        weight asa_q_norm("audio_attn1.q_norm.weight"):                         f32[audio_embd] optional init(ones);
-        weight asa_k_norm("audio_attn1.k_norm.weight"):                         f32[audio_embd] optional init(ones);
+    layer blocks[n_layer]("transformer_blocks.{l}.") {
+        weight v_sst("scale_shift_table"):                 f32[9 * n_embd];
+        weight v_psst("prompt_scale_shift_table"):         f32[2 * n_embd];
+        weight a_sst("audio_scale_shift_table"):           f32[9 * audio_embd];
+        weight a_psst("audio_prompt_scale_shift_table"):   f32[2 * audio_embd];
+        weight ca_v_sst("scale_shift_table_a2v_ca_video"): f32[5 * n_embd];
+        weight ca_a_sst("scale_shift_table_a2v_ca_audio"): f32[5 * audio_embd];
 
-        weight aca_q("audio_attn2.to_q.weight"):                                f32[audio_embd, audio_embd] optional;
-        weight aca_q_b("audio_attn2.to_q.bias"):                                f32[audio_embd] optional init(zeros);
-        weight aca_k("audio_attn2.to_k.weight"):                                f32[audio_embd, audio_embd] optional;
-        weight aca_k_b("audio_attn2.to_k.bias"):                                f32[audio_embd] optional init(zeros);
-        weight aca_v("audio_attn2.to_v.weight"):                                f32[audio_embd, audio_embd] optional;
-        weight aca_v_b("audio_attn2.to_v.bias"):                                f32[audio_embd] optional init(zeros);
-        weight aca_o("audio_attn2.to_out.0.weight"):                            f32[audio_embd, audio_embd] optional;
-        weight aca_o_b("audio_attn2.to_out.0.bias"):                            f32[audio_embd] optional init(zeros);
-        weight aca_q_norm("audio_attn2.q_norm.weight"):                         f32[audio_embd] optional init(ones);
-        weight aca_k_norm("audio_attn2.k_norm.weight"):                         f32[audio_embd] optional init(ones);
+        // 1. Video Self-Attention
+        weight sa_q("attn1.to_q.weight"):              f32[n_embd, n_embd];
+        weight sa_q_b("attn1.to_q.bias"):              f32[n_embd];
+        weight sa_k("attn1.to_k.weight"):              f32[n_embd, n_embd];
+        weight sa_k_b("attn1.to_k.bias"):              f32[n_embd];
+        weight sa_v("attn1.to_v.weight"):              f32[n_embd, n_embd];
+        weight sa_v_b("attn1.to_v.bias"):              f32[n_embd];
+        weight sa_q_norm("attn1.q_norm.weight"):       f32[n_embd];
+        weight sa_k_norm("attn1.k_norm.weight"):       f32[n_embd];
+        weight sa_g("attn1.to_gate_logits.weight"):    f32[n_embd, n_head] optional;
+        weight sa_g_b("attn1.to_gate_logits.bias"):    f32[n_head] optional;
+        weight sa_o("attn1.to_out.0.weight"):          f32[n_embd, n_embd];
+        weight sa_o_b("attn1.to_out.0.bias"):          f32[n_embd];
 
-        // Bidirectional Cross-Modal Bridge 1: Video queries attending to Audio keys/values
-        weight a2v_q("audio_to_video_attn.to_q.weight"):                        f32[n_embd, audio_embd] optional;
-        weight a2v_q_b("audio_to_video_attn.to_q.bias"):                        f32[audio_embd] optional init(zeros);
-        weight a2v_k("audio_to_video_attn.to_k.weight"):                        f32[audio_embd, audio_embd] optional;
-        weight a2v_k_b("audio_to_video_attn.to_k.bias"):                        f32[audio_embd] optional init(zeros);
-        weight a2v_v("audio_to_video_attn.to_v.weight"):                        f32[audio_embd, audio_embd] optional;
-        weight a2v_v_b("audio_to_video_attn.to_v.bias"):                        f32[audio_embd] optional init(zeros);
-        weight a2v_o("audio_to_video_attn.to_out.0.weight"):                    f32[audio_embd, n_embd] optional;
-        weight a2v_o_b("audio_to_video_attn.to_out.0.bias"):                    f32[_] optional;
-        weight a2v_q_norm("audio_to_video_attn.q_norm.weight"):                 f32[audio_embd] optional init(ones);
-        weight a2v_k_norm("audio_to_video_attn.k_norm.weight"):                 f32[audio_embd] optional init(ones);
+        // 2. Video Text Cross-Attention
+        weight ca_q("attn2.to_q.weight"):              f32[n_embd, n_embd];
+        weight ca_q_b("attn2.to_q.bias"):              f32[n_embd];
+        weight ca_k("attn2.to_k.weight"):              f32[n_embd, n_embd];
+        weight ca_k_b("attn2.to_k.bias"):              f32[n_embd];
+        weight ca_v("attn2.to_v.weight"):              f32[n_embd, n_embd];
+        weight ca_v_b("attn2.to_v.bias"):              f32[n_embd];
+        weight ca_q_norm("attn2.q_norm.weight"):       f32[n_embd];
+        weight ca_k_norm("attn2.k_norm.weight"):       f32[n_embd];
+        weight ca_g("attn2.to_gate_logits.weight"):    f32[n_embd, n_head] optional;
+        weight ca_g_b("attn2.to_gate_logits.bias"):    f32[n_head] optional;
+        weight ca_o("attn2.to_out.0.weight"):          f32[n_embd, n_embd];
+        weight ca_o_b("attn2.to_out.0.bias"):          f32[n_embd];
 
-        // Bidirectional Cross-Modal Bridge 2: Audio queries attending to Video keys/values
-        weight v2a_q("video_to_audio_attn.to_q.weight"):                        f32[audio_embd, audio_embd] optional;
-        weight v2a_q_b("video_to_audio_attn.to_q.bias"):                        f32[audio_embd] optional init(zeros);
-        weight v2a_k("video_to_audio_attn.to_k.weight"):                        f32[n_embd, audio_embd] optional;
-        weight v2a_k_b("video_to_audio_attn.to_k.bias"):                        f32[audio_embd] optional init(zeros);
-        weight v2a_v("video_to_audio_attn.to_v.weight"):                        f32[n_embd, audio_embd] optional;
-        weight v2a_v_b("video_to_audio_attn.to_v.bias"):                        f32[audio_embd] optional init(zeros);
-        weight v2a_o("video_to_audio_attn.to_out.0.weight"):                    f32[audio_embd, audio_embd] optional;
-        weight v2a_o_b("video_to_audio_attn.to_out.0.bias"):                    f32[audio_embd] optional init(zeros);
-        weight v2a_q_norm("video_to_audio_attn.q_norm.weight"):                 f32[audio_embd] optional init(ones);
-        weight v2a_k_norm("video_to_audio_attn.k_norm.weight"):                 f32[audio_embd] optional init(ones);
+        // 3. Video GELU(tanh) FFN
+        weight ff0("ff.net.0.proj.weight"):            f32[n_embd, n_ff];
+        weight ff0_b("ff.net.0.proj.bias"):            f32[n_ff] optional;
+        weight ff2("ff.net.2.weight"):                 f32[n_ff, n_embd];
+        weight ff2_b("ff.net.2.bias"):                 f32[n_embd] optional;
 
-        weight audio_norm2("audio_norm2.weight"):                               f32[audio_embd] optional init(ones);
-        weight aff_0("audio_ff.net.0.proj.weight"):                             f32[audio_embd, eff_aud_ff] optional;
-        weight aff_0_b("audio_ff.net.0.proj.bias"):                             f32[eff_aud_ff] optional init(zeros);
-        weight aff_2("audio_ff.net.2.weight"):                                  f32[eff_aud_ff, audio_embd] optional;
-        weight aff_2_b("audio_ff.net.2.bias"):                                  f32[audio_embd] optional init(zeros);
+        // 4. Audio Self-Attention
+        weight asa_q("audio_attn1.to_q.weight"):           f32[audio_embd, audio_embd];
+        weight asa_q_b("audio_attn1.to_q.bias"):           f32[audio_embd];
+        weight asa_k("audio_attn1.to_k.weight"):           f32[audio_embd, audio_embd];
+        weight asa_k_b("audio_attn1.to_k.bias"):           f32[audio_embd];
+        weight asa_v("audio_attn1.to_v.weight"):           f32[audio_embd, audio_embd];
+        weight asa_v_b("audio_attn1.to_v.bias"):           f32[audio_embd];
+        weight asa_q_norm("audio_attn1.q_norm.weight"):    f32[audio_embd];
+        weight asa_k_norm("audio_attn1.k_norm.weight"):    f32[audio_embd];
+        weight asa_g("audio_attn1.to_gate_logits.weight"): f32[audio_embd, audio_n_head] optional;
+        weight asa_g_b("audio_attn1.to_gate_logits.bias"): f32[audio_n_head] optional;
+        weight asa_o("audio_attn1.to_out.0.weight"):       f32[audio_embd, audio_embd];
+        weight asa_o_b("audio_attn1.to_out.0.bias"):       f32[audio_embd];
+
+        // 5. Audio Text Cross-Attention
+        weight aca_q("audio_attn2.to_q.weight"):           f32[audio_embd, audio_embd];
+        weight aca_q_b("audio_attn2.to_q.bias"):           f32[audio_embd];
+        weight aca_k("audio_attn2.to_k.weight"):           f32[audio_embd, audio_embd];
+        weight aca_k_b("audio_attn2.to_k.bias"):           f32[audio_embd];
+        weight aca_v("audio_attn2.to_v.weight"):           f32[audio_embd, audio_embd];
+        weight aca_v_b("audio_attn2.to_v.bias"):           f32[audio_embd];
+        weight aca_q_norm("audio_attn2.q_norm.weight"):    f32[audio_embd];
+        weight aca_k_norm("audio_attn2.k_norm.weight"):    f32[audio_embd];
+        weight aca_g("audio_attn2.to_gate_logits.weight"): f32[audio_embd, audio_n_head] optional;
+        weight aca_g_b("audio_attn2.to_gate_logits.bias"): f32[audio_n_head] optional;
+        weight aca_o("audio_attn2.to_out.0.weight"):       f32[audio_embd, audio_embd];
+        weight aca_o_b("audio_attn2.to_out.0.bias"):       f32[audio_embd];
+
+        // 6. Audio GELU(tanh) FFN
+        weight aff0("audio_ff.net.0.proj.weight"):     f32[audio_embd, audio_n_ff];
+        weight aff0_b("audio_ff.net.0.proj.bias"):     f32[audio_n_ff] optional;
+        weight aff2("audio_ff.net.2.weight"):          f32[audio_n_ff, audio_embd];
+        weight aff2_b("audio_ff.net.2.bias"):          f32[audio_embd] optional;
+
+        // 7. Bidirectional Audio <-> Video Cross-Attention
+        weight a2v_q("audio_to_video_attn.to_q.weight"):           f32[n_embd, audio_embd];
+        weight a2v_q_b("audio_to_video_attn.to_q.bias"):           f32[audio_embd];
+        weight a2v_k("audio_to_video_attn.to_k.weight"):           f32[audio_embd, audio_embd];
+        weight a2v_k_b("audio_to_video_attn.to_k.bias"):           f32[audio_embd];
+        weight a2v_v("audio_to_video_attn.to_v.weight"):           f32[audio_embd, audio_embd];
+        weight a2v_v_b("audio_to_video_attn.to_v.bias"):           f32[audio_embd];
+        weight a2v_q_norm("audio_to_video_attn.q_norm.weight"):    f32[audio_embd];
+        weight a2v_k_norm("audio_to_video_attn.k_norm.weight"):    f32[audio_embd];
+        weight a2v_g("audio_to_video_attn.to_gate_logits.weight"): f32[n_embd, audio_n_head] optional;
+        weight a2v_g_b("audio_to_video_attn.to_gate_logits.bias"): f32[audio_n_head] optional;
+        weight a2v_o("audio_to_video_attn.to_out.0.weight"):       f32[audio_embd, n_embd];
+        weight a2v_o_b("audio_to_video_attn.to_out.0.bias"):       f32[n_embd];
+
+        weight v2a_q("video_to_audio_attn.to_q.weight"):           f32[audio_embd, audio_embd];
+        weight v2a_q_b("video_to_audio_attn.to_q.bias"):           f32[audio_embd];
+        weight v2a_k("video_to_audio_attn.to_k.weight"):           f32[n_embd, audio_embd];
+        weight v2a_k_b("video_to_audio_attn.to_k.bias"):           f32[audio_embd];
+        weight v2a_v("video_to_audio_attn.to_v.weight"):           f32[n_embd, audio_embd];
+        weight v2a_v_b("video_to_audio_attn.to_v.bias"):           f32[audio_embd];
+        weight v2a_q_norm("video_to_audio_attn.q_norm.weight"):    f32[audio_embd];
+        weight v2a_k_norm("video_to_audio_attn.k_norm.weight"):    f32[audio_embd];
+        weight v2a_g("video_to_audio_attn.to_gate_logits.weight"): f32[audio_embd, audio_n_head] optional;
+        weight v2a_g_b("video_to_audio_attn.to_gate_logits.bias"): f32[audio_n_head] optional;
+        weight v2a_o("video_to_audio_attn.to_out.0.weight"):       f32[audio_embd, audio_embd];
+        weight v2a_o_b("video_to_audio_attn.to_out.0.bias"):       f32[audio_embd];
     }
 }
 
-fn forward(a: Arch,
-           latents: f32[B, L, a.patch_in_dim],
-           cond_t:  f32[B, L, a.time_dim],
-           context: f32[B, L_txt, a.text_dim]) -> f32[B, L, _] {
-    let t_emb  = cond_t  >> linear(a.time_embed_1, a.time_embed_1_b) >> silu()
-                         >> linear(a.time_embed_2, a.time_embed_2_b);
-    let e_proj = t_emb   >> silu() >> linear(a.adaln_linear, a.adaln_linear_b);
-    let ctx    = context >> linear(a.caption_proj_1, a.caption_proj_1_b) >> gelu()
-                         >> linear(a.caption_proj_2, a.caption_proj_2_b);
+@optimize(forward)
+fn opt(s: ComputeSchedule) {
+    s.periodic_eval_layers(4);
+    s.cache_inputs("v_ctx", "a_ctx");
+}
 
-    let mut x = latents >> linear(a.patchify_proj, a.patchify_proj_b);
+fn forward(
+    a: Arch,
+    v_lat: f32[.., a.patch_in_dim],
+    a_lat: f32[.., a.audio_patch_in],
+    v_ctx: f32[.., a.n_embd],
+    a_ctx: f32[.., a.audio_embd],
+    v_tsin: f32[.., a.time_dim],
+    a_tsin: f32[.., a.time_dim],
+    vp_tsin: f32[1, a.time_dim],
+    ap_tsin: f32[1, a.time_dim],
+    a2v_g_tsin: f32[.., a.time_dim],
+    v2a_g_tsin: f32[.., a.time_dim],
+    v_idx: f32[.., 1],
+    a_idx: f32[.., 1],
+    kf_mask: f32[_, 1],
+    v_cos: f32[.., a.v_rope_dim],
+    v_sin: f32[.., a.v_rope_dim],
+    v_xcos: f32[.., a.a_rope_dim],
+    v_xsin: f32[.., a.a_rope_dim],
+    a_cos: f32[.., a.a_rope_dim],
+    a_sin: f32[.., a.a_rope_dim],
+    a_xcos: f32[.., a.a_rope_dim],
+    a_xsin: f32[.., a.a_rope_dim]
+) -> (f32[.., a.patch_out_dim], f32[.., a.audio_patch_out]) {
+    // 1. Patchify projections + optional first-frame keyframe position embedding
+    let vx0 = v_lat >> linear(a.v_patchify, a.v_patchify_b);
+    let mut vx = exists(a.kf_abs_pos)
+        ? (vx0 + (kf_mask >> matmul(weight_tensor(a.kf_abs_pos, reshape_dim=a.n_embd))))
+        : vx0;
+    let mut ax = a_lat >> linear(a.a_patchify, a.a_patchify_b);
 
-    let use_audio = (a.audio_embd > 0) && exists(a.audio_patchify_proj);
-    let mut x_aud:    f32[B, L, a.audio_embd]     = uninit();
-    let mut a_t_emb:  f32[B, L, a.audio_embd]     = uninit();
-    let mut a_e_proj: f32[B, L, a.audio_embd * 6] = uninit();
-    let mut a_ctx:    f32[B, L_txt, a.audio_embd] = uninit();
+    // 2. Compact 1-Row / 2-Row Timestep AdaLN Projections
+    let v_emb   = v_tsin >> linear(a.v_ada_l1, a.v_ada_l1_b) >> silu() >> linear(a.v_ada_l2, a.v_ada_l2_b);
+    let v_mod   = v_emb >> silu() >> linear(a.v_ada_proj, a.v_ada_proj_b);
 
-    if use_audio {
-        x_aud = latents >> slice(0, a.eff_aud_in) >> linear(a.audio_patchify_proj, a.audio_patchify_proj_b);
-        a_t_emb = exists(a.audio_time_1)
-            ? (cond_t >> linear(a.audio_time_1, a.audio_time_1_b) >> silu()
-                      >> linear(a.audio_time_2, a.audio_time_2_b))
-            : (t_emb >> slice(0, a.audio_embd));
-        a_e_proj = exists(a.audio_adaln_lin)
-            ? (a_t_emb >> silu() >> linear(a.audio_adaln_lin, a.audio_adaln_lin_b))
-            : (a_t_emb >> repeat(6, axis=-1));
-        a_ctx = exists(a.audio_cap_1)
-            ? (context >> linear(a.audio_cap_1, a.audio_cap_1_b) >> gelu()
-                       >> linear(a.audio_cap_2, a.audio_cap_2_b))
-            : (ctx >> slice(0, a.audio_embd));
-    }
+    let a_emb   = a_tsin >> linear(a.a_ada_l1, a.a_ada_l1_b) >> silu() >> linear(a.a_ada_l2, a.a_ada_l2_b);
+    let a_mod   = a_emb >> silu() >> linear(a.a_ada_proj, a.a_ada_proj_b);
 
+    let v_ca_ss = v_tsin >> linear(a.ca_v_l1, a.ca_v_l1_b) >> silu() >> linear(a.ca_v_l2, a.ca_v_l2_b)
+                         >> silu() >> linear(a.ca_v_proj, a.ca_v_proj_b);
+    let v_a2v_g = a2v_g_tsin >> linear(a.ca_a2v_l1, a.ca_a2v_l1_b) >> silu() >> linear(a.ca_a2v_l2, a.ca_a2v_l2_b)
+                             >> silu() >> linear(a.ca_a2v_proj, a.ca_a2v_proj_b);
+    let v_ca_mod = v_ca_ss >> concat(v_a2v_g, axis=-1);
+
+    let a_ca_ss = a_tsin >> linear(a.ca_a_l1, a.ca_a_l1_b) >> silu() >> linear(a.ca_a_l2, a.ca_a_l2_b)
+                         >> silu() >> linear(a.ca_a_proj, a.ca_a_proj_b);
+    let a_v2a_g = v2a_g_tsin >> linear(a.ca_v2a_l1, a.ca_v2a_l1_b) >> silu() >> linear(a.ca_v2a_l2, a.ca_v2a_l2_b)
+                             >> silu() >> linear(a.ca_v2a_proj, a.ca_v2a_proj_b);
+    let a_ca_mod = a_ca_ss >> concat(a_v2a_g, axis=-1);
+
+    // Optional prompt AdaLN (2 slots: shift=0, scale=1)
+    let has_vp = exists(a.vp_ada_l1);
+    let has_ap = exists(a.ap_ada_l1);
+    let v_z    = v_ctx >> slice_rows(0, 1) >> scale(0.0);
+    let a_z    = a_ctx >> slice_rows(0, 1) >> scale(0.0);
+    let v_pmod = has_vp
+        ? (vp_tsin >> linear(a.vp_ada_l1, a.vp_ada_l1_b) >> silu() >> linear(a.vp_ada_l2, a.vp_ada_l2_b)
+                   >> silu() >> linear(a.vp_ada_proj, a.vp_ada_proj_b))
+        : (v_z >> concat(v_z, axis=-1));
+    let a_pmod = has_ap
+        ? (ap_tsin >> linear(a.ap_ada_l1, a.ap_ada_l1_b) >> silu() >> linear(a.ap_ada_l2, a.ap_ada_l2_b)
+                   >> silu() >> linear(a.ap_ada_proj, a.ap_ada_proj_b))
+        : (a_z >> concat(a_z, axis=-1));
+
+    // 3. 48 Dual-Stream AV-DiT Transformer Blocks
     for l in 0..a.n_layer {
-        let b         = a.transformer_blocks[l];
-        let mod_e     = e_proj + b.scale_shift_table;
-        let shift_msa = mod_e >> slice(0, a.n_embd);
-        let scale_msa = mod_e >> slice(a.n_embd, a.n_embd);
-        let gate_msa  = mod_e >> slice(2 * a.n_embd, a.n_embd);
-        let shift_mlp = mod_e >> slice(3 * a.n_embd, a.n_embd);
-        let scale_mlp = mod_e >> slice(4 * a.n_embd, a.n_embd);
-        let gate_mlp  = mod_e >> slice(5 * a.n_embd, a.n_embd);
+        let b = a.blocks[l];
+        // 3a. Video Self-Attention (slots: shift=0, scale=1, gate=2)
+        let hv_sa = vx >> rmsnorm(eps=1e-6)
+                       >> adaln_modulate(v_mod, table=b.v_sst, scale_off=1, shift_off=0, idx=v_idx);
+        let qv_sa = hv_sa >> linear(b.sa_q, b.sa_q_b) >> rmsnorm(b.sa_q_norm, eps=1e-6)
+                          >> apply_rope(v_cos, v_sin, head_dim=a.head_dim, n_head=a.n_head);
+        let kv_sa = hv_sa >> linear(b.sa_k, b.sa_k_b) >> rmsnorm(b.sa_k_norm, eps=1e-6)
+                          >> apply_rope(v_cos, v_sin, head_dim=a.head_dim, n_head=a.n_head);
+        let vv_sa = hv_sa >> linear(b.sa_v, b.sa_v_b);
+        let av_sa = qv_sa >> bidir_attention(kv_sa, vv_sa, n_head=a.n_head, head_dim=a.head_dim);
+        let gv_sa = exists(b.sa_g)
+            ? (av_sa * ((hv_sa >> linear(b.sa_g, b.sa_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.head_dim, block=1)))
+            : av_sa;
+        let yv_sa = gv_sa >> linear(b.sa_o, b.sa_o_b)
+                          >> gate_scale(v_mod, table=b.v_sst, gate_off=2, idx=v_idx);
+        vx = vx + yv_sa;
 
-        // 1. Video Self-Attention with QK-RMSNorm & 3D Fractional Spatiotemporal RoPE
-        let h_sa    = (x >> rmsnorm(b.norm1, eps=1e-6)) * (scale_msa + 1.0) + shift_msa;
-        let q_sa_in = h_sa >> linear(b.sa_q, b.sa_q_b);
-        let k_sa_in = h_sa >> linear(b.sa_k, b.sa_k_b);
-        let q_sa_n  = (dim(b.sa_q_norm, 0, a.n_embd) == a.head_dim)
-            ? (q_sa_in >> rmsnorm(b.sa_q_norm, head_dim=a.head_dim, eps=1e-5))
-            : (q_sa_in >> rmsnorm(b.sa_q_norm, eps=1e-5));
-        let k_sa_n  = (dim(b.sa_k_norm, 0, a.n_embd) == a.head_dim)
-            ? (k_sa_in >> rmsnorm(b.sa_k_norm, head_dim=a.head_dim, eps=1e-5))
-            : (k_sa_in >> rmsnorm(b.sa_k_norm, eps=1e-5));
-        let q_sa = q_sa_n >> rope_3d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
-                                     in_t=a.grid_t, in_h=a.grid_h, in_w=a.grid_w,
-                                     rope_dim_t=a.rope_dim_t, rope_dim_h=a.rope_dim_h, rope_dim_w=a.rope_dim_w,
-                                     scale_t=a.rope_scale_t, scale_h=a.rope_scale_h, scale_w=a.rope_scale_w,
-                                     interleaved=true);
-        let k_sa = k_sa_n >> rope_3d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
-                                     in_t=a.grid_t, in_h=a.grid_h, in_w=a.grid_w,
-                                     rope_dim_t=a.rope_dim_t, rope_dim_h=a.rope_dim_h, rope_dim_w=a.rope_dim_w,
-                                     scale_t=a.rope_scale_t, scale_h=a.rope_scale_h, scale_w=a.rope_scale_w,
-                                     interleaved=true);
-        let v_sa = h_sa >> linear(b.sa_v, b.sa_v_b);
-        let y_sa = q_sa >> bidir_attention(k_sa, v_sa, n_head=a.n_head, head_dim=a.head_dim)
-                        >> linear(b.sa_o, b.sa_o_b);
-        x = x + y_sa * gate_msa;
+        // 3b. Video Text Cross-Attention (slots: shift=6, scale=7, gate=8; prompt table: shift=0, scale=1)
+        let hv_ca = vx >> rmsnorm(eps=1e-6)
+                       >> adaln_modulate(v_mod, table=b.v_sst, scale_off=7, shift_off=6, idx=v_idx);
+        let cv_ca = v_ctx >> adaln_modulate(v_pmod, table=b.v_psst, scale_off=1, shift_off=0);
+        let qv_ca = hv_ca >> linear(b.ca_q, b.ca_q_b) >> rmsnorm(b.ca_q_norm, eps=1e-6);
+        let kv_ca = cv_ca >> linear(b.ca_k, b.ca_k_b) >> rmsnorm(b.ca_k_norm, eps=1e-6);
+        let vv_ca = cv_ca >> linear(b.ca_v, b.ca_v_b);
+        let av_ca = qv_ca >> cross_attention(kv_ca, vv_ca, n_head=a.n_head, n_head_kv=a.n_head, head_dim=a.head_dim);
+        let gv_ca = exists(b.ca_g)
+            ? (av_ca * ((hv_ca >> linear(b.ca_g, b.ca_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.head_dim, block=1)))
+            : av_ca;
+        let yv_ca = gv_ca >> linear(b.ca_o, b.ca_o_b)
+                          >> gate_scale(v_mod, table=b.v_sst, gate_off=8, idx=v_idx);
+        vx = vx + yv_ca;
 
-        // 2. Video Text Cross-Attention to Gemma-12B Conditioning (with QK-RMSNorm)
-        let q_ca_in = x   >> linear(b.ca_q, b.ca_q_b);
-        let k_ca_in = ctx >> linear(b.ca_k, b.ca_k_b);
-        let q_ca = (dim(b.ca_q_norm, 0, a.n_embd) == a.head_dim)
-            ? (q_ca_in >> rmsnorm(b.ca_q_norm, head_dim=a.head_dim, eps=1e-5))
-            : (q_ca_in >> rmsnorm(b.ca_q_norm, eps=1e-5));
-        let k_ca = (dim(b.ca_k_norm, 0, a.n_embd) == a.head_dim)
-            ? (k_ca_in >> rmsnorm(b.ca_k_norm, head_dim=a.head_dim, eps=1e-5))
-            : (k_ca_in >> rmsnorm(b.ca_k_norm, eps=1e-5));
-        let v_ca = ctx >> linear(b.ca_v, b.ca_v_b);
-        let y_ca = q_ca >> cross_attention(k_ca, v_ca, n_head=a.n_head, n_head_kv=a.n_head, head_dim=a.head_dim)
-                        >> linear(b.ca_o, b.ca_o_b);
-        x = x + y_ca;
+        // 3c. Audio Self-Attention (slots: shift=0, scale=1, gate=2)
+        let ha_sa = ax >> rmsnorm(eps=1e-6)
+                       >> adaln_modulate(a_mod, table=b.a_sst, scale_off=1, shift_off=0, idx=a_idx);
+        let qa_sa = ha_sa >> linear(b.asa_q, b.asa_q_b) >> rmsnorm(b.asa_q_norm, eps=1e-6)
+                          >> apply_rope(a_cos, a_sin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+        let ka_sa = ha_sa >> linear(b.asa_k, b.asa_k_b) >> rmsnorm(b.asa_k_norm, eps=1e-6)
+                          >> apply_rope(a_cos, a_sin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+        let va_sa = ha_sa >> linear(b.asa_v, b.asa_v_b);
+        let aa_sa = qa_sa >> bidir_attention(ka_sa, va_sa, n_head=a.audio_n_head, head_dim=a.audio_head_dim);
+        let ga_sa = exists(b.asa_g)
+            ? (aa_sa * ((ha_sa >> linear(b.asa_g, b.asa_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.audio_head_dim, block=1)))
+            : aa_sa;
+        let ya_sa = ga_sa >> linear(b.asa_o, b.asa_o_b)
+                          >> gate_scale(a_mod, table=b.a_sst, gate_off=2, idx=a_idx);
+        ax = ax + ya_sa;
 
-        // 3. Asymmetric Audio Stream + Bidirectional Cross-Modal Attention Bridges
-        if use_audio {
-            let a_mod       = exists(b.audio_scale_shift) ? (a_e_proj + b.audio_scale_shift) : a_e_proj;
-            let a_shift_msa = a_mod >> slice(0, a.audio_embd);
-            let a_scale_msa = a_mod >> slice(a.audio_embd, a.audio_embd);
-            let a_gate_msa  = a_mod >> slice(2 * a.audio_embd, a.audio_embd);
-            let a_shift_mlp = a_mod >> slice(3 * a.audio_embd, a.audio_embd);
-            let a_scale_mlp = a_mod >> slice(4 * a.audio_embd, a.audio_embd);
-            let a_gate_mlp  = a_mod >> slice(5 * a.audio_embd, a.audio_embd);
+        // 3d. Audio Text Cross-Attention (slots: shift=6, scale=7, gate=8)
+        let ha_ca = ax >> rmsnorm(eps=1e-6)
+                       >> adaln_modulate(a_mod, table=b.a_sst, scale_off=7, shift_off=6, idx=a_idx);
+        let ca_ca = a_ctx >> adaln_modulate(a_pmod, table=b.a_psst, scale_off=1, shift_off=0);
+        let qa_ca = ha_ca >> linear(b.aca_q, b.aca_q_b) >> rmsnorm(b.aca_q_norm, eps=1e-6);
+        let ka_ca = ca_ca >> linear(b.aca_k, b.aca_k_b) >> rmsnorm(b.aca_k_norm, eps=1e-6);
+        let va_ca = ca_ca >> linear(b.aca_v, b.aca_v_b);
+        let aa_ca = qa_ca >> cross_attention(ka_ca, va_ca, n_head=a.audio_n_head, n_head_kv=a.audio_n_head, head_dim=a.audio_head_dim);
+        let ga_ca = exists(b.aca_g)
+            ? (aa_ca * ((ha_ca >> linear(b.aca_g, b.aca_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.audio_head_dim, block=1)))
+            : aa_ca;
+        let ya_ca = ga_ca >> linear(b.aca_o, b.aca_o_b)
+                          >> gate_scale(a_mod, table=b.a_sst, gate_off=8, idx=a_idx);
+        ax = ax + ya_ca;
 
-            if exists(b.asa_q) {
-                let h_asa = (x_aud >> rmsnorm(b.audio_norm1, eps=1e-6)) * (a_scale_msa + 1.0) + a_shift_msa;
-                let q_asa = h_asa >> linear(b.asa_q, b.asa_q_b) >> rmsnorm(b.asa_q_norm, eps=1e-5)
-                                  >> rope_neox(n_head=a.audio_n_head, head_dim=a.audio_head_dim,
-                                               rope_base=a.rope_base, interleaved=true);
-                let k_asa = h_asa >> linear(b.asa_k, b.asa_k_b) >> rmsnorm(b.asa_k_norm, eps=1e-5)
-                                  >> rope_neox(n_head=a.audio_n_head, head_dim=a.audio_head_dim,
-                                               rope_base=a.rope_base, interleaved=true);
-                let v_asa = h_asa >> linear(b.asa_v, b.asa_v_b);
-                let y_asa = q_asa >> bidir_attention(k_asa, v_asa, n_head=a.audio_n_head, head_dim=a.audio_head_dim)
-                                  >> linear(b.asa_o, b.asa_o_b);
-                x_aud = x_aud + y_asa * a_gate_msa;
-            }
+        // 3e. Bidirectional Audio <-> Video Cross-Attention (pre-AV normalized snapshot!)
+        // NOTE: ca_v_sst / ca_a_sst slot order is: scale=0, shift=1 (A2V), scale=2, shift=3 (V2A), gate=4!
+        let vx_rn = vx >> rmsnorm(eps=1e-6);
+        let ax_rn = ax >> rmsnorm(eps=1e-6);
 
-            if exists(b.aca_q) {
-                let q_aca = x_aud >> linear(b.aca_q, b.aca_q_b) >> rmsnorm(b.aca_q_norm, eps=1e-5);
-                let k_aca = a_ctx >> linear(b.aca_k, b.aca_k_b) >> rmsnorm(b.aca_k_norm, eps=1e-5);
-                let v_aca = a_ctx >> linear(b.aca_v, b.aca_v_b);
-                let y_aca = q_aca >> cross_attention(k_aca, v_aca, n_head=a.audio_n_head,
-                                                     n_head_kv=a.audio_n_head, head_dim=a.audio_head_dim)
-                                  >> linear(b.aca_o, b.aca_o_b);
-                x_aud = x_aud + y_aca;
-            }
+        let q_a2v_in = vx_rn >> adaln_modulate(v_ca_mod, table=b.ca_v_sst, scale_off=0, shift_off=1, idx=v_idx);
+        let k_a2v_in = ax_rn >> adaln_modulate(a_ca_mod, table=b.ca_a_sst, scale_off=0, shift_off=1, idx=a_idx);
+        let q_a2v = q_a2v_in >> linear(b.a2v_q, b.a2v_q_b) >> rmsnorm(b.a2v_q_norm, eps=1e-6)
+                             >> apply_rope(v_xcos, v_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+        let k_a2v = k_a2v_in >> linear(b.a2v_k, b.a2v_k_b) >> rmsnorm(b.a2v_k_norm, eps=1e-6)
+                             >> apply_rope(a_xcos, a_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+        let v_a2v = k_a2v_in >> linear(b.a2v_v, b.a2v_v_b);
+        let aa_a2v = q_a2v >> cross_attention(k_a2v, v_a2v, n_head=a.audio_n_head, n_head_kv=a.audio_n_head, head_dim=a.audio_head_dim);
+        let ga_a2v = exists(b.a2v_g)
+            ? (aa_a2v * ((q_a2v_in >> linear(b.a2v_g, b.a2v_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.audio_head_dim, block=1)))
+            : aa_a2v;
+        let y_a2v = ga_a2v >> linear(b.a2v_o, b.a2v_o_b)
+                           >> gate_scale(v_ca_mod, table=b.ca_v_sst, gate_off=4, idx=v_idx);
+        vx = vx + y_a2v;
 
-            // Bidirectional Bridge: audio_to_video_attn & video_to_audio_attn
-            let x_vid_pre = x;
-            let x_aud_pre = x_aud;
-            if exists(b.a2v_q) {
-                let q_a2v = x_vid_pre >> linear(b.a2v_q, b.a2v_q_b) >> rmsnorm(b.a2v_q_norm, eps=1e-5);
-                let k_a2v = x_aud_pre >> linear(b.a2v_k, b.a2v_k_b) >> rmsnorm(b.a2v_k_norm, eps=1e-5);
-                let v_a2v = x_aud_pre >> linear(b.a2v_v, b.a2v_v_b);
-                let h_a2v = q_a2v >> cross_attention(k_a2v, v_a2v, n_head=a.audio_n_head,
-                                                     n_head_kv=a.audio_n_head, head_dim=a.audio_head_dim);
-                let y_a2v = exists(b.a2v_o_b)
-                    ? (h_a2v >> linear(b.a2v_o, b.a2v_o_b))
-                    : (h_a2v >> linear(b.a2v_o));
-                x = x + y_a2v;
-            }
-            if exists(b.v2a_q) {
-                let q_v2a = x_aud_pre >> linear(b.v2a_q, b.v2a_q_b) >> rmsnorm(b.v2a_q_norm, eps=1e-5);
-                let k_v2a = x_vid_pre >> linear(b.v2a_k, b.v2a_k_b) >> rmsnorm(b.v2a_k_norm, eps=1e-5);
-                let v_v2a = x_vid_pre >> linear(b.v2a_v, b.v2a_v_b);
-                let y_v2a = q_v2a >> cross_attention(k_v2a, v_v2a, n_head=a.audio_n_head,
-                                                     n_head_kv=a.audio_n_head, head_dim=a.audio_head_dim)
-                                  >> linear(b.v2a_o, b.v2a_o_b);
-                x_aud = x_aud + y_v2a;
-            }
+        let q_v2a_in = ax_rn >> adaln_modulate(a_ca_mod, table=b.ca_a_sst, scale_off=2, shift_off=3, idx=a_idx);
+        let k_v2a_in = vx_rn >> adaln_modulate(v_ca_mod, table=b.ca_v_sst, scale_off=2, shift_off=3, idx=v_idx);
+        let q_v2a = q_v2a_in >> linear(b.v2a_q, b.v2a_q_b) >> rmsnorm(b.v2a_q_norm, eps=1e-6)
+                             >> apply_rope(a_xcos, a_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+        let k_v2a = k_v2a_in >> linear(b.v2a_k, b.v2a_k_b) >> rmsnorm(b.v2a_k_norm, eps=1e-6)
+                             >> apply_rope(v_xcos, v_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+        let v_v2a = k_v2a_in >> linear(b.v2a_v, b.v2a_v_b);
+        let aa_v2a = q_v2a >> cross_attention(k_v2a, v_v2a, n_head=a.audio_n_head, n_head_kv=a.audio_n_head, head_dim=a.audio_head_dim);
+        let ga_v2a = exists(b.v2a_g)
+            ? (aa_v2a * ((q_v2a_in >> linear(b.v2a_g, b.v2a_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.audio_head_dim, block=1)))
+            : aa_v2a;
+        let y_v2a = ga_v2a >> linear(b.v2a_o, b.v2a_o_b)
+                           >> gate_scale(a_ca_mod, table=b.ca_a_sst, gate_off=4, idx=a_idx);
+        ax = ax + y_v2a;
 
-            if exists(b.aff_0) {
-                let h_aff = (x_aud >> rmsnorm(b.audio_norm2, eps=1e-6)) * (a_scale_mlp + 1.0) + a_shift_mlp;
-                let y_aff = h_aff >> linear(b.aff_0, b.aff_0_b) >> gelu() >> linear(b.aff_2, b.aff_2_b);
-                x_aud = x_aud + y_aff * a_gate_mlp;
-            }
-        }
+        // 3f. Video FFN (slots: shift=3, scale=4, gate=5)
+        let hv_ff = vx >> rmsnorm(eps=1e-6)
+                       >> adaln_modulate(v_mod, table=b.v_sst, scale_off=4, shift_off=3, idx=v_idx);
+        let hvf1  = exists(b.ff0_b) ? (hv_ff >> linear(b.ff0, b.ff0_b)) : (hv_ff >> linear(b.ff0));
+        let hvf2  = hvf1 >> gelu(tanh=true);
+        let yv_ff = (exists(b.ff2_b) ? (hvf2 >> linear(b.ff2, b.ff2_b)) : (hvf2 >> linear(b.ff2)))
+                    >> gate_scale(v_mod, table=b.v_sst, gate_off=5, idx=v_idx);
+        vx = vx + yv_ff;
 
-        // 4. Video Modulated GELU FFN
-        let h_ff = (x >> rmsnorm(b.norm2, eps=1e-6)) * (scale_mlp + 1.0) + shift_mlp;
-        let y_ff = h_ff >> linear(b.ff_0, b.ff_0_b) >> gelu() >> linear(b.ff_2, b.ff_2_b);
-        x = x + y_ff * gate_mlp;
+        // 3g. Audio FFN (slots: shift=3, scale=4, gate=5)
+        let ha_ff = ax >> rmsnorm(eps=1e-6)
+                       >> adaln_modulate(a_mod, table=b.a_sst, scale_off=4, shift_off=3, idx=a_idx);
+        let haf1  = exists(b.aff0_b) ? (ha_ff >> linear(b.aff0, b.aff0_b)) : (ha_ff >> linear(b.aff0));
+        let haf2  = haf1 >> gelu(tanh=true);
+        let ya_ff = (exists(b.aff2_b) ? (haf2 >> linear(b.aff2, b.aff2_b)) : (haf2 >> linear(b.aff2)))
+                    >> gate_scale(a_mod, table=b.a_sst, gate_off=5, idx=a_idx);
+        ax = ax + ya_ff;
     }
 
-    let head_mod   = (t_emb >> concat(t_emb, axis=-1)) + a.head_scale_shift;
-    let head_shift = head_mod >> slice(0, a.n_embd);
-    let head_scale = head_mod >> slice(a.n_embd, a.n_embd);
-    let x_out      = (x >> layernorm(a.norm_out, eps=1e-6)) * (head_scale + 1.0) + head_shift;
-    let vid_out    = x_out >> linear(a.proj_out, a.proj_out_b);
+    // 4. Output Heads (weightless LayerNorm + 2-slot head AdaLN: shift=0, scale=1)
+    let v_head_mod = v_emb >> concat(v_emb, axis=-1);
+    let v_out = vx >> layernorm(eps=1e-6)
+                   >> adaln_modulate(v_head_mod, table=a.v_head_sst, scale_off=1, shift_off=0, idx=v_idx)
+                   >> linear(a.v_proj_out, a.v_proj_out_b);
 
-    if use_audio && exists(a.audio_proj_out) {
-        let a_head_base  = a_t_emb >> concat(a_t_emb, axis=-1);
-        let a_head_mod   = exists(a.audio_head_scale_shift) ? (a_head_base + a.audio_head_scale_shift) : a_head_base;
-        let a_head_shift = a_head_mod >> slice(0, a.audio_embd);
-        let a_head_scale = a_head_mod >> slice(a.audio_embd, a.audio_embd);
-        let a_out        = (x_aud >> layernorm(a.audio_norm_out, eps=1e-6)) * (a_head_scale + 1.0) + a_head_shift;
-        let aud_out      = a_out >> linear(a.audio_proj_out, a.audio_proj_out_b);
-        return vid_out >> concat(aud_out, axis=-1);
-    }
+    let a_head_mod = a_emb >> concat(a_emb, axis=-1);
+    let a_out = ax >> layernorm(eps=1e-6)
+                   >> adaln_modulate(a_head_mod, table=a.a_head_sst, scale_off=1, shift_off=0, idx=a_idx)
+                   >> linear(a.a_proj_out, a.a_proj_out_b);
 
-    return vid_out;
+    return (v_out, a_out);
 }

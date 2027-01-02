@@ -74,6 +74,8 @@ const char* step_kind_label(FusedStepKind k) noexcept {
         case FusedStepKind::FusedLinearResidual: return "FusedLinearResidual";
         case FusedStepKind::FusedElemChain:      return "FusedElemChain";
         case FusedStepKind::FusedMoeRouterTopK:  return "FusedMoeRouterTopK";
+        case FusedStepKind::FusedNormAdaLN:      return "FusedNormAdaLN";
+        case FusedStepKind::FusedGateResidual:   return "FusedGateResidual";
     }
     return "SingleOp";
 }

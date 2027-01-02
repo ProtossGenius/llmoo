@@ -1,0 +1,58 @@
+#!/usr/bin/env llmoo
+
+@arch("minimax_h3_text_encoder")
+
+fn arch(cfg: Config) -> Arch {
+    let d         = cfg.int("n_embd", 5120);
+    let n_layer   = cfg.int("n_layer", 50);
+    let n_head    = cfg.int("n_head", 64);
+    let n_head_kv = cfg.int("n_head_kv", 8);
+    let head_dim  = cfg.int("head_dim", 128);
+    let q_dim     = n_head * head_dim;
+    let kv_dim    = n_head_kv * head_dim;
+    let n_ff      = cfg.int("n_ff", 25600);
+    let n_vocab   = cfg.int("n_vocab", 151936);
+    let eps       = cfg.float("rms_eps", 1e-6);
+    let rope_base = cfg.float("rope_base", 1000000.0);
+
+    weight token_embd("model.embed_tokens.weight"): f32[d, n_vocab];
+
+    layer layers[n_layer]("model.layers.{l}.") {
+        weight in_norm("input_layernorm.weight"):            f32[d];
+        weight q_w("self_attn.q_proj.weight"):               f32[d, q_dim];
+        weight k_w("self_attn.k_proj.weight"):               f32[d, kv_dim];
+        weight v_w("self_attn.v_proj.weight"):               f32[d, kv_dim];
+        weight q_norm("self_attn.q_norm.weight"):            f32[head_dim];
+        weight k_norm("self_attn.k_norm.weight"):            f32[head_dim];
+        weight o_w("self_attn.o_proj.weight"):               f32[q_dim, d];
+        weight post_norm("post_attention_layernorm.weight"): f32[d];
+        weight gate_w("mlp.gate_proj.weight"):               f32[d, n_ff];
+        weight up_w("mlp.up_proj.weight"):                   f32[d, n_ff];
+        weight down_w("mlp.down_proj.weight"):               f32[n_ff, d];
+    }
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.d] {
+    let mut x = tokens >> embedding(a.token_embd);
+
+    for l in 0..a.n_layer {
+        let b = a.layers[l];
+        let h = x >> rmsnorm(b.in_norm, eps=a.eps);
+
+        let q = h >> linear(b.q_w) >> rmsnorm(b.q_norm, eps=a.eps, head_dim=a.head_dim)
+                  >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base);
+        let k = h >> linear(b.k_w) >> rmsnorm(b.k_norm, eps=a.eps, head_dim=a.head_dim)
+                  >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=a.rope_base);
+        let v = h >> linear(b.v_w);
+
+        let attn = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim);
+        x = (attn >> linear(b.o_w)) + x;
+
+        let fh   = x >> rmsnorm(b.post_norm, eps=a.eps);
+        let gate = fh >> linear(b.gate_w);
+        let up   = fh >> linear(b.up_w);
+        x = up >> swiglu(gate) >> linear(b.down_w) >> add(x);
+    }
+
+    return x;
+}

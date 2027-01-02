@@ -8776,4 +8776,398 @@ __global__ void embedding_st_quant_kernel(int fmt,
     out[static_cast<size_t>(t) * static_cast<size_t>(D) + c] = val;
 }
 
+// ============================================================================
+// Stage 2 Video / Audio Primitive Kernels (Strictly C++17)
+// ============================================================================
+
+__device__ __forceinline__ int reflect_idx_dev(int idx, int sz) {
+    if (sz <= 1) return 0;
+    while (idx < 0 || idx >= sz) {
+        if (idx < 0) idx = -idx;
+        if (idx >= sz) idx = 2 * (sz - 1) - idx;
+    }
+    return idx;
+}
+
+__global__ void gelu_tanh_f32_kernel(const float* __restrict__ x, float* __restrict__ y, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = x[i];
+    const float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+    y[i] = 0.5f * v * (1.0f + tanhf(fminf(15.0f, fmaxf(-15.0f, c))));
+}
+
+__global__ void slice_qkv_head_interleaved_f32_kernel(const float* __restrict__ x,
+                                                      float* __restrict__ q,
+                                                      float* __restrict__ k,
+                                                      float* __restrict__ v,
+                                                      int rows,
+                                                      int d,
+                                                      int head_dim) {
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(d);
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int r = static_cast<int>(i / static_cast<size_t>(d));
+    const int c = static_cast<int>(i % static_cast<size_t>(d));
+    const int h = c / head_dim;
+    const int e = c - h * head_dim;
+    const size_t base = static_cast<size_t>(r) * static_cast<size_t>(3 * d) +
+                        static_cast<size_t>(h) * static_cast<size_t>(3 * head_dim);
+    q[i] = x[base + e];
+    k[i] = x[base + head_dim + e];
+    v[i] = x[base + 2 * head_dim + e];
+}
+
+// im2col_3d: [N, T_in, H_in, W_in, C_in] -> [N*T_out*H_out*W_out, kT*kH*kW*C_in]
+// pad_mode: 0=zeros, 1=replicate_t, 2=causal_reflect_hw, 3=asym_down2_hw
+__global__ void im2col_3d_f32_kernel(const float* __restrict__ x,
+                                     float* __restrict__ col,
+                                     int N, int T_in, int H_in, int W_in, int C_in,
+                                     int T_out, int H_out, int W_out,
+                                     int kT, int kH, int kW,
+                                     int st, int sh, int sw, int dil,
+                                     int pt, int ph, int pw, int pad_mode) {
+    const int K_tot = kT * kH * kW * C_in;
+    const size_t M = static_cast<size_t>(N) * T_out * H_out * W_out;
+    const size_t total = M * static_cast<size_t>(K_tot);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int k_flat = static_cast<int>(idx % static_cast<size_t>(K_tot));
+    const size_t m   = idx / static_cast<size_t>(K_tot);
+    const int ic     = k_flat % C_in;
+    int rem          = k_flat / C_in;
+    const int kw     = rem % kW; rem /= kW;
+    const int kh     = rem % kH; rem /= kH;
+    const int kt     = rem;
+
+    const int ow = static_cast<int>(m % static_cast<size_t>(W_out));
+    size_t rm    = m / static_cast<size_t>(W_out);
+    const int oh = static_cast<int>(rm % static_cast<size_t>(H_out));
+    rm          /= static_cast<size_t>(H_out);
+    const int ot = static_cast<int>(rm % static_cast<size_t>(T_out));
+    const int n  = static_cast<int>(rm / static_cast<size_t>(T_out));
+
+    const int pt_l = (pad_mode == 2 || pad_mode == 3) ? ((kT - 1) * dil) : pt;
+    const int ph_l = (pad_mode == 3) ? 0 : ph;
+    const int pw_l = (pad_mode == 3) ? 0 : pw;
+
+    int it = ot * st + kt * dil - pt_l;
+    if (pad_mode == 1) {
+        it = max(0, min(T_in - 1, it));
+    } else if (it < 0 || it >= T_in) {
+        col[idx] = 0.0f;
+        return;
+    }
+    int ih = oh * sh + kh * dil - ph_l;
+    if (pad_mode == 2 || pad_mode == 3) {
+        ih = reflect_idx_dev(ih, H_in);
+    } else if (ih < 0 || ih >= H_in) {
+        col[idx] = 0.0f;
+        return;
+    }
+    int iw = ow * sw + kw * dil - pw_l;
+    if (pad_mode == 2 || pad_mode == 3) {
+        iw = reflect_idx_dev(iw, W_in);
+    } else if (iw < 0 || iw >= W_in) {
+        col[idx] = 0.0f;
+        return;
+    }
+    const size_t x_off = ((((static_cast<size_t>(n) * T_in + it) * H_in + ih) * W_in + iw) * C_in) + ic;
+    col[idx] = x[x_off];
+}
+
+__global__ void conv3d_direct_f32_kernel(const float* __restrict__ x,
+                                         const float* __restrict__ w,
+                                         const float* __restrict__ b,
+                                         float* __restrict__ y,
+                                         int N, int T_in, int H_in, int W_in, int C_in,
+                                         int T_out, int H_out, int W_out, int C_out,
+                                         int kT, int kH, int kW,
+                                         int st, int sh, int sw, int dil,
+                                         int pt, int ph, int pw, int pad_mode,
+                                         int groups, int w_cin) {
+    const size_t total = static_cast<size_t>(N) * T_out * H_out * W_out * C_out;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int oc = static_cast<int>(idx % static_cast<size_t>(C_out));
+    size_t rm = idx / static_cast<size_t>(C_out);
+    const int ow = static_cast<int>(rm % static_cast<size_t>(W_out)); rm /= static_cast<size_t>(W_out);
+    const int oh = static_cast<int>(rm % static_cast<size_t>(H_out)); rm /= static_cast<size_t>(H_out);
+    const int ot = static_cast<int>(rm % static_cast<size_t>(T_out));
+    const int n  = static_cast<int>(rm / static_cast<size_t>(T_out));
+
+    const int cin_g  = max(1, C_in / max(1, groups));
+    const int cout_g = max(1, C_out / max(1, groups));
+    const int g      = oc / cout_g;
+    const int ic0    = g * cin_g;
+    float acc = b ? b[oc] : 0.0f;
+
+    const int pt_l = (pad_mode == 2 || pad_mode == 3) ? ((kT - 1) * dil) : pt;
+    const int ph_l = (pad_mode == 3) ? 0 : ph;
+    const int pw_l = (pad_mode == 3) ? 0 : pw;
+
+    for (int kt = 0; kt < kT; ++kt) {
+        int it = ot * st + kt * dil - pt_l;
+        if (pad_mode == 1) it = max(0, min(T_in - 1, it));
+        else if (it < 0 || it >= T_in) continue;
+        for (int kh = 0; kh < kH; ++kh) {
+            int ih = oh * sh + kh * dil - ph_l;
+            if (pad_mode == 2 || pad_mode == 3) ih = reflect_idx_dev(ih, H_in);
+            else if (ih < 0 || ih >= H_in) continue;
+            for (int kw = 0; kw < kW; ++kw) {
+                int iw = ow * sw + kw * dil - pw_l;
+                if (pad_mode == 2 || pad_mode == 3) iw = reflect_idx_dev(iw, W_in);
+                else if (iw < 0 || iw >= W_in) continue;
+                const float* xp = x + ((((static_cast<size_t>(n) * T_in + it) * H_in + ih) * W_in + iw) * C_in) + ic0;
+                const float* wp = w + ((((static_cast<size_t>(oc) * kT + kt) * kH + kh) * kW + kw) * w_cin);
+                for (int ic = 0; ic < cin_g; ++ic) acc = fmaf(xp[ic], wp[ic], acc);
+            }
+        }
+    }
+    y[idx] = acc;
+}
+
+__global__ void depth_to_space_3d_f32_kernel(const float* __restrict__ x,
+                                             float* __restrict__ y,
+                                             int N, int T, int H, int W,
+                                             int C_in, int C_out,
+                                             int up_t, int up_h, int up_w,
+                                             int drop_t, int mode, int T_out) {
+    const int H_out = H * up_h;
+    const int W_out = W * up_w;
+    const size_t total = static_cast<size_t>(N) * T_out * H_out * W_out * C_out;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int oc = static_cast<int>(idx % static_cast<size_t>(C_out));
+    size_t rm = idx / static_cast<size_t>(C_out);
+    const int ow = static_cast<int>(rm % static_cast<size_t>(W_out)); rm /= static_cast<size_t>(W_out);
+    const int oh = static_cast<int>(rm % static_cast<size_t>(H_out)); rm /= static_cast<size_t>(H_out);
+    const int ot = static_cast<int>(rm % static_cast<size_t>(T_out));
+    const int n  = static_cast<int>(rm / static_cast<size_t>(T_out));
+
+    const int tf = ot + drop_t;
+    const int it = tf / up_t, dt = tf - it * up_t;
+    const int ih = oh / up_h, dh = oh - ih * up_h;
+    const int iw = ow / up_w, dw = ow - iw * up_w;
+    int ic = 0;
+    if (mode == 1)      ic = ((oc * up_t + dt) * up_w + dw) * up_h + dh;
+    else if (mode == 2) ic = ((dt * up_h + dh) * up_w + dw) * C_out + oc;
+    else                ic = ((oc * up_t + dt) * up_h + dh) * up_w + dw;
+    y[idx] = x[((((static_cast<size_t>(n) * T + it) * H + ih) * W + iw) * C_in) + ic];
+}
+
+__global__ void conv_transpose1d_f32_kernel(const float* __restrict__ x,
+                                            const float* __restrict__ w,
+                                            const float* __restrict__ b,
+                                            float* __restrict__ y,
+                                            int B, int L_in, int C_in,
+                                            int L_out, int C_out,
+                                            int K, int stride, int pad, int dil,
+                                            int groups, int w_cin) {
+    const size_t total = static_cast<size_t>(B) * L_out * C_out;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int oc = static_cast<int>(idx % static_cast<size_t>(C_out));
+    const size_t t0 = idx / static_cast<size_t>(C_out);
+    const int ol = static_cast<int>(t0 % static_cast<size_t>(L_out));
+    const int bi = static_cast<int>(t0 / static_cast<size_t>(L_out));
+
+    const int cin_g  = max(1, C_in / max(1, groups));
+    const int cout_g = max(1, C_out / max(1, groups));
+    const int g      = oc / cout_g;
+    const int ic0    = g * cin_g;
+    float acc = b ? b[oc] : 0.0f;
+    for (int k = 0; k < K; ++k) {
+        const int num = ol + pad - k * dil;
+        if (num < 0 || (num % stride) != 0) continue;
+        const int il = num / stride;
+        if (il >= L_in) continue;
+        const float* xp = x + (static_cast<size_t>(bi) * L_in + il) * C_in + ic0;
+        const float* wp = w + (static_cast<size_t>(oc) * K + k) * w_cin;
+        for (int ic = 0; ic < cin_g; ++ic) acc = fmaf(xp[ic], wp[ic], acc);
+    }
+    y[idx] = acc;
+}
+
+__global__ void snake_up_down_1d_f32_kernel(const float* __restrict__ x,
+                                            const float* __restrict__ filt,
+                                            float* __restrict__ y,
+                                            int B, int L_in, int C, int L_out,
+                                            int K, int mode, int pad_l, int trim) {
+    const size_t total = static_cast<size_t>(B) * L_out * C;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int c  = static_cast<int>(idx % static_cast<size_t>(C));
+    const size_t t0 = idx / static_cast<size_t>(C);
+    const int ol = static_cast<int>(t0 % static_cast<size_t>(L_out));
+    const int bi = static_cast<int>(t0 / static_cast<size_t>(L_out));
+    float acc = 0.0f;
+    if (mode == 0) {
+        const int raw_o = ol + trim;
+        const int lp = L_in + 2 * pad_l;
+        for (int k = 0; k < K; ++k) {
+            const int num = raw_o - k;
+            if (num < 0 || (num & 1) != 0) continue;
+            const int ip = num >> 1;
+            if (ip >= lp) continue;
+            const int il = max(0, min(L_in - 1, ip - pad_l));
+            acc = fmaf(x[(static_cast<size_t>(bi) * L_in + il) * C + c], filt[k], acc);
+        }
+        acc *= 2.0f;
+    } else {
+        for (int k = 0; k < K; ++k) {
+            const int il = max(0, min(L_in - 1, ol * 2 + k - pad_l));
+            acc = fmaf(x[(static_cast<size_t>(bi) * L_in + il) * C + c], filt[k], acc);
+        }
+    }
+    y[idx] = acc;
+}
+
+__global__ void snake_beta_core_f32_kernel(const float* __restrict__ x,
+                                           const float* __restrict__ alpha,
+                                           const float* __restrict__ beta,
+                                           float* __restrict__ y,
+                                           int rows, int C) {
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(C);
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int c = static_cast<int>(i % static_cast<size_t>(C));
+    const float v = x[i];
+    const float a = expf(alpha[c]);
+    const float b = expf(beta[c]) + 1e-9f;
+    const float s = sinf(a * v);
+    y[i] = v + (s * s) / b;
+}
+
+__global__ void apply_rope_f32_kernel(const float* __restrict__ x,
+                                      const float* __restrict__ cos_t,
+                                      const float* __restrict__ sin_t,
+                                      float* __restrict__ y,
+                                      int S, int H, int hd, int half_rot,
+                                      int cos_cols, int per_head, int interleaved, int cos_rows) {
+    const int D = H * hd;
+    const size_t total = static_cast<size_t>(S) * static_cast<size_t>(D);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int col = static_cast<int>(idx % static_cast<size_t>(D));
+    const int s   = static_cast<int>(idx / static_cast<size_t>(D));
+    const int h   = col / hd;
+    const int e   = col - h * hd;
+    const int rot_dim = half_rot * 2;
+    if (e >= rot_dim) {
+        y[idx] = x[idx];
+        return;
+    }
+    const int cs = s % max(1, cos_rows);
+    const size_t cbase = static_cast<size_t>(cs) * cos_cols + (per_head ? static_cast<size_t>(h * half_rot) : 0u);
+    if (interleaved) {
+        const int d = e >> 1;
+        const float cv = cos_t[cbase + d];
+        const float sv = sin_t[cbase + d];
+        const size_t b0 = static_cast<size_t>(s) * D + h * hd + d * 2;
+        const float x0 = x[b0], x1 = x[b0 + 1];
+        y[idx] = ((e & 1) == 0) ? (x0 * cv - x1 * sv) : (x1 * cv + x0 * sv);
+    } else {
+        const bool is_hi = (e >= half_rot);
+        const int d = is_hi ? (e - half_rot) : e;
+        const float cv = cos_t[cbase + d];
+        const float sv = sin_t[cbase + d];
+        const size_t b0 = static_cast<size_t>(s) * D + h * hd;
+        const float x0 = x[b0 + d], x1 = x[b0 + half_rot + d];
+        y[idx] = is_hi ? (x1 * cv + x0 * sv) : (x0 * cv - x1 * sv);
+    }
+}
+
+__global__ void adaln_modulate_f32_kernel(const float* __restrict__ x,
+                                          const float* __restrict__ mod_t,
+                                          const float* __restrict__ idx_t,
+                                          const float* __restrict__ sst_t,
+                                          const float* __restrict__ res_t,
+                                          float* __restrict__ y,
+                                          int L, int D, int mod_rows, int mod_cols,
+                                          int idx_rows, int sc_off, int sh_off, int sst_rows) {
+    const size_t total = static_cast<size_t>(L) * static_cast<size_t>(D);
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int d = static_cast<int>(i % static_cast<size_t>(D));
+    const int r = static_cast<int>(i / static_cast<size_t>(D));
+    int mr = 0;
+    if (mod_t && mod_rows > 1) {
+        if (idx_t && idx_rows > 0) {
+            const int ir = (idx_rows == 1) ? 0 : min(r, idx_rows - 1);
+            mr = max(0, min(mod_rows - 1, __float2int_rn(idx_t[ir])));
+        } else {
+            mr = r % mod_rows;
+        }
+    }
+    float sc = 0.0f;
+    if (mod_t) {
+        const int off_c = (mod_cols >= (sc_off + 1) * D) ? (sc_off * D) : 0;
+        sc += mod_t[static_cast<size_t>(mr) * mod_cols + off_c + d];
+    }
+    if (sst_t && sc_off < sst_rows) sc += sst_t[static_cast<size_t>(sc_off) * D + d];
+    const float xv = x[i];
+    float out_v = xv;
+    if (sh_off == -2) {
+        out_v = xv * sc;
+    } else if (sh_off == -1) {
+        out_v = xv * (1.0f + sc);
+    } else {
+        float sh = 0.0f;
+        if (mod_t) {
+            const int off_c = (mod_cols >= (sh_off + 1) * D) ? (sh_off * D) : 0;
+            sh += mod_t[static_cast<size_t>(mr) * mod_cols + off_c + d];
+        }
+        if (sst_t && sh_off < sst_rows) sh += sst_t[static_cast<size_t>(sh_off) * D + d];
+        out_v = fmaf(xv, 1.0f + sc, sh);
+    }
+    if (res_t) out_v += res_t[i];
+    y[i] = out_v;
+}
+
+__global__ void group_norm_3d_f32_kernel(const float* __restrict__ x,
+                                         const float* __restrict__ w,
+                                         const float* __restrict__ b,
+                                         float* __restrict__ y,
+                                         int N, int spatial, int C, int G, float eps) {
+    const int g = blockIdx.x;
+    const int n = blockIdx.y;
+    if (g >= G || n >= N) return;
+    const int cpg = C / G;
+    const int count = spatial * cpg;
+    float sum = 0.0f, sq = 0.0f;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int sp = i / cpg;
+        const int cc = g * cpg + (i - sp * cpg);
+        const float v = x[(static_cast<size_t>(n) * spatial + sp) * C + cc];
+        sum += v;
+        sq  = fmaf(v, v, sq);
+    }
+    __shared__ float sm_sum[256];
+    __shared__ float sm_sq[256];
+    sm_sum[threadIdx.x] = sum;
+    sm_sq[threadIdx.x]  = sq;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            sm_sum[threadIdx.x] += sm_sum[threadIdx.x + stride];
+            sm_sq[threadIdx.x]  += sm_sq[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    const float mean = sm_sum[0] / static_cast<float>(max(1, count));
+    const float var  = fmaxf(0.0f, sm_sq[0] / static_cast<float>(max(1, count)) - mean * mean);
+    const float rstd = rsqrtf(var + eps);
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int sp = i / cpg;
+        const int cc = g * cpg + (i - sp * cpg);
+        const size_t off = (static_cast<size_t>(n) * spatial + sp) * C + cc;
+        float v = (x[off] - mean) * rstd;
+        if (w) v *= w[cc];
+        if (b) v += b[cc];
+        y[off] = v;
+    }
+}
+
 } // namespace llmoo::cuda_kernels

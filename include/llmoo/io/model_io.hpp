@@ -58,6 +58,11 @@ struct ParsedModel {
 
 using TensorStreamCallback = std::function<bool(RawTensorData&&)>;
 
+struct LoraLoadSpec {
+    std::string path;
+    float       strength = 1.0f;
+};
+
 // Low-peak-RAM streaming loader: reads and emits one tensor (or MLX affine triplet) at a time.
 bool load_model_file_streaming(const std::string&          path,
                                int                         max_ctx,
@@ -68,11 +73,29 @@ bool load_model_file_streaming(const std::string&          path,
                                std::string*                err            = nullptr,
                                const std::string&          tokenizer_path = "");
 
+// Streaming loader with on-the-fly IEEE-754 FP32 LoRA weight merging (W += strength * (alpha / rank) * B @ A)
+bool load_model_file_streaming_with_lora(const std::string&               path,
+                                         int                              max_ctx,
+                                         const std::vector<LoraLoadSpec>& loras,
+                                         ModelConfig&                     out_cfg,
+                                         VocabData&                       out_vocab,
+                                         TensorShapeMap&                  out_weight_shapes,
+                                         const TensorStreamCallback&      on_tensor,
+                                         std::string*                     err            = nullptr,
+                                         const std::string&               tokenizer_path = "");
+
 bool load_model_file(const std::string& path,
                      int                max_ctx,
                      ParsedModel&       out,
                      std::string*       err            = nullptr,
                      const std::string& tokenizer_path = "");
+
+bool load_model_file_with_lora(const std::string&               path,
+                               int                              max_ctx,
+                               const std::vector<LoraLoadSpec>& loras,
+                               ParsedModel&                     out,
+                               std::string*                     err            = nullptr,
+                               const std::string&               tokenizer_path = "");
 
 bool load_model_memory(const uint8_t*     data,
                        size_t             size,

@@ -124,6 +124,18 @@ void collect_op_weights(const OpNode&               node,
             out_weights.push_back(b);
         }
     }
+    if (!node.aux_weight.empty()) {
+        const std::string a1 = canonical_weight_name(node.aux_weight, shapes);
+        if (!a1.empty() && (shapes.empty() || shapes.count(a1))) {
+            out_weights.push_back(a1);
+        }
+    }
+    if (!node.aux_weight2.empty()) {
+        const std::string a2 = canonical_weight_name(node.aux_weight2, shapes);
+        if (!a2.empty() && (shapes.empty() || shapes.count(a2))) {
+            out_weights.push_back(a2);
+        }
+    }
 }
 
 void collect_op_caches(const OpNode& node, std::vector<std::string>& out_caches) {
@@ -302,6 +314,8 @@ void recompute_phys_bufs_for_exec_plan(CompiledIR& compiled) {
                 for (const auto& eo : last.extra_outs) touch(eo, si);
                 break;
             }
+            case FusedStepKind::FusedNormAdaLN:
+            case FusedStepKind::FusedGateResidual:
             case FusedStepKind::FusedQKV:
             case FusedStepKind::FusedParallelLinear:
             case FusedStepKind::SingleOp: {
@@ -659,8 +673,9 @@ CompiledPhasePlan solve_phase_hyperedge_dp(bool                       is_prefill
             case OpType::SILU:
             case OpType::SIGMOID:
             case OpType::ADD_SCALAR:
-            case OpType::SCALE:
                 return !op.in0.empty() && op.in1.empty();
+            case OpType::SCALE:
+                return !op.in0.empty() && op.in1.empty() && op.attr.cast_dtype < 0;
             case OpType::EW_ADD:
             case OpType::EW_SUB:
             case OpType::EW_MUL:

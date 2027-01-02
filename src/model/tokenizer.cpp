@@ -534,6 +534,116 @@ bool ByteBpeTokenizer::load_hf_tokenizer_json(const std::string& model_dir_or_fi
     return !vocab_tokens_.empty();
 }
 
+bool ByteBpeTokenizer::load_hf_vocab_merges(const std::string& model_dir) {
+    namespace fs = std::filesystem;
+    fs::path dir(model_dir);
+    if (!fs::is_directory(dir)) dir = dir.parent_path();
+    fs::path vocab_path  = dir / "vocab.json";
+    fs::path merges_path = dir / "merges.txt";
+    if (!fs::exists(vocab_path) || !fs::exists(merges_path)) return false;
+
+    std::ifstream vifs(vocab_path);
+    if (!vifs.is_open()) return false;
+    nlohmann::json vocab_obj;
+    try {
+        vocab_obj = nlohmann::json::parse(vifs);
+    } catch (...) {
+        return false;
+    }
+    if (!vocab_obj.is_object()) return false;
+
+    VocabData vd;
+    int32_t max_id = -1;
+    for (auto it = vocab_obj.begin(); it != vocab_obj.end(); ++it) {
+        if (it.value().is_number_integer()) {
+            max_id = std::max(max_id, it.value().get<int32_t>());
+        }
+    }
+
+    std::vector<std::pair<std::string, int32_t>> added_specials;
+    fs::path tcfg_path = dir / "tokenizer_config.json";
+    if (fs::exists(tcfg_path)) {
+        std::ifstream tifs(tcfg_path);
+        if (tifs.is_open()) {
+            try {
+                nlohmann::json tcfg = nlohmann::json::parse(tifs);
+                if (tcfg.is_object() && tcfg.contains("added_tokens_decoder") &&
+                    tcfg["added_tokens_decoder"].is_object()) {
+                    for (auto it = tcfg["added_tokens_decoder"].begin();
+                         it != tcfg["added_tokens_decoder"].end(); ++it) {
+                        int32_t id = static_cast<int32_t>(std::strtol(it.key().c_str(), nullptr, 10));
+                        if (id < 0 || !it.value().is_object() || !it.value().contains("content")) continue;
+                        std::string content = it.value()["content"].get<std::string>();
+                        if (!content.empty()) {
+                            max_id = std::max(max_id, id);
+                            added_specials.emplace_back(std::move(content), id);
+                        }
+                    }
+                }
+            } catch (...) {
+            }
+        }
+    }
+    if (max_id < 0) return false;
+
+    // Register MiniMax-H3 extra tokens if Qwen2.5/Qwen3-VL vocab (>= 151643)
+    if (max_id >= 151643) {
+        static const std::pair<const char*, int32_t> kMiniMaxExtra[] = {
+            {"<d>", 151669},
+            {"</d>", 151670},
+            {"<|cutoff|>", 151671},
+            {"<|lyrics_start|>", 151672},
+            {"<|lyrics_end|>", 151673},
+            {"<|caption_start|>", 151674},
+            {"<|caption_end|>", 151675},
+        };
+        for (const auto& [tok, tid] : kMiniMaxExtra) {
+            max_id = std::max(max_id, tid);
+            added_specials.emplace_back(tok, tid);
+        }
+    }
+
+    vd.tokens.assign(static_cast<size_t>(max_id) + 1, "");
+    vd.token_types.assign(static_cast<size_t>(max_id) + 1, 1);
+
+    for (auto it = vocab_obj.begin(); it != vocab_obj.end(); ++it) {
+        if (!it.value().is_number_integer()) continue;
+        int32_t id = it.value().get<int32_t>();
+        if (id >= 0 && static_cast<size_t>(id) < vd.tokens.size()) {
+            vd.tokens[static_cast<size_t>(id)] = it.key();
+        }
+    }
+    for (const auto& [content, id] : added_specials) {
+        if (id >= 0 && static_cast<size_t>(id) < vd.tokens.size()) {
+            vd.tokens[static_cast<size_t>(id)]      = content;
+            vd.token_types[static_cast<size_t>(id)] = 3;
+        }
+    }
+
+    std::ifstream mifs(merges_path);
+    std::string line;
+    while (std::getline(mifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        if (line.find(' ') != std::string::npos) {
+            vd.merges.push_back(std::move(line));
+        }
+    }
+
+    init(vd);
+
+    for (const auto& [content, id] : added_specials) {
+        if (special_to_id_.find(content) == special_to_id_.end()) {
+            special_to_id_[content] = id;
+            special_list_.push_back(content);
+            special_lead_[static_cast<unsigned char>(content[0])] = true;
+        }
+    }
+    std::sort(special_list_.begin(), special_list_.end(),
+              [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+    return !vocab_tokens_.empty();
+}
+
 bool ByteBpeTokenizer::load_tiktoken(const std::string& model_dir) {
     namespace fs = std::filesystem;
     fs::path dir(model_dir);

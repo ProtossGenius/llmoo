@@ -1379,3 +1379,300 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         EXPECT_EQ(stats.finish_reason, "stop");
     }
 }
+
+TEST(OomDslTest, TupleReturnAndNewVideoAudioOpsParityCpuVsMlx) {
+    auto fill_seq = [](size_t n, float scale, float bias) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            v[i] = std::sin(static_cast<float>(i + 1) * 0.37f) * scale + bias;
+        }
+        return v;
+    };
+    auto add_tensor = [&](llmoo::io::ParsedModel& pm,
+                          const std::string& name,
+                          const std::vector<int64_t>& dims,
+                          float sc,
+                          float bias) {
+        size_t tot = 1;
+        for (int64_t d : dims) tot *= static_cast<size_t>(d);
+        auto data = fill_seq(tot, sc, bias);
+        llmoo::io::RawTensorData rt;
+        rt.name  = name;
+        rt.dims  = dims;
+        rt.dtype = llmoo::DType::F32;
+        rt.bytes.resize(data.size() * sizeof(float));
+        std::memcpy(rt.bytes.data(), data.data(), rt.bytes.size());
+        pm.weight_shapes[name] = {dims, llmoo::DType::F32};
+        pm.tensors.push_back(std::move(rt));
+    };
+
+    // 1. Multi-output tuple return + @optimize(forward) schedule + adaln_modulate / gate_scale /
+    //    apply_rope / slice_qkv(head_dim) / weight_tensor / slice_rows / 3-way concat / repeat(block=1) / gelu(tanh=true) / weightless layernorm
+    const char* kTupleAndDiTOpsOom = R"oom(
+@arch("test_tuple_dit_ops")
+
+fn arch(cfg: Config) -> Arch {
+    let n_head = cfg.int("n_head", 2);
+    let head_dim = cfg.int("head_dim", 4);
+    let d = n_head * head_dim;
+    let d2 = cfg.int("d2", 4);
+
+    weight reg("reg"):          f32[d, 2];
+    weight qkv_w("qkv.weight"): f32[d, 3 * d];
+    weight gate_w("gate.weight"): f32[d, n_head];
+    weight tab("table"):        f32[3 * d];
+    weight proj1("proj1.weight"): f32[d, d2];
+    weight proj2("proj2.weight"): f32[d, d2];
+}
+
+@optimize(forward)
+fn opt(s: ComputeSchedule) {
+    s.ffn_chunk_tokens(4);
+    s.periodic_eval_layers(1);
+    s.keep_fp32_weights(true);
+}
+
+fn forward(
+    a: Arch,
+    x: f32[.., a.d],
+    y: f32[.., a.d],
+    mod_v: f32[.., 3 * a.d],
+    idx_s: f32[.., 1],
+    idx_1: f32[1, 1],
+    cos_t: f32[.., 2],
+    sin_t: f32[.., 2],
+    row_rng: f32[2]
+) -> (f32[.., a.d2], f32[.., a.d2]) {
+    let reg_t = weight_tensor(a.reg, reshape_dim=a.d);
+    let cat = reg_t >> concat(x, y, axis=-2);
+    let x_only = cat >> slice_rows(2, 4);
+    let y_only = cat >> slice_rows(row_rng);
+
+    let xn = x_only >> layernorm(eps=1e-6)
+                    >> adaln_modulate(mod_v, table=a.tab, scale_off=0, shift_off=1, idx=idx_s);
+    let (q, k, v) = (xn >> linear(a.qkv_w)) >> slice_qkv(head_dim=a.head_dim);
+    let qr = q >> apply_rope(cos_t, sin_t, head_dim=a.head_dim, n_head=a.n_head, rotary=1.0);
+    let kr = k >> apply_rope(cos_t, sin_t, head_dim=a.head_dim, n_head=a.n_head, rotary=1.0);
+    let g = (xn >> linear(a.gate_w) >> sigmoid() >> scale(2.0)) >> repeat(a.head_dim, block=1);
+    let h1 = ((qr + kr + v) * g) >> gelu(tanh=true)
+                                 >> gate_scale(mod_v, table=a.tab, gate_off=2, idx=idx_s);
+    let out1 = (x_only + h1) >> linear(a.proj1);
+
+    let yn = y_only >> layernorm(eps=1e-6)
+                    >> adaln_modulate(mod_v, scale_off=0, shift_off=1, idx=idx_1);
+    let out2 = yn >> linear(a.proj2);
+    return (out1, out2);
+}
+)oom";
+
+    {
+        llmoo::io::ParsedModel pm;
+        pm.cfg.arch = "test_tuple_dit_ops";
+        add_tensor(pm, "reg",          {8, 2},  0.3f, 0.1f);
+        add_tensor(pm, "qkv.weight",   {8, 24}, 0.2f, 0.0f);
+        add_tensor(pm, "gate.weight",  {8, 2},  0.3f, 0.0f);
+        add_tensor(pm, "table",        {24},    0.1f, 0.0f);
+        add_tensor(pm, "proj1.weight", {8, 4},  0.25f, 0.0f);
+        add_tensor(pm, "proj2.weight", {8, 4},  0.25f, 0.0f);
+
+        llmoo::ModelIR ir;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kTupleAndDiTOpsOom, pm.cfg, pm.weight_shapes, ir, &err)) << err;
+        ASSERT_EQ(ir.output_slots.size(), 2u);
+        EXPECT_EQ(ir.output_slots[0], "logits");
+        EXPECT_EQ(ir.output_slots[1], "logits_1");
+        ASSERT_TRUE(ir.compute_schedule.enabled);
+        EXPECT_EQ(ir.compute_schedule.ffn_chunk_tokens, 4);
+        EXPECT_EQ(ir.compute_schedule.periodic_eval_layers, 1);
+        EXPECT_TRUE(ir.compute_schedule.keep_fp32_weights);
+
+        auto run_backend = [&](const std::string& bname,
+                               std::vector<float>& o0,
+                               std::vector<float>& o1) -> bool {
+            auto be = llmoo::create_backend(bname);
+            if (!be) return false;
+            llmoo::ModelConfig ocfg;
+            llmoo::VocabData ovocab;
+            llmoo::TensorShapeMap oshapes;
+            EXPECT_TRUE(be->load_parsed_model(pm, ocfg, ovocab, oshapes));
+            llmoo::CompiledIR cir;
+            std::string cerr;
+            EXPECT_TRUE(llmoo::compile_ir(ir, ocfg, oshapes, be->capabilities(), cir, &cerr)) << cerr;
+            EXPECT_TRUE(be->init_caches(cir));
+
+            std::unordered_map<std::string, std::vector<float>> in_slots, out_slots;
+            in_slots["inputs"]  = fill_seq(4 * 8, 0.5f, 0.1f);
+            in_slots["y"]       = fill_seq(3 * 8, 0.4f, -0.1f);
+            in_slots["mod_v"]   = fill_seq(2 * 24, 0.15f, 0.05f);
+            in_slots["idx_s"]   = {0.0f, 1.0f, 0.0f, 1.0f};
+            in_slots["idx_1"]   = {1.0f};
+            in_slots["cos_t"]   = fill_seq(4 * 2, 0.5f, 0.5f);
+            in_slots["sin_t"]   = fill_seq(4 * 2, 0.5f, 0.0f);
+            in_slots["row_rng"] = {6.0f, 3.0f};
+
+            EXPECT_TRUE(be->execute_subgraph(cir, 0, static_cast<int>(cir.ir.ops.size()),
+                                             {}, 0, in_slots, out_slots));
+            o0 = out_slots["logits"];
+            o1 = out_slots["logits_1"];
+            return true;
+        };
+
+        std::vector<float> cpu0, cpu1, mlx0, mlx1;
+        ASSERT_TRUE(run_backend("cpu", cpu0, cpu1));
+        ASSERT_EQ(cpu0.size(), 16u);
+        ASSERT_EQ(cpu1.size(), 12u);
+        if (run_backend("mlx", mlx0, mlx1)) {
+            ASSERT_EQ(mlx0.size(), cpu0.size());
+            ASSERT_EQ(mlx1.size(), cpu1.size());
+            float max_d0 = 0.0f, max_d1 = 0.0f;
+            for (size_t i = 0; i < cpu0.size(); ++i) max_d0 = std::max(max_d0, std::fabs(cpu0[i] - mlx0[i]));
+            for (size_t i = 0; i < cpu1.size(); ++i) max_d1 = std::max(max_d1, std::fabs(cpu1[i] - mlx1[i]));
+            EXPECT_LT(max_d0, 1e-3f);
+            EXPECT_LT(max_d1, 1e-3f);
+        }
+    }
+
+    // 2. Conv3D (replicate_t, causal_reflect_hw, asym_down2_hw) + DepthToSpace3D (drop_t & ltx_unpatchify)
+    const char* kConv3dD2sOom = R"oom(
+@arch("test_conv3d_d2s")
+
+fn arch(cfg: Config) -> Arch {
+    let cin = cfg.int("cin", 4);
+    let cmid = cfg.int("cmid", 16);
+    weight c1_w("c1.weight"): f32[cin, 3, 3, 3, cmid];
+    weight c1_b("c1.bias"):   f32[cmid];
+    weight c2_w("c2.weight"): f32[2, 3, 3, 3, 8];
+    weight c2_b("c2.bias"):   f32[8];
+    weight c3_w("c3.weight"): f32[2, 3, 3, 3, 4];
+    weight c3_b("c3.bias"):   f32[4];
+}
+
+fn forward(a: Arch, x: f32[.., a.cin]) -> f32[.., 4] {
+    let h1 = x >> conv3d(a.c1_w, a.c1_b, pad_t=1, pad_h=1, pad_w=1, pad_mode="replicate_t")
+               >> depth_to_space_3d(up_t=2, up_h=2, up_w=2, drop_t=1);
+    let h2 = h1 >> conv3d(a.c2_w, a.c2_b, pad_t=1, pad_h=1, pad_w=1, pad_mode="causal_reflect_hw")
+                >> depth_to_space_3d(up_t=1, up_h=2, up_w=2, mode="ltx_unpatchify");
+    let h3 = h2 >> conv3d(a.c3_w, a.c3_b, stride_t=1, stride_h=2, stride_w=2, pad_mode="asym_down2_hw");
+    return h3;
+}
+)oom";
+
+    {
+        llmoo::io::ParsedModel pm;
+        pm.cfg.arch = "test_conv3d_d2s";
+        add_tensor(pm, "c1.weight", {4, 3, 3, 3, 16}, 0.1f, 0.0f);
+        add_tensor(pm, "c1.bias",   {16}, 0.05f, 0.0f);
+        add_tensor(pm, "c2.weight", {2, 3, 3, 3, 8}, 0.1f, 0.0f);
+        add_tensor(pm, "c2.bias",   {8}, 0.05f, 0.0f);
+        add_tensor(pm, "c3.weight", {2, 3, 3, 3, 4}, 0.1f, 0.0f);
+        add_tensor(pm, "c3.bias",   {4}, 0.05f, 0.0f);
+
+        llmoo::ModelIR ir;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kConv3dD2sOom, pm.cfg, pm.weight_shapes, ir, &err)) << err;
+
+        auto run_backend = [&](const std::string& bname, std::vector<float>& out) -> bool {
+            auto be = llmoo::create_backend(bname);
+            if (!be) return false;
+            llmoo::ModelConfig ocfg;
+            llmoo::VocabData ovocab;
+            llmoo::TensorShapeMap oshapes;
+            EXPECT_TRUE(be->load_parsed_model(pm, ocfg, ovocab, oshapes));
+            llmoo::CompiledIR cir;
+            std::string cerr;
+            EXPECT_TRUE(llmoo::compile_ir(ir, ocfg, oshapes, be->capabilities(), cir, &cerr)) << cerr;
+            EXPECT_TRUE(be->init_caches(cir));
+
+            std::unordered_map<std::string, std::vector<float>> in_slots, out_slots;
+            // Grid: T=2, H=2, W=2 -> after d2s(2,2,2,drop_t=1): T=3, H=4, W=4 -> after d2s(1,2,2): T=3, H=8, W=8 -> after stride2: T=3, H=4, W=4
+            in_slots["inputs"]     = fill_seq(2 * 2 * 2 * 4, 0.5f, 0.0f);
+            in_slots["__grid_thw"] = {2.0f, 2.0f, 2.0f};
+            EXPECT_TRUE(be->execute_subgraph(cir, 0, static_cast<int>(cir.ir.ops.size()),
+                                             {}, 0, in_slots, out_slots));
+            out = out_slots["logits"];
+            return true;
+        };
+
+        std::vector<float> cpu_out, mlx_out;
+        ASSERT_TRUE(run_backend("cpu", cpu_out));
+        ASSERT_EQ(cpu_out.size(), static_cast<size_t>(3 * 4 * 4 * 4));
+        if (run_backend("mlx", mlx_out)) {
+            ASSERT_EQ(mlx_out.size(), cpu_out.size());
+            float max_d = 0.0f;
+            for (size_t i = 0; i < cpu_out.size(); ++i) max_d = std::max(max_d, std::fabs(cpu_out[i] - mlx_out[i]));
+            EXPECT_LT(max_d, 1e-3f);
+        }
+    }
+
+    // 3. ConvTranspose1D + SnakeBeta (with & without anti-aliased 12-tap filters)
+    const char* kAudioOpsOom = R"oom(
+@arch("test_audio_ops")
+
+fn arch(cfg: Config) -> Arch {
+    let cin = cfg.int("cin", 4);
+    let cout = cfg.int("cout", 4);
+    weight up_w("up.weight"):       f32[cin, 4, cout];
+    weight up_b("up.bias"):         f32[cout];
+    weight a1("s1.alpha"):          f32[cout];
+    weight b1("s1.beta"):           f32[cout];
+    weight uf("s1.up_filter"):      f32[12, 1, 1];
+    weight df("s1.down_filter"):    f32[12, 1, 1];
+    weight a2("s2.alpha"):          f32[cout];
+    weight b2("s2.beta"):           f32[cout];
+}
+
+fn forward(a: Arch, x: f32[.., a.cin]) -> f32[.., a.cout] {
+    let h = x >> conv_transpose1d(a.up_w, a.up_b, stride=2, padding=1)
+              >> snake_beta(a.a1, a.b1, a.uf, a.df)
+              >> snake_beta(a.a2, a.b2);
+    return h;
+}
+)oom";
+
+    {
+        llmoo::io::ParsedModel pm;
+        pm.cfg.arch = "test_audio_ops";
+        add_tensor(pm, "up.weight",      {4, 4, 4}, 0.15f, 0.0f);
+        add_tensor(pm, "up.bias",        {4}, 0.05f, 0.0f);
+        add_tensor(pm, "s1.alpha",       {4}, 0.2f, 0.0f);
+        add_tensor(pm, "s1.beta",        {4}, 0.2f, 0.0f);
+        add_tensor(pm, "s1.up_filter",   {12, 1, 1}, 0.05f, 0.08f);
+        add_tensor(pm, "s1.down_filter", {12, 1, 1}, 0.05f, 0.08f);
+        add_tensor(pm, "s2.alpha",       {4}, 0.2f, 0.0f);
+        add_tensor(pm, "s2.beta",        {4}, 0.2f, 0.0f);
+
+        llmoo::ModelIR ir;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kAudioOpsOom, pm.cfg, pm.weight_shapes, ir, &err)) << err;
+
+        auto run_backend = [&](const std::string& bname, std::vector<float>& out) -> bool {
+            auto be = llmoo::create_backend(bname);
+            if (!be) return false;
+            llmoo::ModelConfig ocfg;
+            llmoo::VocabData ovocab;
+            llmoo::TensorShapeMap oshapes;
+            EXPECT_TRUE(be->load_parsed_model(pm, ocfg, ovocab, oshapes));
+            llmoo::CompiledIR cir;
+            std::string cerr;
+            EXPECT_TRUE(llmoo::compile_ir(ir, ocfg, oshapes, be->capabilities(), cir, &cerr)) << cerr;
+            EXPECT_TRUE(be->init_caches(cir));
+
+            std::unordered_map<std::string, std::vector<float>> in_slots, out_slots;
+            in_slots["inputs"] = fill_seq(8 * 4, 0.5f, 0.0f);
+            EXPECT_TRUE(be->execute_subgraph(cir, 0, static_cast<int>(cir.ir.ops.size()),
+                                             {}, 0, in_slots, out_slots));
+            out = out_slots["logits"];
+            return true;
+        };
+
+        std::vector<float> cpu_out, mlx_out;
+        ASSERT_TRUE(run_backend("cpu", cpu_out));
+        ASSERT_EQ(cpu_out.size(), static_cast<size_t>(16 * 4));
+        if (run_backend("mlx", mlx_out)) {
+            ASSERT_EQ(mlx_out.size(), cpu_out.size());
+            float max_d = 0.0f;
+            for (size_t i = 0; i < cpu_out.size(); ++i) max_d = std::max(max_d, std::fabs(cpu_out[i] - mlx_out[i]));
+            EXPECT_LT(max_d, 1e-3f);
+        }
+    }
+}

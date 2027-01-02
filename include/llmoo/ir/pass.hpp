@@ -33,6 +33,8 @@ struct TargetCapabilities {
     bool        fuse_linear_residual     = false; // LINEAR + (RESIDUAL_ADD | EW_ADD) 尾融合 epilogue
     bool        fuse_elem_chain          = true;  // 连续单输入逐元素算子链融合为单次 FusedElemChain 核
     bool        fuse_moe_router_topk     = true;  // @optimize(moe) 路由打分链 + TOPK 融合为 FusedMoeRouterTopK
+    bool        fuse_norm_adaln          = false; // (RMS_NORM | LAYER_NORM) + ADALN_MODULATE 融合为 FusedNormAdaLN
+    bool        fuse_gate_residual       = false; // ADALN_MODULATE(gate) + (EW_ADD | RESIDUAL_ADD) 融合为 FusedGateResidual
     bool        allow_mixed_quant_fusion = false; // 若为 false，仅当参与融合的权重具有相同量化格式时才合并
     uint32_t    fast_quant_mask          = 0u;    // 后端具备专用高速核函数（如 DP4A/TensorCore/MMQ）的量化格式位掩码
     DType       preferred_kv_dtype       = DType::F16;
@@ -74,6 +76,8 @@ enum class FusedStepKind : uint8_t {
     FusedLinearResidual, // LINEAR + (RESIDUAL_ADD | EW_ADD) epilogue: [op_begin, op_begin + 2)
     FusedElemChain,      // 连续单输入逐元素算子链（含 1D 权重广播）寄存器级融合: [op_begin, op_end)
     FusedMoeRouterTopK,  // @optimize(moe) 路由打分链 + TOPK 单核融合: [op_begin, op_end)
+    FusedNormAdaLN,      // (RMS_NORM | LAYER_NORM) + ADALN_MODULATE (scale/shift): [op_begin, op_begin + 2)
+    FusedGateResidual,   // ADALN_MODULATE (gate) + (EW_ADD | RESIDUAL_ADD): [op_begin, op_begin + 2)
 };
 
 struct FusedExecStep {

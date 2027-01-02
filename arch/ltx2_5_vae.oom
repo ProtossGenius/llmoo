@@ -1,0 +1,136 @@
+#!/usr/bin/env llmoo
+
+@arch("ltx2_5_vae")
+
+fn arch(cfg: Config) -> Arch {
+    let lat_ch = cfg.int("lat_ch", 128);
+    let c0     = cfg.int("c0", 1024);
+    let c1     = cfg.int("c1", 512);
+    let c2     = cfg.int("c2", 256);
+    let c3     = cfg.int("c3", 128);
+
+    weight vae_mean("per_channel_statistics.mean-of-means"): f32[lat_ch];
+    weight vae_std("per_channel_statistics.std-of-means"):   f32[lat_ch];
+
+    weight conv_in("decoder.conv_in.conv.weight"):   f32[lat_ch, 3, 3, 3, c0];
+    weight conv_in_b("decoder.conv_in.conv.bias"):   f32[c0];
+
+    layer up0[2]("decoder.up_blocks.0.res_blocks.{l}.") {
+        weight c1_w("conv1.conv.weight"): f32[c0, 3, 3, 3, c0];
+        weight c1_b("conv1.conv.bias"):   f32[c0];
+        weight c2_w("conv2.conv.weight"): f32[c0, 3, 3, 3, c0];
+        weight c2_b("conv2.conv.bias"):   f32[c0];
+    }
+    weight up1_w("decoder.up_blocks.1.conv.conv.weight"): f32[c0, 3, 3, 3, 8 * c1];
+    weight up1_b("decoder.up_blocks.1.conv.conv.bias"):   f32[8 * c1];
+
+    layer up2[2]("decoder.up_blocks.2.res_blocks.{l}.") {
+        weight c1_w("conv1.conv.weight"): f32[c1, 3, 3, 3, c1];
+        weight c1_b("conv1.conv.bias"):   f32[c1];
+        weight c2_w("conv2.conv.weight"): f32[c1, 3, 3, 3, c1];
+        weight c2_b("conv2.conv.bias"):   f32[c1];
+    }
+    weight up3_w("decoder.up_blocks.3.conv.conv.weight"): f32[c1, 3, 3, 3, 8 * c1];
+    weight up3_b("decoder.up_blocks.3.conv.conv.bias"):   f32[8 * c1];
+
+    layer up4[4]("decoder.up_blocks.4.res_blocks.{l}.") {
+        weight c1_w("conv1.conv.weight"): f32[c1, 3, 3, 3, c1];
+        weight c1_b("conv1.conv.bias"):   f32[c1];
+        weight c2_w("conv2.conv.weight"): f32[c1, 3, 3, 3, c1];
+        weight c2_b("conv2.conv.bias"):   f32[c1];
+    }
+    weight up5_w("decoder.up_blocks.5.conv.conv.weight"): f32[c1, 3, 3, 3, 2 * c2];
+    weight up5_b("decoder.up_blocks.5.conv.conv.bias"):   f32[2 * c2];
+
+    layer up6[6]("decoder.up_blocks.6.res_blocks.{l}.") {
+        weight c1_w("conv1.conv.weight"): f32[c2, 3, 3, 3, c2];
+        weight c1_b("conv1.conv.bias"):   f32[c2];
+        weight c2_w("conv2.conv.weight"): f32[c2, 3, 3, 3, c2];
+        weight c2_b("conv2.conv.bias"):   f32[c2];
+    }
+    weight up7_w("decoder.up_blocks.7.conv.conv.weight"): f32[c2, 3, 3, 3, 4 * c3];
+    weight up7_b("decoder.up_blocks.7.conv.conv.bias"):   f32[4 * c3];
+
+    layer up8[4]("decoder.up_blocks.8.res_blocks.{l}.") {
+        weight c1_w("conv1.conv.weight"): f32[c3, 3, 3, 3, c3];
+        weight c1_b("conv1.conv.bias"):   f32[c3];
+        weight c2_w("conv2.conv.weight"): f32[c3, 3, 3, 3, c3];
+        weight c2_b("conv2.conv.bias"):   f32[c3];
+    }
+
+    weight conv_out("decoder.conv_out.conv.weight"): f32[c3, 3, 3, 3, 48];
+    weight conv_out_b("decoder.conv_out.conv.bias"): f32[48];
+}
+
+fn forward(a: Arch, latents: f32[.., a.lat_ch]) -> f32[.., 3] {
+    let mut x = (latents * a.vae_std + a.vae_mean)
+        >> conv3d(a.conv_in, a.conv_in_b, padding=1, pad_mode="replicate_t");
+
+    for l in 0..2 {
+        let b = a.up0[l];
+        let h = x >> rmsnorm(eps=1e-8) >> silu()
+                  >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="replicate_t")
+                  >> rmsnorm(eps=1e-8) >> silu()
+                  >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="replicate_t");
+        x = x + h;
+    }
+
+    let mut x1 = x
+        >> conv3d(a.up1_w, a.up1_b, padding=1, pad_mode="replicate_t")
+        >> depth_to_space_3d(up_t=2, up_h=2, up_w=2, drop_t=1);
+
+    for l in 0..2 {
+        let b = a.up2[l];
+        let h = x1 >> rmsnorm(eps=1e-8) >> silu()
+                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="replicate_t")
+                   >> rmsnorm(eps=1e-8) >> silu()
+                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="replicate_t");
+        x1 = x1 + h;
+    }
+
+    let mut x2 = x1
+        >> conv3d(a.up3_w, a.up3_b, padding=1, pad_mode="replicate_t")
+        >> depth_to_space_3d(up_t=2, up_h=2, up_w=2, drop_t=1);
+
+    for l in 0..4 {
+        let b = a.up4[l];
+        let h = x2 >> rmsnorm(eps=1e-8) >> silu()
+                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="replicate_t")
+                   >> rmsnorm(eps=1e-8) >> silu()
+                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="replicate_t");
+        x2 = x2 + h;
+    }
+
+    let mut x3 = x2
+        >> conv3d(a.up5_w, a.up5_b, padding=1, pad_mode="replicate_t")
+        >> depth_to_space_3d(up_t=2, up_h=1, up_w=1, drop_t=1);
+
+    for l in 0..6 {
+        let b = a.up6[l];
+        let h = x3 >> rmsnorm(eps=1e-8) >> silu()
+                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="replicate_t")
+                   >> rmsnorm(eps=1e-8) >> silu()
+                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="replicate_t");
+        x3 = x3 + h;
+    }
+
+    let mut x4 = x3
+        >> conv3d(a.up7_w, a.up7_b, padding=1, pad_mode="replicate_t")
+        >> depth_to_space_3d(up_t=1, up_h=2, up_w=2, drop_t=0);
+
+    for l in 0..4 {
+        let b = a.up8[l];
+        let h = x4 >> rmsnorm(eps=1e-8) >> silu()
+                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="replicate_t")
+                   >> rmsnorm(eps=1e-8) >> silu()
+                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="replicate_t");
+        x4 = x4 + h;
+    }
+
+    let rgb = x4
+        >> rmsnorm(eps=1e-8) >> silu()
+        >> conv3d(a.conv_out, a.conv_out_b, padding=1, pad_mode="replicate_t")
+        >> depth_to_space_3d(up_t=1, up_h=4, up_w=4, mode="ltx_unpatchify");
+
+    return ((rgb + 1.0) * 0.5) >> clamp(0.0, 1.0);
+}

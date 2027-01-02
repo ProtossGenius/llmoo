@@ -1945,19 +1945,19 @@ bool Causal3DVaeDecoder::decode(const std::vector<float>&          latents,
         auto wit = weights_.find(name);
         auto sit = shapes_.find(name);
         if (wit == weights_.end() || sit == shapes_.end() || sit->second.size() != 5) return false;
-        // Convert [Cout, Cin, kT, kH, kW] (possibly larger channels) into channel-matched slice
-        const int src_co = static_cast<int>(sit->second[4]); // llmoo reverses PyTorch dims
-        const int src_ci = static_cast<int>(sit->second[3]);
-        const int src_kt = static_cast<int>(sit->second[2]);
-        const int src_kh = static_cast<int>(sit->second[1]);
-        const int src_kw = static_cast<int>(sit->second[0]);
+        // Channels-last Conv3d [Cout, kT, kH, kW, Cin], dims = {Cin, kW, kH, kT, Cout}
+        const int src_ci = static_cast<int>(sit->second[0]);
+        const int src_kw = static_cast<int>(sit->second[1]);
+        const int src_kh = static_cast<int>(sit->second[2]);
+        const int src_kt = static_cast<int>(sit->second[3]);
+        const int src_co = static_cast<int>(sit->second[4]);
         if (src_co < co || src_ci < ci || src_kt < kt || src_kh < kh || src_kw < kw) return false;
         for (int oc = 0; oc < co; ++oc) {
             for (int dt = 0; dt < kt; ++dt) {
                 for (int dy = 0; dy < kh; ++dy) {
                     for (int dx = 0; dx < kw; ++dx) {
                         for (int ic = 0; ic < ci; ++ic) {
-                            const size_t s_idx = ((((static_cast<size_t>(oc) * src_ci + ic) * src_kt + dt) * src_kh + dy) * src_kw + dx);
+                            const size_t s_idx = ((((static_cast<size_t>(oc) * src_kt + dt) * src_kh + dy) * src_kw + dx) * src_ci + ic);
                             const size_t d_idx = ((((static_cast<size_t>(oc) * kt + dt) * kh + dy) * kw + dx) * ci + ic);
                             if (s_idx < wit->second.size()) dst[d_idx] = wit->second[s_idx];
                         }
@@ -2309,14 +2309,14 @@ bool LtxCausal3DVaeDecoder::load(const std::string& vae_path, std::string* out_e
                 norm_weights_[norm_k] = kv.second;
                 continue;
             }
-            // Conv weights (5D [kW, kH, kT, C_in, C_out] in llmoo reversed dims; data is C-contiguous [C_out, C_in, kT, kH, kW])
+            // Conv weights (5D channels-last {C_in, kW, kH, kT, C_out}; data is C-contiguous [C_out, kT, kH, kW, C_in])
             if (norm_k.size() > 7 && norm_k.compare(norm_k.size() - 7, 7, ".weight") == 0) {
                 auto sit = shapes_.find(kv.first);
                 if (sit == shapes_.end() || sit->second.size() != 5) continue;
-                const int kw    = static_cast<int>(sit->second[0]);
-                const int kh    = static_cast<int>(sit->second[1]);
-                const int kt    = static_cast<int>(sit->second[2]);
-                const int c_in  = static_cast<int>(sit->second[3]);
+                const int c_in  = static_cast<int>(sit->second[0]);
+                const int kw    = static_cast<int>(sit->second[1]);
+                const int kh    = static_cast<int>(sit->second[2]);
+                const int kt    = static_cast<int>(sit->second[3]);
                 const int c_out = static_cast<int>(sit->second[4]);
                 const size_t expected_sz = static_cast<size_t>(c_out) * c_in * kt * kh * kw;
                 if (kv.second.size() < expected_sz) continue;
@@ -2335,20 +2335,14 @@ bool LtxCausal3DVaeDecoder::load(const std::string& vae_path, std::string* out_e
                 if (kt == 1 && kh == 1 && kw == 1) {
                     std::memcpy(pc.w_taps.data(), src, expected_sz * sizeof(float));
                 } else {
-                    // Pack PyTorch [C_out, C_in, kT, kH, kW] -> [kT*kH*kW, C_out, C_in] for strided-batched GPU/BLAS conv
+                    // Pack channels-last [C_out, kT, kH, kW, C_in] -> [kT*kH*kW, C_out, C_in] for strided-batched GPU/BLAS conv
+                    const int k_taps = kt * kh * kw;
                     const size_t tap_stride = static_cast<size_t>(c_out) * static_cast<size_t>(c_in);
                     for (int oc = 0; oc < c_out; ++oc) {
-                        for (int ic = 0; ic < c_in; ++ic) {
-                            const float* ksrc = src + (static_cast<size_t>(oc) * c_in + ic) * static_cast<size_t>(kt * kh * kw);
-                            for (int dt = 0; dt < kt; ++dt) {
-                                for (int dy = 0; dy < kh; ++dy) {
-                                    for (int dx = 0; dx < kw; ++dx) {
-                                        const int tap = (dt * kh + dy) * kw + dx;
-                                        pc.w_taps[static_cast<size_t>(tap) * tap_stride +
-                                                  static_cast<size_t>(oc) * c_in + ic] = ksrc[tap];
-                                    }
-                                }
-                            }
+                        for (int tap = 0; tap < k_taps; ++tap) {
+                            const float* srow = src + (static_cast<size_t>(oc) * k_taps + tap) * static_cast<size_t>(c_in);
+                            float*       drow = pc.w_taps.data() + static_cast<size_t>(tap) * tap_stride + static_cast<size_t>(oc) * c_in;
+                            std::memcpy(drow, srow, static_cast<size_t>(c_in) * sizeof(float));
                         }
                     }
                 }
@@ -2812,18 +2806,18 @@ bool LtxCausal3DVaeDecoder::decode(const std::vector<float>&          latents,
             auto wit = weights_.find(name);
             auto sit = shapes_.find(name);
             if (wit == weights_.end() || sit == shapes_.end() || sit->second.size() != 5) continue;
+            const int src_ci = static_cast<int>(sit->second[0]);
+            const int src_kw = static_cast<int>(sit->second[1]);
+            const int src_kh = static_cast<int>(sit->second[2]);
+            const int src_kt = static_cast<int>(sit->second[3]);
             const int src_co = static_cast<int>(sit->second[4]);
-            const int src_ci = static_cast<int>(sit->second[3]);
-            const int src_kt = static_cast<int>(sit->second[2]);
-            const int src_kh = static_cast<int>(sit->second[1]);
-            const int src_kw = static_cast<int>(sit->second[0]);
             if (src_co < co || src_ci < ci || src_kt < kt || src_kh < kh || src_kw < kw) continue;
             for (int oc = 0; oc < co; ++oc) {
                 for (int dt = 0; dt < kt; ++dt) {
                     for (int dy = 0; dy < kh; ++dy) {
                         for (int dx = 0; dx < kw; ++dx) {
                             for (int ic = 0; ic < ci; ++ic) {
-                                const size_t si = ((((static_cast<size_t>(oc) * src_ci + ic) * src_kt + dt) * src_kh + dy) * src_kw + dx);
+                                const size_t si = ((((static_cast<size_t>(oc) * src_kt + dt) * src_kh + dy) * src_kw + dx) * src_ci + ic);
                                 const size_t di = ((((static_cast<size_t>(oc) * kt + dt) * kh + dy) * kw + dx) * ci + ic);
                                 if (si < wit->second.size()) dst[di] = wit->second[si];
                             }
@@ -3198,10 +3192,10 @@ bool LtxCausal3DVaeEncoder::load(const std::string& vae_path, std::string* out_e
         if (norm_k.size() > 7 && norm_k.compare(norm_k.size() - 7, 7, ".weight") == 0) {
             auto sit = raw_shapes.find(kv.first);
             if (sit == raw_shapes.end() || sit->second.size() != 5) continue;
-            const int kw    = static_cast<int>(sit->second[0]);
-            const int kh    = static_cast<int>(sit->second[1]);
-            const int kt    = static_cast<int>(sit->second[2]);
-            const int c_in  = static_cast<int>(sit->second[3]);
+            const int c_in  = static_cast<int>(sit->second[0]);
+            const int kw    = static_cast<int>(sit->second[1]);
+            const int kh    = static_cast<int>(sit->second[2]);
+            const int kt    = static_cast<int>(sit->second[3]);
             const int c_out = static_cast<int>(sit->second[4]);
             const size_t expected_sz = static_cast<size_t>(c_out) * c_in * kt * kh * kw;
             if (kv.second.size() < expected_sz) continue;
@@ -3220,34 +3214,18 @@ bool LtxCausal3DVaeEncoder::load(const std::string& vae_path, std::string* out_e
             if (kt == 1 && kh == 1 && kw == 1) {
                 pc.w_taps.assign(src, src + expected_sz);
             } else if (pc.is_stride2) {
-                // Pack PyTorch [C_out, C_in, kT, kH, kW] -> [C_out, 27 * C_in] for single-GEMM stride-2 im2col
-                const int k_taps = kt * kh * kw;
-                pc.w_im2col.resize(expected_sz);
-                for (int oc = 0; oc < c_out; ++oc) {
-                    float* dst_row = pc.w_im2col.data() + static_cast<size_t>(oc) * static_cast<size_t>(k_taps * c_in);
-                    for (int ic = 0; ic < c_in; ++ic) {
-                        const float* ksrc = src + (static_cast<size_t>(oc) * c_in + ic) * static_cast<size_t>(k_taps);
-                        for (int tap = 0; tap < k_taps; ++tap) {
-                            dst_row[static_cast<size_t>(tap) * c_in + ic] = ksrc[tap];
-                        }
-                    }
-                }
+                // Channels-last [C_out, kT, kH, kW, C_in] is already exact [C_out, 27 * C_in] for single-GEMM stride-2 im2col!
+                pc.w_im2col.assign(src, src + expected_sz);
             } else {
-                // Pack PyTorch [C_out, C_in, kT, kH, kW] -> [27, C_out, C_in] matching codec_host_conv3d_3x3x3_f32
+                // Pack channels-last [C_out, kT, kH, kW, C_in] -> [27, C_out, C_in] matching codec_host_conv3d_3x3x3_f32
+                const int k_taps = kt * kh * kw;
                 pc.w_taps.resize(expected_sz);
                 const size_t tap_stride = static_cast<size_t>(c_out) * static_cast<size_t>(c_in);
                 for (int oc = 0; oc < c_out; ++oc) {
-                    for (int ic = 0; ic < c_in; ++ic) {
-                        const float* ksrc = src + (static_cast<size_t>(oc) * c_in + ic) * static_cast<size_t>(kt * kh * kw);
-                        for (int dt = 0; dt < kt; ++dt) {
-                            for (int dy = 0; dy < kh; ++dy) {
-                                for (int dx = 0; dx < kw; ++dx) {
-                                    const int tap = (dt * kh + dy) * kw + dx;
-                                    pc.w_taps[static_cast<size_t>(tap) * tap_stride +
-                                              static_cast<size_t>(oc) * c_in + ic] = ksrc[tap];
-                                }
-                            }
-                        }
+                    for (int tap = 0; tap < k_taps; ++tap) {
+                        const float* srow = src + (static_cast<size_t>(oc) * k_taps + tap) * static_cast<size_t>(c_in);
+                        float*       drow = pc.w_taps.data() + static_cast<size_t>(tap) * tap_stride + static_cast<size_t>(oc) * c_in;
+                        std::memcpy(drow, srow, static_cast<size_t>(c_in) * sizeof(float));
                     }
                 }
             }

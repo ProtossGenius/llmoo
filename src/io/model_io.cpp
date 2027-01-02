@@ -11,8 +11,13 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+
+#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+#include <Accelerate/Accelerate.h>
+#endif
 
 namespace llmoo::io {
 
@@ -2408,6 +2413,25 @@ void transpose_conv1d_cin_k_bytes(std::vector<uint8_t>& bytes, DType dt, int64_t
     bytes.swap(tmp);
 }
 
+// PyTorch ConvTranspose1d [C_in, C_out, K] -> channels-last [C_out, K, C_in]
+void transpose_conv_transpose1d_iok_to_oki_bytes(std::vector<uint8_t>& bytes, DType dt, int64_t cin_c, int64_t cout_c, int64_t k_sz) {
+    const size_t esz = (dt == DType::F32) ? 4u : ((dt == DType::F16 || dt == DType::BF16) ? 2u : 0u);
+    if (esz == 0u || cout_c <= 0 || cin_c <= 0 || k_sz <= 0) return;
+    const size_t expected = static_cast<size_t>(cin_c * cout_c * k_sz) * esz;
+    if (bytes.size() < expected) return;
+    std::vector<uint8_t> tmp(bytes.size());
+    for (int64_t ic = 0; ic < cin_c; ++ic) {
+        for (int64_t co = 0; co < cout_c; ++co) {
+            for (int64_t k = 0; k < k_sz; ++k) {
+                const size_t src_off = static_cast<size_t>((ic * cout_c + co) * k_sz + k) * esz;
+                const size_t dst_off = static_cast<size_t>((co * k_sz + k) * cin_c + ic) * esz;
+                std::memcpy(tmp.data() + dst_off, bytes.data() + src_off, esz);
+            }
+        }
+    }
+    bytes.swap(tmp);
+}
+
 bool load_safetensors_reader(DataReader&                 r,
                              int                         max_ctx,
                              ParsedModel&                out,
@@ -2519,6 +2543,18 @@ bool load_safetensors_reader(DataReader&                 r,
         }
     }
 
+    if (!has_llmoo_meta && out.cfg.arch.empty()) {
+        if (hdr.contains("text_embedding_projection.video_aggregate_embed.weight") &&
+            hdr.contains("model.layers.0.self_attn.q_proj.weight")) {
+            out.cfg.arch = "ltx2_5_text_encoder";
+            out.cfg.set("arch", "ltx2_5_text_encoder");
+        } else if (hdr.contains("__metadata__") && hdr["__metadata__"].is_object() &&
+                   hdr["__metadata__"].contains("minimax_h3_te")) {
+            out.cfg.arch = "minimax_h3_text_encoder";
+            out.cfg.set("arch", "minimax_h3_text_encoder");
+        }
+    }
+
     const bool do_hf_norm = !has_llmoo_meta && should_normalize_hf_names(out.cfg.arch);
     bool hf_has_input_ln   = false;
     bool hf_has_pre_ffw_ln = false;
@@ -2561,6 +2597,11 @@ bool load_safetensors_reader(DataReader&                 r,
             return false;
         }
         const std::string dt_str = obj["dtype"].get<std::string>();
+        // Skip embedded byte/bool asset blobs (e.g., tokenizer_json / hf_asset__* U8 tensors in LTX-2.5 TE)
+        if (dt_str == "U8" || dt_str == "uint8" || dt_str == "I8" || dt_str == "int8" ||
+            dt_str == "BOOL" || dt_str == "bool") {
+            continue;
+        }
         const bool is_u32      = (dt_str == "U32" || dt_str == "uint32");
         const bool is_i32      = (dt_str == "I32" || dt_str == "int32");
         const bool is_fp8_e4m3 = (dt_str == "F8_E4M3" || dt_str == "F8_E4M3FN" || dt_str == "float8_e4m3fn");
@@ -2677,10 +2718,28 @@ bool load_safetensors_reader(DataReader&                 r,
             }
         }
     }
+    const bool is_ltx2_5_upsampler = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan && !is_hf_ltx && !is_hf_dit &&
+                                     raw_name_to_idx.count("initial_conv.weight") > 0 &&
+                                     raw_name_to_idx.count("upsampler.0.weight") > 0;
+    const bool is_ltx2_5_vae = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan && !is_hf_ltx && !is_hf_dit && !is_ltx2_5_upsampler &&
+                               raw_name_to_idx.count("decoder.conv_in.conv.weight") > 0 &&
+                               raw_name_to_idx.count("decoder.up_blocks.8.res_blocks.0.conv1.conv.weight") > 0;
+    const bool is_minimax_h3_vae_dec = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan && !is_hf_ltx && !is_hf_dit &&
+                                       !is_ltx2_5_upsampler && !is_ltx2_5_vae &&
+                                       raw_name_to_idx.count("decoder.register_tokens") > 0 &&
+                                       raw_name_to_idx.count("decoder.x_embedder.weight") > 0;
+    const bool is_minimax_h3_audio_vae = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan && !is_hf_ltx && !is_hf_dit &&
+                                         !is_ltx2_5_upsampler && !is_ltx2_5_vae && !is_minimax_h3_vae_dec &&
+                                         raw_name_to_idx.count("dec_in_proj.weight") > 0 &&
+                                         raw_name_to_idx.count("decoder.activation_post.act.alpha") > 0;
 
     // Detect MLX affine, GPTQ/AWQ, Per-Expert 3D MoE Packing, FP8 scale-inv, & Whisper/DiT QKV concat groups
     struct PairedWorkItem {
-        enum class Kind : uint8_t { Plain, MlxAffine, GptqAwq, PackExperts3D, Fp8Dequant, ConcatQkv, WhisperConv1d, Flatten4D, FlattenNDTo2D, FlattenTo1D };
+        enum class Kind : uint8_t {
+            Plain, MlxAffine, GptqAwq, PackExperts3D, Fp8Dequant, ConcatQkv,
+            WhisperConv1d, Flatten4D, FlattenNDTo2D, FlattenTo1D,
+            Conv3dChannelsLast, Conv2dChannelsLast, Conv1dChannelsLast, ConvTranspose1dChannelsLast
+        };
         Kind                kind          = Kind::Plain;
         size_t              w_idx         = 0;
         size_t              s_idx         = 0;
@@ -3104,6 +3163,26 @@ bool load_safetensors_reader(DataReader&                 r,
             }
         } else {
             item.out_name = e.name;
+            if (!has_llmoo_meta && !e.is_u32 && !e.is_i32 &&
+                (e.dtype == DType::F32 || e.dtype == DType::F16 || e.dtype == DType::BF16) &&
+                ends_with_str(e.raw_name, ".weight")) {
+                if (e.st_shape.size() == 5u) {
+                    item.kind = PairedWorkItem::Kind::Conv3dChannelsLast;
+                } else if (e.st_shape.size() == 4u) {
+                    item.kind = PairedWorkItem::Kind::Conv2dChannelsLast;
+                } else if (e.st_shape.size() == 3u &&
+                           e.raw_name.find("exps") == std::string::npos &&
+                           e.raw_name.find("experts") == std::string::npos) {
+                    if (e.raw_name.find(".ups.") != std::string::npos ||
+                        e.raw_name.find(".conv_transpose") != std::string::npos) {
+                        item.kind = PairedWorkItem::Kind::ConvTranspose1dChannelsLast;
+                    } else if (is_minimax_h3_audio_vae ||
+                               e.raw_name.find("conv") != std::string::npos ||
+                               e.raw_name.find("dec_in_proj") != std::string::npos) {
+                        item.kind = PairedWorkItem::Kind::Conv1dChannelsLast;
+                    }
+                }
+            }
         }
         work.push_back(std::move(item));
     }
@@ -3529,6 +3608,61 @@ bool load_safetensors_reader(DataReader&                 r,
             if (!metadata_only) {
                 if (!read_slice(we, td.bytes)) return false;
             }
+        } else if (item.kind == PairedWorkItem::Kind::Conv3dChannelsLast) {
+            const auto& we = entries[item.w_idx];
+            // PyTorch Conv3d [O, I, kT, kH, kW] -> channels-last [O, kT, kH, kW, I], dims = {I, kW, kH, kT, O}
+            const int64_t o_c = we.st_shape[0];
+            const int64_t i_c = we.st_shape[1];
+            const int64_t kt  = we.st_shape[2];
+            const int64_t kh  = we.st_shape[3];
+            const int64_t kw  = we.st_shape[4];
+            td.dims             = {i_c, kw, kh, kt, o_c};
+            td.dtype            = we.dtype;
+            total_storage_bytes = static_cast<size_t>(we.end - we.begin);
+            if (!metadata_only) {
+                if (!read_slice(we, td.bytes)) return false;
+                transpose_conv1d_cin_k_bytes(td.bytes, td.dtype, o_c, i_c, kt * kh * kw);
+            }
+        } else if (item.kind == PairedWorkItem::Kind::Conv2dChannelsLast) {
+            const auto& we = entries[item.w_idx];
+            // PyTorch Conv2d [O, I, kH, kW] -> channels-last [O, kH, kW, I], dims = {I, kW, kH, O}
+            const int64_t o_c = we.st_shape[0];
+            const int64_t i_c = we.st_shape[1];
+            const int64_t kh  = we.st_shape[2];
+            const int64_t kw  = we.st_shape[3];
+            td.dims             = {i_c, kw, kh, o_c};
+            td.dtype            = we.dtype;
+            total_storage_bytes = static_cast<size_t>(we.end - we.begin);
+            if (!metadata_only) {
+                if (!read_slice(we, td.bytes)) return false;
+                transpose_conv1d_cin_k_bytes(td.bytes, td.dtype, o_c, i_c, kh * kw);
+            }
+        } else if (item.kind == PairedWorkItem::Kind::Conv1dChannelsLast) {
+            const auto& we = entries[item.w_idx];
+            // PyTorch Conv1d [O, I, K] -> channels-last [O, K, I], dims = {I, K, O}
+            const int64_t o_c = we.st_shape[0];
+            const int64_t i_c = we.st_shape[1];
+            const int64_t k_s = we.st_shape[2];
+            td.dims             = {i_c, k_s, o_c};
+            td.dtype            = we.dtype;
+            total_storage_bytes = static_cast<size_t>(we.end - we.begin);
+            if (!metadata_only) {
+                if (!read_slice(we, td.bytes)) return false;
+                transpose_conv1d_cin_k_bytes(td.bytes, td.dtype, o_c, i_c, k_s);
+            }
+        } else if (item.kind == PairedWorkItem::Kind::ConvTranspose1dChannelsLast) {
+            const auto& we = entries[item.w_idx];
+            // PyTorch ConvTranspose1d [I, O, K] -> channels-last [O, K, I], dims = {I, K, O}
+            const int64_t i_c = we.st_shape[0];
+            const int64_t o_c = we.st_shape[1];
+            const int64_t k_s = we.st_shape[2];
+            td.dims             = {i_c, k_s, o_c};
+            td.dtype            = we.dtype;
+            total_storage_bytes = static_cast<size_t>(we.end - we.begin);
+            if (!metadata_only) {
+                if (!read_slice(we, td.bytes)) return false;
+                transpose_conv_transpose1d_iok_to_oki_bytes(td.bytes, td.dtype, i_c, o_c, k_s);
+            }
         } else if (item.kind == PairedWorkItem::Kind::FlattenTo1D) {
             const auto& we = entries[item.w_idx];
             const int64_t nel    = dims_numel(we.st_shape);
@@ -3648,6 +3782,46 @@ bool load_safetensors_reader(DataReader&                 r,
             infer_minimax_h3_config(out.weight_shapes, out.cfg);
         } else if (is_hf_ltx) {
             infer_ltx_video_config(out.weight_shapes, out.cfg);
+        } else if (is_ltx2_5_upsampler) {
+            out.cfg.arch = "ltx2_5_upsampler";
+            out.cfg.set("arch", "ltx2_5_upsampler");
+            int n_pre = 0, n_post = 0;
+            for (const auto& [k, _] : out.weight_shapes) {
+                int l = -1;
+                std::string rest;
+                if (parse_layer_prefix(k, "res_blocks.", l, rest)) n_pre = std::max(n_pre, l + 1);
+                if (parse_layer_prefix(k, "post_upsample_res_blocks.", l, rest)) n_post = std::max(n_post, l + 1);
+            }
+            if (auto it = out.weight_shapes.find("initial_conv.weight"); it != out.weight_shapes.end() && it->second.dims.size() == 5) {
+                out.cfg.set("in_channels", static_cast<int>(it->second.dims[0]));
+                out.cfg.set("mid_channels", static_cast<int>(it->second.dims[4]));
+            }
+            if (n_pre > 0)  out.cfg.set("n_res_blocks", n_pre);
+            if (n_post > 0) out.cfg.set("n_post_res_blocks", n_post);
+        } else if (is_ltx2_5_vae) {
+            out.cfg.arch = "ltx2_5_vae";
+            out.cfg.set("arch", "ltx2_5_vae");
+        } else if (is_minimax_h3_vae_dec) {
+            out.cfg.arch = "minimax_h3_vae_dec";
+            out.cfg.set("arch", "minimax_h3_vae_dec");
+            int n_layer = 0, n_embd = 0;
+            for (const auto& [k, _] : out.weight_shapes) {
+                int l = -1;
+                std::string rest;
+                if (parse_layer_prefix(k, "decoder.transformer_blocks.", l, rest)) n_layer = std::max(n_layer, l + 1);
+            }
+            if (auto it = out.weight_shapes.find("decoder.x_embedder.weight"); it != out.weight_shapes.end() && it->second.dims.size() == 2) {
+                n_embd = static_cast<int>(it->second.dims[1]);
+            }
+            if (n_layer > 0) out.cfg.set("n_layer", n_layer);
+            if (n_embd > 0) {
+                out.cfg.set("n_embd", n_embd);
+                out.cfg.set("head_dim", 64);
+                out.cfg.set("n_head", std::max(1, n_embd / 64));
+            }
+        } else if (is_minimax_h3_audio_vae) {
+            out.cfg.arch = "minimax_h3_audio_vae";
+            out.cfg.set("arch", "minimax_h3_audio_vae");
         } else if (is_hf_dit) {
             out.cfg.arch = "image_gen";
             out.cfg.set("arch", "image_gen");
@@ -4950,6 +5124,206 @@ bool load_model_file_streaming(const std::string&          path,
         }
     }
     return true;
+}
+
+namespace {
+
+std::string strip_lora_base_prefix(const std::string& raw) {
+    if (raw.compare(0, 22, "model.diffusion_model.") == 0) return raw.substr(22);
+    if (raw.compare(0, 16, "diffusion_model.") == 0)       return raw.substr(16);
+    if (raw.compare(0, 12, "transformer.") == 0)           return raw.substr(12);
+    return raw;
+}
+
+struct LoraDeltaPair {
+    int                rank    = 0;
+    int                in_dim  = 0;
+    int                out_dim = 0;
+    float              scale   = 1.0f;
+    std::vector<float> a_rk; // [rank, in_dim] row-major
+    std::vector<float> b_or; // [out_dim, rank] row-major
+};
+
+void sgemm_accum_delta(int out_dim, int in_dim, int rank, float scale,
+                       const float* b_or, const float* a_rk, float* w_oi) {
+#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                out_dim, in_dim, rank,
+                scale,
+                b_or, rank,
+                a_rk, in_dim,
+                1.0f,
+                w_oi, in_dim);
+#else
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned n_thr = (out_dim >= 256) ? std::min<unsigned>(hw, 16u) : 1u;
+    auto worker = [&](int r0, int r1) {
+        for (int o = r0; o < r1; ++o) {
+            const float* br = b_or + static_cast<size_t>(o) * rank;
+            float*       wr = w_oi + static_cast<size_t>(o) * in_dim;
+            for (int r = 0; r < rank; ++r) {
+                const float s = scale * br[r];
+                const float* ar = a_rk + static_cast<size_t>(r) * in_dim;
+                for (int k = 0; k < in_dim; ++k) wr[k] += s * ar[k];
+            }
+        }
+    };
+    if (n_thr <= 1u) {
+        worker(0, out_dim);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(n_thr);
+        const int chunk = (out_dim + static_cast<int>(n_thr) - 1) / static_cast<int>(n_thr);
+        for (unsigned t = 0; t < n_thr; ++t) {
+            const int r0 = static_cast<int>(t) * chunk;
+            const int r1 = std::min(out_dim, r0 + chunk);
+            if (r0 < r1) threads.emplace_back(worker, r0, r1);
+        }
+        for (auto& th : threads) th.join();
+    }
+#endif
+}
+
+bool build_lora_delta_map(const std::vector<LoraLoadSpec>&                                   loras,
+                          std::unordered_map<std::string, std::vector<LoraDeltaPair>>&       out_map,
+                          std::string*                                                       err) {
+    out_map.clear();
+    for (const auto& spec : loras) {
+        if (spec.path.empty() || std::fabs(spec.strength) < 1e-9f) continue;
+        ParsedModel lpm;
+        if (!load_model_file(spec.path, /*max_ctx=*/0, lpm, err)) return false;
+
+        struct RawPair {
+            const RawTensorData* a = nullptr;
+            const RawTensorData* b = nullptr;
+            const RawTensorData* alpha = nullptr;
+        };
+        std::unordered_map<std::string, RawPair> grouped;
+        for (const auto& t : lpm.tensors) {
+            const std::string k = strip_lora_base_prefix(t.name);
+            if (ends_with_str(k, ".lora_A.weight")) {
+                grouped[strip_suffix_str(k, ".lora_A.weight") + ".weight"].a = &t;
+            } else if (ends_with_str(k, ".lora_down.weight")) {
+                grouped[strip_suffix_str(k, ".lora_down.weight") + ".weight"].a = &t;
+            } else if (ends_with_str(k, ".lora_B.weight")) {
+                grouped[strip_suffix_str(k, ".lora_B.weight") + ".weight"].b = &t;
+            } else if (ends_with_str(k, ".lora_up.weight")) {
+                grouped[strip_suffix_str(k, ".lora_up.weight") + ".weight"].b = &t;
+            } else if (ends_with_str(k, ".alpha")) {
+                grouped[strip_suffix_str(k, ".alpha") + ".weight"].alpha = &t;
+            } else if (ends_with_str(k, ".lora_alpha")) {
+                grouped[strip_suffix_str(k, ".lora_alpha") + ".weight"].alpha = &t;
+            }
+        }
+
+        for (const auto& [base_w, rp] : grouped) {
+            if (!rp.a || !rp.b || rp.a->dims.size() != 2u || rp.b->dims.size() != 2u) continue;
+            // llmoo 2D dims are [in, out]: A has st_shape [rank, in] -> dims {in, rank}; B has st_shape [out, rank] -> dims {rank, out}
+            const int in_d  = static_cast<int>(rp.a->dims[0]);
+            const int rank  = static_cast<int>(rp.a->dims[1]);
+            const int b_rk  = static_cast<int>(rp.b->dims[0]);
+            const int out_d = static_cast<int>(rp.b->dims[1]);
+            if (rank <= 0 || rank != b_rk || in_d <= 0 || out_d <= 0) continue;
+
+            LoraDeltaPair pair;
+            pair.rank    = rank;
+            pair.in_dim  = in_d;
+            pair.out_dim = out_d;
+            if (!decode_tensor_f32(*rp.a, pair.a_rk, err)) return false;
+            if (!decode_tensor_f32(*rp.b, pair.b_or, err)) return false;
+            float alpha = static_cast<float>(rank);
+            if (rp.alpha) {
+                std::vector<float> av;
+                if (decode_tensor_f32(*rp.alpha, av, nullptr) && !av.empty()) alpha = av[0];
+            }
+            pair.scale = spec.strength * (alpha / static_cast<float>(std::max(1, rank)));
+            out_map[base_w].push_back(std::move(pair));
+        }
+    }
+    return true;
+}
+
+void apply_lora_deltas_inplace(RawTensorData& td,
+                               const std::unordered_map<std::string, std::vector<LoraDeltaPair>>& lora_map) {
+    if (lora_map.empty() || td.dims.size() != 2u || td.mlx_affine.enabled || td.fp8_quant.enabled) return;
+    if (td.dtype != DType::F32 && td.dtype != DType::F16 && td.dtype != DType::BF16) return;
+
+    const std::string key = strip_lora_base_prefix(td.name);
+    auto it = lora_map.find(key);
+    if (it == lora_map.end()) return;
+
+    const int in_d  = static_cast<int>(td.dims[0]);
+    const int out_d = static_cast<int>(td.dims[1]);
+    std::vector<float> w_f32;
+    if (!decode_tensor_f32(td, w_f32, nullptr)) return;
+    if (w_f32.size() != static_cast<size_t>(out_d) * static_cast<size_t>(in_d)) return;
+
+    bool any_applied = false;
+    for (const auto& pair : it->second) {
+        if (pair.in_dim != in_d || pair.out_dim != out_d) continue;
+        sgemm_accum_delta(out_d, in_d, pair.rank, pair.scale, pair.b_or.data(), pair.a_rk.data(), w_f32.data());
+        any_applied = true;
+    }
+    if (!any_applied) return;
+
+    const size_t nel = w_f32.size();
+    if (td.dtype == DType::F32) {
+        td.bytes.resize(nel * 4u);
+        std::memcpy(td.bytes.data(), w_f32.data(), nel * 4u);
+    } else if (td.dtype == DType::BF16) {
+        td.bytes.resize(nel * 2u);
+        auto* dst = reinterpret_cast<uint16_t*>(td.bytes.data());
+        for (size_t i = 0; i < nel; ++i) dst[i] = f32_to_bf16_bits(w_f32[i]);
+    } else if (td.dtype == DType::F16) {
+        td.bytes.resize(nel * 2u);
+        auto* dst = reinterpret_cast<uint16_t*>(td.bytes.data());
+        for (size_t i = 0; i < nel; ++i) dst[i] = f32_to_fp16_bits(w_f32[i]);
+    }
+}
+
+} // namespace
+
+bool load_model_file_streaming_with_lora(const std::string&               path,
+                                         int                              max_ctx,
+                                         const std::vector<LoraLoadSpec>& loras,
+                                         ModelConfig&                     out_cfg,
+                                         VocabData&                       out_vocab,
+                                         TensorShapeMap&                  out_weight_shapes,
+                                         const TensorStreamCallback&      on_tensor,
+                                         std::string*                     err,
+                                         const std::string&               tokenizer_path) {
+    bool has_active = false;
+    for (const auto& s : loras) {
+        if (!s.path.empty() && std::fabs(s.strength) >= 1e-9f) { has_active = true; break; }
+    }
+    if (!has_active) {
+        return load_model_file_streaming(path, max_ctx, out_cfg, out_vocab, out_weight_shapes, on_tensor, err, tokenizer_path);
+    }
+    std::unordered_map<std::string, std::vector<LoraDeltaPair>> lora_map;
+    if (!build_lora_delta_map(loras, lora_map, err)) return false;
+
+    TensorStreamCallback wrapped = [&](RawTensorData&& td) -> bool {
+        apply_lora_deltas_inplace(td, lora_map);
+        return on_tensor ? on_tensor(std::move(td)) : true;
+    };
+    return load_model_file_streaming(path, max_ctx, out_cfg, out_vocab, out_weight_shapes, wrapped, err, tokenizer_path);
+}
+
+bool load_model_file_with_lora(const std::string&               path,
+                               int                              max_ctx,
+                               const std::vector<LoraLoadSpec>& loras,
+                               ParsedModel&                     out,
+                               std::string*                     err,
+                               const std::string&               tokenizer_path) {
+    out = ParsedModel{};
+    out.format = detect_model_format_from_path(path);
+    return load_model_file_streaming_with_lora(
+        path, max_ctx, loras, out.cfg, out.vocab, out.weight_shapes,
+        [&](RawTensorData&& td) {
+            out.tensors.push_back(std::move(td));
+            return true;
+        },
+        err, tokenizer_path);
 }
 
 bool inspect_model_metadata_memory(const uint8_t*     data,

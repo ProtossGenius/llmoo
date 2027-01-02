@@ -56,7 +56,7 @@ struct WgpuPluginTraits {
             if (tv.mlx_affine_enabled != 0 || tv.fp8_quant_enabled != 0) return false;
             llmoo::WgpuRawTensorDesc d;
             d.name   = tv.name;
-            const int nd = std::clamp(static_cast<int>(tv.n_dims), 0, 4);
+            const int nd = std::clamp(static_cast<int>(tv.n_dims), 0, 8);
             d.dims.assign(tv.dims, tv.dims + nd);
             d.dtype  = static_cast<llmoo::DType>(tv.dtype);
             d.data   = tv.data;

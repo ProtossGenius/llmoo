@@ -1,0 +1,79 @@
+#!/usr/bin/env llmoo
+
+@arch("ltx2_5_upsampler")
+
+fn arch(cfg: Config) -> Arch {
+    let in_ch  = cfg.int("in_ch", 128);
+    let mid_ch = cfg.int("mid_ch", 1024);
+    let up_ch  = cfg.int("up_ch", 4096);
+    let n_res  = cfg.int("n_res", 4);
+
+    weight initial_conv("initial_conv.weight"):   bf16[in_ch, 3, 3, 3, mid_ch];
+    weight initial_conv_b("initial_conv.bias"):   bf16[mid_ch];
+    weight initial_norm("initial_norm.weight"):   bf16[mid_ch];
+    weight initial_norm_b("initial_norm.bias"):   bf16[mid_ch];
+
+    layer res_blocks[n_res]("res_blocks.{l}.") {
+        weight conv1("conv1.weight"): bf16[mid_ch, 3, 3, 3, mid_ch];
+        weight conv1_b("conv1.bias"): bf16[mid_ch];
+        weight norm1("norm1.weight"): bf16[mid_ch];
+        weight norm1_b("norm1.bias"): bf16[mid_ch];
+        weight conv2("conv2.weight"): bf16[mid_ch, 3, 3, 3, mid_ch];
+        weight conv2_b("conv2.bias"): bf16[mid_ch];
+        weight norm2("norm2.weight"): bf16[mid_ch];
+        weight norm2_b("norm2.bias"): bf16[mid_ch];
+    }
+
+    weight up_conv("upsampler.0.weight"):   bf16[mid_ch, 3, 3, up_ch];
+    weight up_conv_b("upsampler.0.bias"):   bf16[up_ch];
+
+    layer post_res[n_res]("post_upsample_res_blocks.{l}.") {
+        weight conv1("conv1.weight"): bf16[mid_ch, 3, 3, 3, mid_ch];
+        weight conv1_b("conv1.bias"): bf16[mid_ch];
+        weight norm1("norm1.weight"): bf16[mid_ch];
+        weight norm1_b("norm1.bias"): bf16[mid_ch];
+        weight conv2("conv2.weight"): bf16[mid_ch, 3, 3, 3, mid_ch];
+        weight conv2_b("conv2.bias"): bf16[mid_ch];
+        weight norm2("norm2.weight"): bf16[mid_ch];
+        weight norm2_b("norm2.bias"): bf16[mid_ch];
+    }
+
+    weight final_conv("final_conv.weight"): bf16[mid_ch, 3, 3, 3, in_ch];
+    weight final_conv_b("final_conv.bias"): bf16[in_ch];
+}
+
+fn forward(a: Arch, latents: bf16[.., a.in_ch], vae_mean: bf16[1, a.in_ch], vae_std: bf16[1, a.in_ch]) -> bf16[.., a.in_ch] {
+    let mut x = (latents * vae_std + vae_mean)
+        >> conv3d(a.initial_conv, a.initial_conv_b, padding=1)
+        >> groupnorm(a.initial_norm, a.initial_norm_b, groups=32, eps=1e-5)
+        >> silu();
+
+    for l in 0..a.n_res {
+        let b = a.res_blocks[l];
+        let h = x
+            >> conv3d(b.conv1, b.conv1_b, padding=1)
+            >> groupnorm(b.norm1, b.norm1_b, groups=32, eps=1e-5)
+            >> silu()
+            >> conv3d(b.conv2, b.conv2_b, padding=1)
+            >> groupnorm(b.norm2, b.norm2_b, groups=32, eps=1e-5);
+        x = (h + x) >> silu();
+    }
+
+    x = x
+        >> conv2d(a.up_conv, a.up_conv_b, padding=1)
+        >> depth_to_space_3d(up_t=1, up_h=2, up_w=2);
+
+    for l in 0..a.n_res {
+        let b = a.post_res[l];
+        let h = x
+            >> conv3d(b.conv1, b.conv1_b, padding=1)
+            >> groupnorm(b.norm1, b.norm1_b, groups=32, eps=1e-5)
+            >> silu()
+            >> conv3d(b.conv2, b.conv2_b, padding=1)
+            >> groupnorm(b.norm2, b.norm2_b, groups=32, eps=1e-5);
+        x = (h + x) >> silu();
+    }
+
+    let out = x >> conv3d(a.final_conv, a.final_conv_b, padding=1);
+    return (out - vae_mean) / vae_std;
+}

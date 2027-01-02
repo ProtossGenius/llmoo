@@ -41,7 +41,7 @@ typedef struct llmoo_c_tensor_view_t {
     const char*    name;
     const uint8_t* data;
     size_t         byte_size;
-    int64_t        dims[4];
+    int64_t        dims[8];
     int32_t        n_dims;
     int32_t        dtype;              /* llmoo::DType cast to int32_t */
     /* Optional MLX affine quantization sidecar (zero-copy; 0/NULL when unused) */

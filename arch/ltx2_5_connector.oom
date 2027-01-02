@@ -1,0 +1,100 @@
+#!/usr/bin/env llmoo
+
+@arch("ltx2_5_connector", "ltx2_5_video_connector", "ltx2_5_audio_connector")
+
+fn arch(cfg: Config) -> Arch {
+    let is_audio = cfg.bool("is_audio", false);
+    let n_layer  = cfg.int("n_layer", 8);
+    let n_head   = cfg.int("n_head", 32);
+    let head_dim = cfg.int("head_dim", is_audio ? 64 : 128);
+    let d        = n_head * head_dim;
+    let rope_dim = d / 2;
+    let n_ff     = cfg.int("n_ff", 4 * d);
+
+    layer v_blocks[n_layer]("video_embeddings_connector.transformer_1d_blocks.{l}.") {
+        weight q_w("attn1.to_q.weight"):         f32[d, d] optional;
+        weight q_b("attn1.to_q.bias"):           f32[d] optional;
+        weight k_w("attn1.to_k.weight"):         f32[d, d] optional;
+        weight k_b("attn1.to_k.bias"):           f32[d] optional;
+        weight v_w("attn1.to_v.weight"):         f32[d, d] optional;
+        weight v_b("attn1.to_v.bias"):           f32[d] optional;
+        weight q_norm("attn1.q_norm.weight"):    f32[d] optional;
+        weight k_norm("attn1.k_norm.weight"):    f32[d] optional;
+        weight gate_w("attn1.to_gate_logits.weight"): f32[d, n_head] optional;
+        weight gate_b("attn1.to_gate_logits.bias"):   f32[n_head] optional;
+        weight o_w("attn1.to_out.0.weight"):     f32[d, d] optional;
+        weight o_b("attn1.to_out.0.bias"):       f32[d] optional;
+        weight ff0_w("ff.net.0.proj.weight"):    f32[d, n_ff] optional;
+        weight ff0_b("ff.net.0.proj.bias"):      f32[n_ff] optional;
+        weight ff2_w("ff.net.2.weight"):         f32[n_ff, d] optional;
+        weight ff2_b("ff.net.2.bias"):           f32[d] optional;
+    }
+
+    layer a_blocks[n_layer]("audio_embeddings_connector.transformer_1d_blocks.{l}.") {
+        weight q_w("attn1.to_q.weight"):         f32[d, d] optional;
+        weight q_b("attn1.to_q.bias"):           f32[d] optional;
+        weight k_w("attn1.to_k.weight"):         f32[d, d] optional;
+        weight k_b("attn1.to_k.bias"):           f32[d] optional;
+        weight v_w("attn1.to_v.weight"):         f32[d, d] optional;
+        weight v_b("attn1.to_v.bias"):           f32[d] optional;
+        weight q_norm("attn1.q_norm.weight"):    f32[d] optional;
+        weight k_norm("attn1.k_norm.weight"):    f32[d] optional;
+        weight gate_w("attn1.to_gate_logits.weight"): f32[d, n_head] optional;
+        weight gate_b("attn1.to_gate_logits.bias"):   f32[n_head] optional;
+        weight o_w("attn1.to_out.0.weight"):     f32[d, d] optional;
+        weight o_b("attn1.to_out.0.bias"):       f32[d] optional;
+        weight ff0_w("ff.net.0.proj.weight"):    f32[d, n_ff] optional;
+        weight ff0_b("ff.net.0.proj.bias"):      f32[n_ff] optional;
+        weight ff2_w("ff.net.2.weight"):         f32[n_ff, d] optional;
+        weight ff2_b("ff.net.2.bias"):           f32[d] optional;
+    }
+}
+
+fn forward(
+    a: Arch,
+    x_in: f32[.., a.d],
+    rope_cos: f32[.., a.rope_dim],
+    rope_sin: f32[.., a.rope_dim]
+) -> f32[.., a.d] {
+    let mut x = x_in;
+
+    if a.is_audio {
+        for l in 0..a.n_layer {
+            let b = a.a_blocks[l];
+            let h = x >> rmsnorm(eps=1e-6);
+            let q = h >> linear(b.q_w, b.q_b) >> rmsnorm(b.q_norm, eps=1e-6)
+                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
+            let k = h >> linear(b.k_w, b.k_b) >> rmsnorm(b.k_norm, eps=1e-6)
+                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
+            let v = h >> linear(b.v_w, b.v_b);
+            let attn = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim);
+            let gated = exists(b.gate_w)
+                ? (attn * ((h >> linear(b.gate_w, b.gate_b) >> sigmoid() >> scale(2.0)) >> repeat(a.head_dim, block=1)))
+                : attn;
+            x = x + (gated >> linear(b.o_w, b.o_b));
+            let hf = x >> rmsnorm(eps=1e-6);
+            let yf = hf >> linear(b.ff0_w, b.ff0_b) >> gelu(tanh=true) >> linear(b.ff2_w, b.ff2_b);
+            x = x + yf;
+        }
+    } else {
+        for l in 0..a.n_layer {
+            let b = a.v_blocks[l];
+            let h = x >> rmsnorm(eps=1e-6);
+            let q = h >> linear(b.q_w, b.q_b) >> rmsnorm(b.q_norm, eps=1e-6)
+                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
+            let k = h >> linear(b.k_w, b.k_b) >> rmsnorm(b.k_norm, eps=1e-6)
+                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
+            let v = h >> linear(b.v_w, b.v_b);
+            let attn = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim);
+            let gated = exists(b.gate_w)
+                ? (attn * ((h >> linear(b.gate_w, b.gate_b) >> sigmoid() >> scale(2.0)) >> repeat(a.head_dim, block=1)))
+                : attn;
+            x = x + (gated >> linear(b.o_w, b.o_b));
+            let hf = x >> rmsnorm(eps=1e-6);
+            let yf = hf >> linear(b.ff0_w, b.ff0_b) >> gelu(tanh=true) >> linear(b.ff2_w, b.ff2_b);
+            x = x + yf;
+        }
+    }
+
+    return x >> rmsnorm(eps=1e-6);
+}

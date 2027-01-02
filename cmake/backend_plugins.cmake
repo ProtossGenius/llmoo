@@ -118,8 +118,6 @@ if(_want_mlx AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/mlx/mlx_backend
     if(_mlx_found)
         add_library(llmoo_backend_mlx SHARED
             "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/mlx/mlx_backend.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/mlx/ltx25_mlx_ops.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/mlx/minimax_h3_mlx_ops.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/plugins/mlx_plugin.cpp"
         )
         _llmoo_configure_plugin_target(llmoo_backend_mlx)
@@ -268,7 +266,6 @@ if(_want_cuda AND NOT APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/
             set(CMAKE_CUDA_STANDARD_REQUIRED ON)
             add_library(llmoo_backend_cuda SHARED
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cuda/cuda_backend.cu"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cuda/ltx25_cuda_ops.cu"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/plugins/cuda_plugin.cu"
             )
             _llmoo_configure_plugin_target(llmoo_backend_cuda)

@@ -290,7 +290,7 @@ public:
             v.name      = t.name.c_str();
             v.data      = t.bytes.empty() ? nullptr : t.bytes.data();
             v.byte_size = t.bytes.size();
-            v.n_dims    = static_cast<int32_t>(std::min<size_t>(t.dims.size(), 4u));
+            v.n_dims    = static_cast<int32_t>(std::min<size_t>(t.dims.size(), 8u));
             for (int i = 0; i < v.n_dims; ++i) v.dims[i] = t.dims[static_cast<size_t>(i)];
             v.dtype = static_cast<int32_t>(t.dtype);
             if (t.mlx_affine.enabled) {

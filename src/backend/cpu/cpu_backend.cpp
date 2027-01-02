@@ -3454,10 +3454,18 @@ public:
         int         window    = 0; // >0 for PagedRing
     };
 
+    struct Grid3D {
+        int t = 0;
+        int h = 0;
+        int w = 0;
+        bool valid() const noexcept { return t > 0 && h > 0 && w > 0; }
+    };
+
     struct ExecCtx {
         int                                                  batch                = 1;
         int                                                  num_batches          = 1; // CFG batching (B >= 1; 1 for LLMs)
         std::vector<int>                                     cross_attn_valid_lens;    // Optional per-batch valid KV len for padded cross-attn
+        std::unordered_map<std::string, Grid3D>              slot_grid_3d;             // Live (T, H, W) per slot for 3D Conv / DepthToSpace / GroupNorm
         int                                                  n_past               = 0;
         bool                                                 is_training          = false;
         bool                                                 can_slice_last_token = false;
@@ -3683,6 +3691,12 @@ public:
         caps.allow_op(OpType::SPATIAL_2D);
         caps.allow_op(OpType::TOPK);
         caps.allow_op(OpType::MOE_DISPATCH);
+        caps.allow_op(OpType::CONV3D);
+        caps.allow_op(OpType::DEPTH_TO_SPACE_3D);
+        caps.allow_op(OpType::CONV_TRANSPOSE_1D);
+        caps.allow_op(OpType::SNAKE_BETA);
+        caps.allow_op(OpType::APPLY_ROPE);
+        caps.allow_op(OpType::ADALN_MODULATE);
         caps.fuse_qkv                 = true;
         caps.fuse_gate_up_swiglu      = true;
         caps.fuse_gate_up_geglu       = true;
@@ -3777,6 +3791,18 @@ public:
             }
             if (j.contains("prefill_fuse_gate_up") && j["prefill_fuse_gate_up"].is_boolean()) {
                 sched_fuse_gate_up_ = j["prefill_fuse_gate_up"].get<bool>();
+            }
+            if (j.contains("loras") && j["loras"].is_array()) {
+                pending_loras_.clear();
+                for (const auto& item : j["loras"]) {
+                    if (!item.is_object()) continue;
+                    io::LoraLoadSpec sp;
+                    sp.path     = item.value("path", std::string());
+                    sp.strength = item.value("strength", 1.0f);
+                    if (!sp.path.empty() && std::fabs(sp.strength) >= 1e-9f) {
+                        pending_loras_.push_back(std::move(sp));
+                    }
+                }
             }
         } catch (...) {
         }
@@ -3901,6 +3927,10 @@ public:
                 // [Cin_g, Kh, Kw, Cout] stored row-major as [Cout, Kh * Kw * Cin_g]
                 t.cols = static_cast<int>(raw_t.dims[0] * raw_t.dims[1] * raw_t.dims[2]);
                 t.rows = static_cast<int>(raw_t.dims[3]);
+            } else if (raw_t.dims.size() == 5) {
+                // [Cin_g, Kw, Kh, Kt, Cout] stored row-major as [Cout, Kt * Kh * Kw * Cin_g]
+                t.cols = static_cast<int>(raw_t.dims[0] * raw_t.dims[1] * raw_t.dims[2] * raw_t.dims[3]);
+                t.rows = static_cast<int>(raw_t.dims[4]);
             } else {
                 std::fprintf(stderr, "[llmoo/cpu] Unsupported tensor rank %zu for '%s'\n",
                              raw_t.dims.size(), raw_t.name.c_str());
@@ -4267,6 +4297,9 @@ public:
             } else if (e.dims.size() == 4) {
                 t.cols = static_cast<int>(e.dims[0] * e.dims[1] * e.dims[2]);
                 t.rows = static_cast<int>(e.dims[3]);
+            } else if (e.dims.size() == 5) {
+                t.cols = static_cast<int>(e.dims[0] * e.dims[1] * e.dims[2] * e.dims[3]);
+                t.rows = static_cast<int>(e.dims[4]);
             } else {
                 qweights_.clear();
                 mmap_file_.reset();
@@ -4302,8 +4335,10 @@ public:
                    ModelConfig&    out_cfg,
                    VocabData&      out_vocab,
                    TensorShapeMap& out_weight_shapes) override {
+        std::vector<io::LoraLoadSpec> active_loras = std::move(pending_loras_);
+        pending_loras_.clear();
 #ifdef LLMOO_CPU_HAS_POSIX_MMAP
-        if (gguf_path &&
+        if (active_loras.empty() && gguf_path &&
             io::detect_model_format_from_path(gguf_path) == io::ModelFileFormat::GGUF &&
             load_gguf_mmap(gguf_path, max_ctx, out_cfg, out_vocab, out_weight_shapes)) {
             return true;
@@ -4311,7 +4346,10 @@ public:
 #endif
         io::ParsedModel parsed;
         std::string err;
-        if (!io::load_model_file(gguf_path ? std::string(gguf_path) : std::string(), max_ctx, parsed, &err)) {
+        const bool ok = active_loras.empty()
+            ? io::load_model_file(gguf_path ? std::string(gguf_path) : std::string(), max_ctx, parsed, &err)
+            : io::load_model_file_with_lora(gguf_path ? std::string(gguf_path) : std::string(), max_ctx, active_loras, parsed, &err);
+        if (!ok) {
             std::fprintf(stderr, "[llmoo/cpu] Failed to load model '%s': %s\n",
                          gguf_path ? gguf_path : "", err.c_str());
             return false;
@@ -5271,6 +5309,8 @@ public:
             case FusedStepKind::FusedLinearResidual: return "FusedLinearResidual";
             case FusedStepKind::FusedElemChain:      return "FusedElemChain";
             case FusedStepKind::FusedMoeRouterTopK:  return "FusedMoeRouterTopK";
+            case FusedStepKind::FusedNormAdaLN:      return "FusedNormAdaLN";
+            case FusedStepKind::FusedGateResidual:   return "FusedGateResidual";
             case FusedStepKind::SingleOp:            return op_type_name(op);
         }
         return "SingleOp";
@@ -5401,6 +5441,17 @@ public:
                     if (oi == slice_op) maybe_slice_last_token_slot(compiled, ctx);
                     ctx.op_idx = static_cast<size_t>(oi);
                     dispatch_op(*this, nd, ctx);
+                    if (nd.op != OpType::CONV3D && nd.op != OpType::CONV2D &&
+                        nd.op != OpType::DEPTH_TO_SPACE_3D && !nd.out.empty() && !nd.in0.empty()) {
+                        auto git = ctx.slot_grid_3d.find(nd.in0);
+                        if (git != ctx.slot_grid_3d.end() && git->second.valid()) {
+                            auto sit = ctx.slots.find(nd.out);
+                            const int gprod = git->second.t * git->second.h * git->second.w;
+                            if (sit != ctx.slots.end() && gprod > 0 && (sit->second.rows % gprod) == 0) {
+                                ctx.slot_grid_3d[nd.out] = git->second;
+                            }
+                        }
+                    }
                     if (nd.op != OpType::LINEAR) ctx.q8_valid = false;
                 }
             }
@@ -5683,10 +5734,19 @@ public:
         ctx.compiled             = &compiled;
 
         int explicit_batch_B = 0;
+        Grid3D init_grid{};
         for (const auto& [sname, vec] : in_slots) {
             if (sname == "__batch_size") {
                 if (!vec.empty()) {
                     explicit_batch_B = std::max(1, static_cast<int>(std::lround(vec[0])));
+                }
+                continue;
+            }
+            if (sname == "__grid_thw") {
+                if (vec.size() >= 3u) {
+                    init_grid.t = std::max(1, static_cast<int>(std::lround(vec[0])));
+                    init_grid.h = std::max(1, static_cast<int>(std::lround(vec[1])));
+                    init_grid.w = std::max(1, static_cast<int>(std::lround(vec[2])));
                 }
                 continue;
             }
@@ -5696,9 +5756,16 @@ public:
                 for (float fv : vec) ctx.cross_attn_valid_lens.push_back(static_cast<int>(std::lround(fv)));
                 continue;
             }
+            const std::string target_name =
+                (!compiled.ir.input_param_names.empty() && sname == compiled.ir.input_param_names[0] &&
+                 in_slots.find("inputs") == in_slots.end())
+                    ? std::string("inputs")
+                    : sname;
             int cols = 0;
-            if (auto it = compiled.slot_feature_dims.find(sname); it != compiled.slot_feature_dims.end() && it->second > 0) {
+            if (auto it = compiled.slot_feature_dims.find(target_name); it != compiled.slot_feature_dims.end() && it->second > 0) {
                 cols = it->second;
+            } else if (auto it2 = compiled.slot_feature_dims.find(sname); it2 != compiled.slot_feature_dims.end() && it2->second > 0) {
+                cols = it2->second;
             }
             int rows = ctx.batch;
             if (cols <= 0) {
@@ -5711,7 +5778,18 @@ public:
             if (tokens.empty() && rows > 0) {
                 ctx.batch = rows;
             }
-            ctx.slots[sname] = Tensor2D{cols, rows, vec};
+            ctx.slots[target_name] = Tensor2D{cols, rows, vec};
+            if (target_name != sname) {
+                ctx.slots[sname] = Tensor2D{cols, rows, vec};
+            }
+        }
+        if (init_grid.valid()) {
+            const int gprod = init_grid.t * init_grid.h * init_grid.w;
+            for (const auto& [sn, st] : ctx.slots) {
+                if (gprod > 0 && st.rows > 0 && (st.rows % gprod) == 0) {
+                    ctx.slot_grid_3d[sn] = init_grid;
+                }
+            }
         }
         if (explicit_batch_B > 0) {
             ctx.num_batches = explicit_batch_B;
@@ -5756,6 +5834,13 @@ public:
                 if (produced.count(nd.in2)) live_out.insert(nd.in2);
             }
             if (produced.count("logits")) live_out.insert("logits");
+            if (op_end == n_ops) {
+                for (const auto& os : compiled.ir.output_slots) {
+                    if (!os.empty() && (produced.count(os) || ctx.slots.count(os))) {
+                        live_out.insert(os);
+                    }
+                }
+            }
             if (live_out.empty() && op_end > op_begin) {
                 const auto& last_nd = compiled.ir.ops[static_cast<size_t>(op_end - 1)];
                 if (!last_nd.out.empty()) live_out.insert(last_nd.out);
@@ -6671,9 +6756,23 @@ public:
                 }
                 case OpType::TRANSPOSE: {
                     Tensor2D dx{x.cols, x.rows, std::vector<float>(x.data.size(), 0.0f)};
-                    for (int r = 0; r < x.rows; ++r) {
-                        for (int c = 0; c < x.cols; ++c) {
-                            dx.data[static_cast<size_t>(r) * x.cols + c] = dy.data[static_cast<size_t>(c) * x.rows + r];
+                    if (node.attr.groups > 1 && x.cols >= node.attr.groups && (x.cols % node.attr.groups) == 0) {
+                        const int g = node.attr.groups;
+                        const int k = x.cols / g;
+                        for (int r = 0; r < x.rows; ++r) {
+                            const float* src = dy.data.data() + static_cast<size_t>(r) * x.cols;
+                            float*       dst = dx.data.data() + static_cast<size_t>(r) * x.cols;
+                            for (int ig = 0; ig < g; ++ig) {
+                                for (int ik = 0; ik < k; ++ik) {
+                                    dst[static_cast<size_t>(ig) * k + ik] = src[static_cast<size_t>(ik) * g + ig];
+                                }
+                            }
+                        }
+                    } else {
+                        for (int r = 0; r < x.rows; ++r) {
+                            for (int c = 0; c < x.cols; ++c) {
+                                dx.data[static_cast<size_t>(r) * x.cols + c] = dy.data[static_cast<size_t>(c) * x.rows + r];
+                            }
                         }
                     }
                     accum_slot_grad(node.in0, dx);
@@ -8564,11 +8663,28 @@ public:
         Tensor2D q{d, x.rows, std::vector<float>(static_cast<size_t>(x.rows) * d)};
         Tensor2D k{d, x.rows, std::vector<float>(static_cast<size_t>(x.rows) * d)};
         Tensor2D v{d, x.rows, std::vector<float>(static_cast<size_t>(x.rows) * d)};
-        for (int r = 0; r < x.rows; ++r) {
-            const float* xr = x.data.data() + static_cast<size_t>(r) * x.cols;
-            std::copy_n(xr,         d, q.data.data() + static_cast<size_t>(r) * d);
-            std::copy_n(xr + d,     d, k.data.data() + static_cast<size_t>(r) * d);
-            std::copy_n(xr + 2 * d, d, v.data.data() + static_cast<size_t>(r) * d);
+        if (node.attr.head_dim > 0 && (d % node.attr.head_dim) == 0) {
+            const int hd = node.attr.head_dim;
+            const int H  = d / hd;
+            for (int r = 0; r < x.rows; ++r) {
+                const float* xr = x.data.data() + static_cast<size_t>(r) * x.cols;
+                float* qr = q.data.data() + static_cast<size_t>(r) * d;
+                float* kr = k.data.data() + static_cast<size_t>(r) * d;
+                float* vr = v.data.data() + static_cast<size_t>(r) * d;
+                for (int h = 0; h < H; ++h) {
+                    const float* xh = xr + static_cast<size_t>(h) * (3 * hd);
+                    std::copy_n(xh,          hd, qr + static_cast<size_t>(h) * hd);
+                    std::copy_n(xh + hd,     hd, kr + static_cast<size_t>(h) * hd);
+                    std::copy_n(xh + 2 * hd, hd, vr + static_cast<size_t>(h) * hd);
+                }
+            }
+        } else {
+            for (int r = 0; r < x.rows; ++r) {
+                const float* xr = x.data.data() + static_cast<size_t>(r) * x.cols;
+                std::copy_n(xr,         d, q.data.data() + static_cast<size_t>(r) * d);
+                std::copy_n(xr + d,     d, k.data.data() + static_cast<size_t>(r) * d);
+                std::copy_n(xr + 2 * d, d, v.data.data() + static_cast<size_t>(r) * d);
+            }
         }
         c.slots[node.out] = std::move(q);
         if (node.extra_outs.size() >= 2) {
@@ -8729,6 +8845,38 @@ public:
     void op_EW_DIV(const OpNode& node, ExecCtx& c)    { run_binary_broadcast(node, c, 3); }
     void op_EW_MINMAX(const OpNode& node, ExecCtx& c) { run_binary_broadcast(node, c, node.attr.is_min ? 5 : 4); }
     void op_SCALE(const OpNode& node, ExecCtx& c) {
+        if (node.in0.empty() && !node.weight.empty()) {
+            std::vector<float> buf;
+            int wt_cols = 0;
+            if (const Tensor2D* wt = find_weight(node.weight)) {
+                buf     = wt->data;
+                wt_cols = wt->cols;
+            } else if (const QuantWeight* qw = find_qweight(node.weight)) {
+                wt_cols = qw->cols;
+                buf.resize(static_cast<size_t>(qw->rows) * static_cast<size_t>(qw->cols));
+                for (int r = 0; r < qw->rows; ++r) {
+                    cpu_quant_detail::dequant_quant_row_f32(
+                        qw->dtype,
+                        qw->data_ptr() + static_cast<size_t>(r) * qw->row_bytes,
+                        qw->mlx_affine,
+                        static_cast<size_t>(r),
+                        buf.data() + static_cast<size_t>(r) * static_cast<size_t>(qw->cols),
+                        qw->cols);
+                }
+            } else {
+                return;
+            }
+            const size_t nel = buf.size();
+            int cols = (node.attr.reshape_dim > 0) ? node.attr.reshape_dim : std::max(1, wt_cols);
+            if (cols <= 0 || (nel % static_cast<size_t>(cols)) != 0) cols = static_cast<int>(nel);
+            const int rows = std::max(1, static_cast<int>(nel / static_cast<size_t>(cols)));
+            const float sc = (node.attr.scale != 0.0f && node.attr.scale != 1.0f) ? node.attr.scale : 1.0f;
+            if (sc != 1.0f) {
+                for (float& v : buf) v *= sc;
+            }
+            c.slots[node.out] = Tensor2D{cols, rows, std::move(buf)};
+            return;
+        }
         const auto& x = c.slots.at(node.in0);
         float s = node.attr.scale;
         if (!node.weight.empty() && weights_.count(node.weight) && !weights_.at(node.weight).data.empty()) {
@@ -8761,9 +8909,78 @@ public:
         }
 #endif
         for (; i < n; ++i) yp[i] = xp[i] * s;
+        if (node.attr.cast_dtype == 2) {
+            for (size_t k = 0; k < n; ++k) {
+                uint32_t u = 0;
+                std::memcpy(&u, &yp[k], sizeof(u));
+                if ((u & 0x7FFFFFFFu) <= 0x7F800000u) {
+                    u += 0x7FFFu + ((u >> 16) & 1u);
+                    u &= 0xFFFF0000u;
+                    std::memcpy(&yp[k], &u, sizeof(u));
+                }
+            }
+        } else if (node.attr.cast_dtype == 1) {
+            for (size_t k = 0; k < n; ++k) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                __fp16 fh = static_cast<__fp16>(yp[k]);
+                yp[k] = static_cast<float>(fh);
+#else
+                uint32_t u = 0;
+                std::memcpy(&u, &yp[k], sizeof(u));
+                const uint32_t sign = (u >> 16) & 0x8000u;
+                const int      exp  = static_cast<int>((u >> 23) & 0xFFu) - 127 + 15;
+                uint32_t       mant = u & 0x007FFFFFu;
+                uint16_t       h    = 0;
+                if (exp <= 0) {
+                    if (exp >= -10) {
+                        const uint32_t sig   = (mant | 0x00800000u);
+                        const int      shift = 14 - exp;
+                        const uint32_t half  = 1u << (shift - 1);
+                        h = static_cast<uint16_t>(sign | ((sig + half + ((sig >> shift) & 1u)) >> shift));
+                    } else {
+                        h = static_cast<uint16_t>(sign);
+                    }
+                } else if (exp >= 31) {
+                    h = static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+                } else {
+                    const uint32_t rounded = mant + 0x00000FFFu + ((mant >> 13) & 1u);
+                    if (rounded & 0x00800000u) {
+                        h = static_cast<uint16_t>(sign | ((exp + 1) << 10));
+                    } else {
+                        h = static_cast<uint16_t>(sign | (exp << 10) | (rounded >> 13));
+                    }
+                }
+                yp[k] = cpu_quant_detail::fp16_to_f32(h);
+#endif
+            }
+        }
     }
     void op_SLICE(const OpNode& node, ExecCtx& c) {
         const auto& x = c.slots.at(node.in0);
+        if (node.attr.axis == 0 || node.attr.axis == -2) {
+            int start = node.attr.slice_offset;
+            int len   = node.attr.slice_len;
+            if (!node.in1.empty() && c.slots.count(node.in1)) {
+                const auto& rng = c.slots.at(node.in1);
+                if (rng.numel() >= 1) start = static_cast<int>(std::lround(rng.cptr()[0]));
+                if (rng.numel() >= 2) len   = static_cast<int>(std::lround(rng.cptr()[1]));
+            }
+            if (start < 0) start = std::max(0, x.rows + start);
+            start = std::clamp(start, 0, x.rows);
+            const bool has_dyn = (!node.in1.empty() && c.slots.count(node.in1));
+            int end = (len > 0 || (has_dyn && len == 0))
+                          ? std::min(x.rows, start + len)
+                          : std::max(start, x.rows + len);
+            const int out_r = std::max(0, end - start);
+            Tensor2D y{x.cols, out_r, std::vector<float>(static_cast<size_t>(out_r) * static_cast<size_t>(x.cols), 0.0f)};
+            if (out_r > 0) {
+                std::memcpy(y.data.data(),
+                            x.cptr() + static_cast<size_t>(start) * static_cast<size_t>(x.cols),
+                            static_cast<size_t>(out_r) * static_cast<size_t>(x.cols) * sizeof(float));
+            }
+            c.slots[node.out] = std::move(y);
+            return;
+        }
         const int off = node.attr.slice_offset;
         const int len = node.attr.slice_len;
         Tensor2D y{len, x.rows, std::vector<float>(static_cast<size_t>(x.rows) * static_cast<size_t>(len), 0.0f)};
@@ -8880,25 +9097,31 @@ public:
         const int pad    = std::max(0, node.attr.padding);
         const int dil    = std::max(1, node.attr.dilation);
         const int groups = std::max(1, node.attr.groups);
+        const int B      = (c.num_batches > 1 && (x.rows % c.num_batches) == 0) ? c.num_batches : 1;
+        const int l_in   = std::max(1, x.rows / B);
         const int eff_k  = (K - 1) * dil + 1;
-        const int l_out  = std::max(1, (x.rows + 2 * pad - eff_k) / stride + 1);
+        const int l_out  = std::max(1, (l_in + 2 * pad - eff_k) / stride + 1);
         const int cin_g  = std::max(1, x.cols / groups);
         const int cout_g = std::max(1, cout_c / groups);
-        Tensor2D y{cout_c, l_out, std::vector<float>(static_cast<size_t>(l_out) * static_cast<size_t>(cout_c), 0.0f)};
-        for (int t = 0; t < l_out; ++t) {
-            for (int oc = 0; oc < cout_c; ++oc) {
-                const int g = std::min(groups - 1, oc / cout_g);
-                float acc = b ? b->data[static_cast<size_t>(oc)] : 0.0f;
-                const float* wrow = w.data.data() + static_cast<size_t>(oc) * static_cast<size_t>(K * cin);
-                for (int ki = 0; ki < K; ++ki) {
-                    const int tin = t * stride - pad + ki * dil;
-                    if (tin < 0 || tin >= x.rows) continue;
-                    const float* xrow = x.data.data() + static_cast<size_t>(tin) * static_cast<size_t>(x.cols) + g * cin_g;
-                    const float* wk   = wrow + static_cast<size_t>(ki) * static_cast<size_t>(cin);
-                    const int c_lim   = std::min(cin, cin_g);
-                    for (int ci = 0; ci < c_lim; ++ci) acc += xrow[ci] * wk[ci];
+        Tensor2D y{cout_c, B * l_out, std::vector<float>(static_cast<size_t>(B * l_out) * static_cast<size_t>(cout_c), 0.0f)};
+        for (int bi = 0; bi < B; ++bi) {
+            const float* xb = x.data.data() + static_cast<size_t>(bi * l_in) * static_cast<size_t>(x.cols);
+            float*       yb = y.data.data() + static_cast<size_t>(bi * l_out) * static_cast<size_t>(cout_c);
+            for (int t = 0; t < l_out; ++t) {
+                for (int oc = 0; oc < cout_c; ++oc) {
+                    const int g = std::min(groups - 1, oc / cout_g);
+                    float acc = b ? b->data[static_cast<size_t>(oc)] : 0.0f;
+                    const float* wrow = w.data.data() + static_cast<size_t>(oc) * static_cast<size_t>(K * cin);
+                    for (int ki = 0; ki < K; ++ki) {
+                        const int tin = t * stride - pad + ki * dil;
+                        if (tin < 0 || tin >= l_in) continue;
+                        const float* xrow = xb + static_cast<size_t>(tin) * static_cast<size_t>(x.cols) + g * cin_g;
+                        const float* wk   = wrow + static_cast<size_t>(ki) * static_cast<size_t>(cin);
+                        const int c_lim   = std::min(cin, cin_g);
+                        for (int ci = 0; ci < c_lim; ++ci) acc += xrow[ci] * wk[ci];
+                    }
+                    yb[static_cast<size_t>(t) * static_cast<size_t>(cout_c) + oc] = acc;
                 }
-                y.data[static_cast<size_t>(t) * static_cast<size_t>(cout_c) + oc] = acc;
             }
         }
         c.slots[node.out] = std::move(y);
@@ -9005,6 +9228,22 @@ public:
 
     void op_TRANSPOSE(const OpNode& node, ExecCtx& c) {
         const auto& x = c.slots.at(node.in0);
+        if (node.attr.groups > 1 && x.cols >= node.attr.groups && (x.cols % node.attr.groups) == 0) {
+            const int g = node.attr.groups;
+            const int k = x.cols / g;
+            Tensor2D y{x.cols, x.rows, std::vector<float>(x.data.size(), 0.0f)};
+            for (int r = 0; r < x.rows; ++r) {
+                const float* src = x.data.data() + static_cast<size_t>(r) * x.cols;
+                float*       dst = y.data.data() + static_cast<size_t>(r) * x.cols;
+                for (int ig = 0; ig < g; ++ig) {
+                    for (int ik = 0; ik < k; ++ik) {
+                        dst[static_cast<size_t>(ik) * g + ig] = src[static_cast<size_t>(ig) * k + ik];
+                    }
+                }
+            }
+            c.slots[node.out] = std::move(y);
+            return;
+        }
         Tensor2D y{x.rows, x.cols, std::vector<float>(x.data.size(), 0.0f)};
         for (int r = 0; r < x.rows; ++r) {
             for (int col = 0; col < x.cols; ++col) {
@@ -9328,6 +9567,14 @@ public:
 
         int H_in = node.attr.in_h;
         int W_in = node.attr.in_w;
+        Grid3D in_g{};
+        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
+            in_g = git->second;
+            if (H_in <= 0 && W_in <= 0) {
+                H_in = in_g.h;
+                W_in = in_g.w;
+            }
+        }
         if (H_in <= 0 && W_in <= 0) {
             H_in = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(x.rows)))));
             W_in = std::max(1, x.rows / H_in);
@@ -9412,6 +9659,9 @@ public:
             }
         }
         c.slots[node.out] = std::move(y);
+        if (in_g.valid()) {
+            c.slot_grid_3d[node.out] = Grid3D{in_g.t, H_out, W_out};
+        }
     }
 
     void op_GROUP_NORM(const OpNode& node, ExecCtx& c) {
@@ -9428,7 +9678,10 @@ public:
         const int cpg = std::max(1, C / G);
 
         int spatial = 1;
-        if (node.attr.in_h > 0 || node.attr.in_w > 0) {
+        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
+            const int sp = git->second.t * git->second.h * git->second.w;
+            if (sp > 0 && (x.rows % sp) == 0) spatial = sp;
+        } else if (node.attr.in_h > 0 || node.attr.in_w > 0) {
             const int H = (node.attr.in_h > 0) ? node.attr.in_h : std::max(1, x.rows / node.attr.in_w);
             const int W = (node.attr.in_w > 0) ? node.attr.in_w : std::max(1, x.rows / node.attr.in_h);
             const int sp = H * W;
@@ -9476,6 +9729,14 @@ public:
         const auto& x = c.slots.at(node.in0);
         int H_in = node.attr.in_h;
         int W_in = node.attr.in_w;
+        Grid3D in_g{};
+        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
+            in_g = git->second;
+            if (H_in <= 0 && W_in <= 0) {
+                H_in = in_g.h;
+                W_in = in_g.w;
+            }
+        }
         if (H_in <= 0 && W_in <= 0) {
             H_in = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(x.rows)))));
             W_in = std::max(1, x.rows / H_in);
@@ -9930,6 +10191,453 @@ public:
         c.slots[node.out] = std::move(out);
     }
 
+    void op_CONV3D(const OpNode& node, ExecCtx& c) {
+        const auto& x     = c.slots.at(node.in0); // [B * T * H * W, C_in]
+        const auto& w     = weights_.at(node.weight);
+        const Tensor2D* b = (!node.bias.empty() && weights_.count(node.bias)) ? &weights_.at(node.bias) : nullptr;
+
+        int T_in = node.attr.in_t;
+        int H_in = node.attr.in_h;
+        int W_in = node.attr.in_w;
+        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
+            if (T_in <= 0) T_in = git->second.t;
+            if (H_in <= 0) H_in = git->second.h;
+            if (W_in <= 0) W_in = git->second.w;
+        }
+        if (T_in <= 0) T_in = 1;
+        if (H_in <= 0 && W_in <= 0) {
+            const int hw = std::max(1, x.rows / T_in);
+            H_in = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw)))));
+            W_in = std::max(1, hw / H_in);
+        } else if (H_in <= 0) {
+            H_in = std::max(1, x.rows / std::max(1, T_in * W_in));
+        } else if (W_in <= 0) {
+            W_in = std::max(1, x.rows / std::max(1, T_in * H_in));
+        }
+        const int B    = std::max(1, x.rows / std::max(1, T_in * H_in * W_in));
+        const int C_in = x.cols;
+        const int groups = std::max(1, node.attr.groups);
+        const int cin_g  = std::max(1, C_in / groups);
+
+        int w_cin = cin_g, KT = node.attr.kernel_t, KH = node.attr.kernel_h, KW = node.attr.kernel_w, C_out = w.rows;
+        if (auto it = weight_shapes_.find(node.weight); it != weight_shapes_.end()) {
+            const auto& d = it->second;
+            if (d.size() == 5u) {
+                w_cin = static_cast<int>(d[0]);
+                if (KW <= 0) KW = static_cast<int>(d[1]);
+                if (KH <= 0) KH = static_cast<int>(d[2]);
+                if (KT <= 0) KT = static_cast<int>(d[3]);
+                C_out = static_cast<int>(d[4]);
+            }
+        }
+        if (KT <= 0) KT = (node.attr.kernel_size > 0) ? node.attr.kernel_size : 1;
+        if (KH <= 0) KH = (node.attr.kernel_size > 0) ? node.attr.kernel_size : 1;
+        if (KW <= 0) KW = (node.attr.kernel_size > 0) ? node.attr.kernel_size : KH;
+
+        const int st = std::max(1, node.attr.stride_t);
+        const int sh = (node.attr.stride_h > 1 || node.attr.stride <= 1) ? std::max(1, node.attr.stride_h) : node.attr.stride;
+        const int sw = (node.attr.stride_w > 1 || node.attr.stride <= 1) ? std::max(1, node.attr.stride_w) : node.attr.stride;
+        const int dil = std::max(1, node.attr.dilation);
+        const int pm  = node.attr.pad_mode;
+
+        int pt_f = node.attr.pad_t, pt_b = node.attr.pad_t;
+        int ph_t = node.attr.pad_h, ph_b = node.attr.pad_h;
+        int pw_l = node.attr.pad_w, pw_r = node.attr.pad_w;
+        if (node.attr.padding > 0 && pt_f == 0 && ph_t == 0 && pw_l == 0) {
+            pt_f = pt_b = ph_t = ph_b = pw_l = pw_r = node.attr.padding;
+        }
+        if (pm == 2) {
+            // causal_reflect_hw: causal zero pad (kT-1, 0) on T; reflect pad (kH/2, kW/2) on H/W
+            pt_f = KT - 1; pt_b = 0;
+            ph_t = ph_b = (KH - 1) / 2;
+            pw_l = pw_r = (KW - 1) / 2;
+        } else if (pm == 3) {
+            // asym_down2_hw: causal zero pad (kT-1, 0) on T; reflect pad (0, 1) right/bottom on H/W
+            pt_f = KT - 1; pt_b = 0;
+            ph_t = 0; ph_b = (sh == 2) ? 1 : 0;
+            pw_l = 0; pw_r = (sw == 2) ? 1 : 0;
+        }
+
+        const int eff_t = (KT - 1) * dil + 1;
+        const int eff_h = (KH - 1) * dil + 1;
+        const int eff_w = (KW - 1) * dil + 1;
+        const int T_out = std::max(1, (T_in + pt_f + pt_b - eff_t) / st + 1);
+        const int H_out = std::max(1, (H_in + ph_t + ph_b - eff_h) / sh + 1);
+        const int W_out = std::max(1, (W_in + pw_l + pw_r - eff_w) / sw + 1);
+        const int cout_g = std::max(1, C_out / groups);
+        const int c_lim  = std::min(w_cin, cin_g);
+
+        auto reflect_idx = [](int idx, int lim) -> int {
+            if (lim <= 1) return 0;
+            if (idx < 0) idx = -idx;
+            if (idx >= lim) idx = 2 * lim - 2 - idx;
+            return std::clamp(idx, 0, lim - 1);
+        };
+
+        Tensor2D y{C_out, B * T_out * H_out * W_out,
+                   std::vector<float>(static_cast<size_t>(B) * T_out * H_out * W_out * C_out, 0.0f)};
+        const int64_t total_vox = static_cast<int64_t>(B) * T_out * H_out * W_out;
+        auto run_vox = [&](int64_t vb, int64_t ve) {
+            for (int64_t v = vb; v < ve; ++v) {
+                int ow = static_cast<int>(v % W_out);
+                int64_t rem = v / W_out;
+                int oh = static_cast<int>(rem % H_out);
+                rem /= H_out;
+                int ot = static_cast<int>(rem % T_out);
+                int nb = static_cast<int>(rem / T_out);
+                float* yrow = y.data.data() + static_cast<size_t>(v) * C_out;
+                const float* xb = x.data.data() + static_cast<size_t>(nb) * T_in * H_in * W_in * C_in;
+                for (int oc = 0; oc < C_out; ++oc) {
+                    const int g = std::min(groups - 1, oc / cout_g);
+                    float acc = b ? b->data[static_cast<size_t>(oc)] : 0.0f;
+                    const float* w_oc = w.data.data() + static_cast<size_t>(oc) * KT * KH * KW * w_cin;
+                    for (int kt = 0; kt < KT; ++kt) {
+                        int it = ot * st - pt_f + kt * dil;
+                        if (pm == 1) {
+                            it = std::clamp(it, 0, T_in - 1);
+                        } else if (it < 0 || it >= T_in) {
+                            continue;
+                        }
+                        for (int kh = 0; kh < KH; ++kh) {
+                            int ih = oh * sh - ph_t + kh * dil;
+                            if (pm == 2 || pm == 3) {
+                                ih = reflect_idx(ih, H_in);
+                            } else if (ih < 0 || ih >= H_in) {
+                                continue;
+                            }
+                            for (int kw = 0; kw < KW; ++kw) {
+                                int iw = ow * sw - pw_l + kw * dil;
+                                if (pm == 2 || pm == 3) {
+                                    iw = reflect_idx(iw, W_in);
+                                } else if (iw < 0 || iw >= W_in) {
+                                    continue;
+                                }
+                                const float* xr = xb + ((static_cast<size_t>(it) * H_in + ih) * W_in + iw) * C_in + g * cin_g;
+                                const float* wk = w_oc + ((static_cast<size_t>(kt) * KH + kh) * KW + kw) * w_cin;
+                                acc += cpu_quant_detail::dot_f32(xr, wk, c_lim);
+                            }
+                        }
+                    }
+                    yrow[oc] = acc;
+                }
+            }
+        };
+        auto& pool = CpuThreadPool::instance();
+        if (pool.num_threads() > 1 && total_vox >= 4 && static_cast<int64_t>(total_vox) * C_out >= 16384) {
+            pool.parallel_for(0, total_vox, std::max<int64_t>(1, total_vox / (pool.num_threads() * 4)), run_vox);
+        } else {
+            run_vox(0, total_vox);
+        }
+        c.slots[node.out]        = std::move(y);
+        c.slot_grid_3d[node.out] = Grid3D{T_out, H_out, W_out};
+    }
+
+    void op_DEPTH_TO_SPACE_3D(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0);
+        int T = node.attr.in_t, H = node.attr.in_h, W = node.attr.in_w;
+        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
+            if (T <= 0) T = git->second.t;
+            if (H <= 0) H = git->second.h;
+            if (W <= 0) W = git->second.w;
+        } else if (auto git2 = c.slot_grid_3d.find("inputs");
+                   git2 != c.slot_grid_3d.end() && git2->second.valid() &&
+                   git2->second.t * git2->second.h * git2->second.w == x.rows) {
+            if (T <= 0) T = git2->second.t;
+            if (H <= 0) H = git2->second.h;
+            if (W <= 0) W = git2->second.w;
+        }
+        if (T <= 0) T = 1;
+        if (H <= 0 && W <= 0) {
+            const int hw = std::max(1, x.rows / T);
+            H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw)))));
+            W = std::max(1, hw / H);
+        } else if (H <= 0) {
+            H = std::max(1, x.rows / std::max(1, T * W));
+        } else if (W <= 0) {
+            W = std::max(1, x.rows / std::max(1, T * H));
+        }
+        const int B     = std::max(1, x.rows / std::max(1, T * H * W));
+        const int pt    = std::max(1, node.attr.up_t);
+        const int ph    = std::max(1, node.attr.up_h);
+        const int pw    = std::max(1, node.attr.up_w);
+        const int drop  = std::max(0, node.attr.drop_t);
+        const int mode  = node.attr.spatial_mode; // 0=(C,pt,ph,pw), 1=(C,pt,pw,ph), 2=(pt,ph,pw,C)
+        const int C_in  = x.cols;
+        const int C_out = std::max(1, C_in / (pt * ph * pw));
+        const int T_full = T * pt;
+        const int T_out  = std::max(1, T_full - drop);
+        const int H_out  = H * ph;
+        const int W_out  = W * pw;
+
+        Tensor2D y{C_out, B * T_out * H_out * W_out,
+                   std::vector<float>(static_cast<size_t>(B) * T_out * H_out * W_out * C_out, 0.0f)};
+        for (int b = 0; b < B; ++b) {
+            for (int t = 0; t < T; ++t) {
+                for (int h = 0; h < H; ++h) {
+                    for (int w = 0; w < W; ++w) {
+                        const float* src = x.data.data() + (((static_cast<size_t>(b) * T + t) * H + h) * W + w) * C_in;
+                        for (int dt = 0; dt < pt; ++dt) {
+                            const int ot = t * pt + dt - drop;
+                            if (ot < 0 || ot >= T_out) continue;
+                            for (int dh = 0; dh < ph; ++dh) {
+                                const int oh = h * ph + dh;
+                                for (int dw = 0; dw < pw; ++dw) {
+                                    const int ow = w * pw + dw;
+                                    float* dst = y.data.data() + (((static_cast<size_t>(b) * T_out + ot) * H_out + oh) * W_out + ow) * C_out;
+                                    for (int co = 0; co < C_out; ++co) {
+                                        int ci = 0;
+                                        if (mode == 1) {
+                                            ci = (((co * pt + dt) * pw + dw) * ph) + dh;
+                                        } else if (mode == 2) {
+                                            ci = (((dt * ph + dh) * pw + dw) * C_out) + co;
+                                        } else {
+                                            ci = (((co * pt + dt) * ph + dh) * pw) + dw;
+                                        }
+                                        dst[co] = src[ci];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        c.slots[node.out]        = std::move(y);
+        c.slot_grid_3d[node.out] = Grid3D{T_out, H_out, W_out};
+    }
+
+    void op_CONV_TRANSPOSE_1D(const OpNode& node, ExecCtx& c) {
+        const auto& x     = c.slots.at(node.in0); // [B * L_in, C_in]
+        const auto& w     = weights_.at(node.weight); // [C_out, K, C_in]
+        const Tensor2D* b = (!node.bias.empty() && weights_.count(node.bias)) ? &weights_.at(node.bias) : nullptr;
+        int cin = x.cols, K = 1, cout_c = w.rows;
+        if (auto it = weight_shapes_.find(node.weight); it != weight_shapes_.end() && it->second.size() == 3u) {
+            cin    = static_cast<int>(it->second[0]);
+            K      = static_cast<int>(it->second[1]);
+            cout_c = static_cast<int>(it->second[2]);
+        } else if (w.cols > 0 && cin > 0 && (w.cols % cin) == 0) {
+            K = w.cols / cin;
+        }
+        const int stride = std::max(1, node.attr.stride);
+        const int pad    = std::max(0, node.attr.padding);
+        const int dil    = std::max(1, node.attr.dilation);
+        const int groups = std::max(1, node.attr.groups);
+        const int B      = (c.num_batches > 1 && (x.rows % c.num_batches) == 0) ? c.num_batches : 1;
+        const int l_in   = std::max(1, x.rows / B);
+        const int l_out  = std::max(1, (l_in - 1) * stride - 2 * pad + dil * (K - 1) + 1);
+        const int cin_g  = std::max(1, x.cols / groups);
+        const int cout_g = std::max(1, cout_c / groups);
+        const int c_lim  = std::min(cin, cin_g);
+
+        Tensor2D y{cout_c, B * l_out, std::vector<float>(static_cast<size_t>(B * l_out) * static_cast<size_t>(cout_c), 0.0f)};
+        for (int bi = 0; bi < B; ++bi) {
+            const float* xb = x.data.data() + static_cast<size_t>(bi * l_in) * x.cols;
+            float*       yb = y.data.data() + static_cast<size_t>(bi * l_out) * cout_c;
+            if (b) {
+                for (int t = 0; t < l_out; ++t) {
+                    std::copy_n(b->data.data(), cout_c, yb + static_cast<size_t>(t) * cout_c);
+                }
+            }
+            for (int ti = 0; ti < l_in; ++ti) {
+                const float* xr = xb + static_cast<size_t>(ti) * x.cols;
+                for (int ki = 0; ki < K; ++ki) {
+                    const int to = ti * stride - pad + ki * dil;
+                    if (to < 0 || to >= l_out) continue;
+                    float* yr = yb + static_cast<size_t>(to) * cout_c;
+                    for (int oc = 0; oc < cout_c; ++oc) {
+                        const int g = std::min(groups - 1, oc / cout_g);
+                        const float* wk = w.data.data() + (static_cast<size_t>(oc) * K + ki) * cin;
+                        yr[oc] += cpu_quant_detail::dot_f32(xr + g * cin_g, wk, c_lim);
+                    }
+                }
+            }
+        }
+        c.slots[node.out] = std::move(y);
+    }
+
+    void op_SNAKE_BETA(const OpNode& node, ExecCtx& c) {
+        const auto& x     = c.slots.at(node.in0); // [B * L, C]
+        const auto& alpha = weights_.at(node.weight);
+        const auto& beta  = weights_.at(node.bias);
+        const Tensor2D* up_f   = (!node.aux_weight.empty() && weights_.count(node.aux_weight)) ? &weights_.at(node.aux_weight) : nullptr;
+        const Tensor2D* down_f = (!node.aux_weight2.empty() && weights_.count(node.aux_weight2)) ? &weights_.at(node.aux_weight2) : nullptr;
+
+        const int C = x.cols;
+        const int B = (c.num_batches > 1 && (x.rows % c.num_batches) == 0) ? c.num_batches : 1;
+        const int L = std::max(1, x.rows / B);
+        std::vector<float> a_exp(static_cast<size_t>(C)), inv_b(static_cast<size_t>(C));
+        for (int ci = 0; ci < C; ++ci) {
+            a_exp[static_cast<size_t>(ci)] = std::exp(alpha.data[static_cast<size_t>(ci) % alpha.data.size()]);
+            inv_b[static_cast<size_t>(ci)] = 1.0f / (std::exp(beta.data[static_cast<size_t>(ci) % beta.data.size()]) + 1e-9f);
+        }
+
+        Tensor2D y{C, B * L, std::vector<float>(static_cast<size_t>(B * L) * C, 0.0f)};
+        if (!up_f || !down_f || up_f->data.empty() || down_f->data.empty()) {
+            for (int r = 0; r < x.rows; ++r) {
+                const float* xr = x.cptr() + static_cast<size_t>(r) * C;
+                float*       yr = y.data.data() + static_cast<size_t>(r) * C;
+                for (int ci = 0; ci < C; ++ci) {
+                    const float s = std::sin(xr[ci] * a_exp[static_cast<size_t>(ci)]);
+                    yr[ci] = xr[ci] + (s * s) * inv_b[static_cast<size_t>(ci)];
+                }
+            }
+            c.slots[node.out] = std::move(y);
+            return;
+        }
+
+        const int Kf  = static_cast<int>(up_f->data.size()); // 12
+        const int pad = Kf / 2 - 1;                          // 5
+        const int trim = 2 * pad + (Kf / 2) - 1;             // 15
+        const int Lp = L + 2 * pad;
+        const int Lup_raw = (Lp - 1) * 2 + Kf;
+        const int Lup = std::max(1, Lup_raw - 2 * trim);
+        const int Ldn_pad_l = 5, Ldn_pad_r = 6;
+
+        std::vector<float> up_buf(static_cast<size_t>(Lup_raw) * C);
+        std::vector<float> act_buf(static_cast<size_t>(Lup) * C);
+        for (int bi = 0; bi < B; ++bi) {
+            const float* xb = x.cptr() + static_cast<size_t>(bi * L) * C;
+            float*       yb = y.data.data() + static_cast<size_t>(bi * L) * C;
+            std::fill(up_buf.begin(), up_buf.end(), 0.0f);
+            // 1. Replicate pad (5, 5) + depthwise conv_transpose1d(stride=2, *2)
+            for (int ti = 0; ti < Lp; ++ti) {
+                const int src_t = std::clamp(ti - pad, 0, L - 1);
+                const float* xr = xb + static_cast<size_t>(src_t) * C;
+                for (int k = 0; k < Kf; ++k) {
+                    const float fk = 2.0f * up_f->data[static_cast<size_t>(k)];
+                    float* dst = up_buf.data() + static_cast<size_t>(ti * 2 + k) * C;
+                    for (int ci = 0; ci < C; ++ci) dst[ci] += xr[ci] * fk;
+                }
+            }
+            // 2. Trim [15, Lup_raw - 15) + SnakeBeta
+            for (int t = 0; t < Lup; ++t) {
+                const float* ur = up_buf.data() + static_cast<size_t>(t + trim) * C;
+                float*       ar = act_buf.data() + static_cast<size_t>(t) * C;
+                for (int ci = 0; ci < C; ++ci) {
+                    const float s = std::sin(ur[ci] * a_exp[static_cast<size_t>(ci)]);
+                    ar[ci] = ur[ci] + (s * s) * inv_b[static_cast<size_t>(ci)];
+                }
+            }
+            // 3. Replicate pad (5, 6) + depthwise conv1d(stride=2)
+            const int Ldn_tot = Lup + Ldn_pad_l + Ldn_pad_r;
+            const int Lout = std::min(L, std::max(1, (Ldn_tot - Kf) / 2 + 1));
+            for (int t = 0; t < Lout; ++t) {
+                float* yr = yb + static_cast<size_t>(t) * C;
+                std::fill_n(yr, C, 0.0f);
+                for (int k = 0; k < Kf; ++k) {
+                    const int src_t = std::clamp(t * 2 + k - Ldn_pad_l, 0, Lup - 1);
+                    const float fk = down_f->data[static_cast<size_t>(k)];
+                    const float* ar = act_buf.data() + static_cast<size_t>(src_t) * C;
+                    for (int ci = 0; ci < C; ++ci) yr[ci] += ar[ci] * fk;
+                }
+            }
+        }
+        c.slots[node.out] = std::move(y);
+    }
+
+    void op_APPLY_ROPE(const OpNode& node, ExecCtx& c) {
+        const auto& x   = c.slots.at(node.in0); // [B*L, H*D]
+        const auto& cs  = c.slots.at(node.in1); // [L_cs, F]
+        const auto& sn  = c.slots.at(node.in2); // [L_cs, F]
+        const int hd = (node.attr.head_dim > 0) ? node.attr.head_dim
+                     : ((node.attr.n_head > 0) ? std::max(1, x.cols / node.attr.n_head) : x.cols);
+        const int H  = std::max(1, x.cols / std::max(1, hd));
+        const bool per_head = (cs.cols >= H && (cs.cols % H) == 0 && (cs.cols / H) * 2 <= hd &&
+                               (cs.cols * 2 > hd || node.attr.n_head > 1 && cs.cols == H * (hd / 2)));
+        const int half_rot = (node.attr.slice_len > 0)
+                                 ? (node.attr.slice_len / 2)
+                                 : (per_head ? (cs.cols / H) : std::min(hd / 2, cs.cols));
+        const int rot_dim  = half_rot * 2;
+        const bool inter   = node.attr.rope_interleaved;
+        const int L_cs     = std::max(1, cs.rows);
+
+        Tensor2D y = x;
+        for (int r = 0; r < x.rows; ++r) {
+            const int cr = r % L_cs;
+            const float* c_row = cs.cptr() + static_cast<size_t>(cr) * cs.cols;
+            const float* s_row = sn.cptr() + static_cast<size_t>(cr) * sn.cols;
+            const float* x_row = x.cptr() + static_cast<size_t>(r) * x.cols;
+            float*       y_row = y.data.data() + static_cast<size_t>(r) * x.cols;
+            for (int h = 0; h < H; ++h) {
+                const float* ch = per_head ? (c_row + static_cast<size_t>(h) * half_rot) : c_row;
+                const float* sh = per_head ? (s_row + static_cast<size_t>(h) * half_rot) : s_row;
+                const float* xh = x_row + static_cast<size_t>(h) * hd;
+                float*       yh = y_row + static_cast<size_t>(h) * hd;
+                if (inter) {
+                    for (int d = 0; d < half_rot; ++d) {
+                        const float x0 = xh[2 * d], x1 = xh[2 * d + 1];
+                        const float cf = ch[d], sf = sh[d];
+                        yh[2 * d]     = x0 * cf - x1 * sf;
+                        yh[2 * d + 1] = x1 * cf + x0 * sf;
+                    }
+                } else {
+                    for (int d = 0; d < half_rot; ++d) {
+                        const float x0 = xh[d], x1 = xh[d + half_rot];
+                        const float cf = ch[d], sf = sh[d];
+                        yh[d]            = x0 * cf - x1 * sf;
+                        yh[d + half_rot] = x1 * cf + x0 * sf;
+                    }
+                }
+                (void)rot_dim;
+            }
+        }
+        c.slots[node.out] = std::move(y);
+    }
+
+    void op_ADALN_MODULATE(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0); // [L, D]
+        const Tensor2D* mod = (!node.in1.empty() && c.slots.count(node.in1)) ? &c.slots.at(node.in1) : nullptr;
+        const Tensor2D* idx = (!node.in2.empty() && c.slots.count(node.in2)) ? &c.slots.at(node.in2) : nullptr;
+        const Tensor2D* sst = (!node.weight.empty()) ? find_weight(node.weight) : nullptr;
+        const int L = x.rows;
+        const int D = x.cols;
+        const int sc_off = std::max(0, node.attr.mod_scale_off);
+        const int sh_off = node.attr.mod_shift_off; // -2 => gate_scale mode
+        const bool is_gate = (sh_off == -2);
+
+        const float* sst_sc = (sst && static_cast<size_t>((sc_off + 1) * D) <= sst->data.size())
+                                  ? (sst->data.data() + static_cast<size_t>(sc_off) * D)
+                                  : nullptr;
+        const float* sst_sh = (!is_gate && sh_off >= 0 && sst && static_cast<size_t>((sh_off + 1) * D) <= sst->data.size())
+                                  ? (sst->data.data() + static_cast<size_t>(sh_off) * D)
+                                  : nullptr;
+
+        Tensor2D y{D, L, std::vector<float>(static_cast<size_t>(L) * D, 0.0f)};
+        for (int r = 0; r < L; ++r) {
+            int mr = 0;
+            if (mod && mod->rows > 1) {
+                if (idx && idx->rows > 0) {
+                    const int ir = (idx->rows == 1) ? 0 : std::min(r, idx->rows - 1);
+                    mr = std::clamp(static_cast<int>(std::lround(idx->cptr()[static_cast<size_t>(ir) * idx->cols])),
+                                    0, mod->rows - 1);
+                } else {
+                    mr = r % mod->rows;
+                }
+            }
+            const float* mrow = mod ? (mod->cptr() + static_cast<size_t>(mr) * mod->cols) : nullptr;
+            const float* m_sc = (mrow && mod->cols >= (sc_off + 1) * D) ? (mrow + static_cast<size_t>(sc_off) * D)
+                              : ((mrow && mod->cols >= D) ? mrow : nullptr);
+            const float* m_sh = (!is_gate && sh_off >= 0 && mrow && mod->cols >= (sh_off + 1) * D)
+                                    ? (mrow + static_cast<size_t>(sh_off) * D)
+                                    : ((!is_gate && sh_off >= 0 && mrow && mod->cols >= D) ? mrow : nullptr);
+            const float* xr = x.cptr() + static_cast<size_t>(r) * D;
+            float*       yr = y.data.data() + static_cast<size_t>(r) * D;
+            if (is_gate) {
+                for (int d = 0; d < D; ++d) {
+                    const float g = (m_sc ? m_sc[d] : 0.0f) + (sst_sc ? sst_sc[d] : 0.0f);
+                    yr[d] = xr[d] * g;
+                }
+            } else {
+                for (int d = 0; d < D; ++d) {
+                    const float sc = (m_sc ? m_sc[d] : 0.0f) + (sst_sc ? sst_sc[d] : 0.0f);
+                    const float sh = (m_sh ? m_sh[d] : 0.0f) + (sst_sh ? sst_sh[d] : 0.0f);
+                    yr[d] = xr[d] * (1.0f + sc) + sh;
+                }
+            }
+        }
+        c.slots[node.out] = std::move(y);
+    }
+
 private:
     ModelConfig                                         cfg_;
     MmapFile                                            mmap_file_;
@@ -9970,6 +10678,7 @@ private:
     bool                                                profiling_enabled_ = false;
     bool                                                sched_fuse_qkv_    = true;
     bool                                                sched_fuse_gate_up_ = true;
+    std::vector<io::LoraLoadSpec>                       pending_loras_;
     std::vector<CpuTelemetryRecord>                     telemetry_records_;
     std::unordered_map<std::string, Tensor2D>           persistent_slots_;
     std::vector<std::vector<float>>                     phys_arena_;

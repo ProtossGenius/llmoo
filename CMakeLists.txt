@@ -75,7 +75,11 @@ target_include_directories(llmoo_oom
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 target_compile_features(llmoo_oom PUBLIC cxx_std_20)
-target_link_libraries(llmoo_oom PUBLIC nlohmann_json::nlohmann_json)
+target_link_libraries(llmoo_oom PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
+if(APPLE AND NOT EMSCRIPTEN)
+    target_compile_definitions(llmoo_oom PRIVATE ACCELERATE_NEW_LAPACK)
+    target_link_libraries(llmoo_oom PRIVATE "-framework Accelerate")
+endif()
 
 # 独立强类型 .oom 语言服务器（不依赖任何计算后端，支持 macOS/Linux 跨平台编译发布）
 add_executable(oom-lsp tools/oom_lsp/oom_lsp.cpp)

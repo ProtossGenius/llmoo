@@ -1,0 +1,81 @@
+#!/usr/bin/env llmoo
+
+@arch("minimax_h3_vae_dec")
+
+fn arch(cfg: Config) -> Arch {
+    let lat_ch   = cfg.int("lat_ch", 24);
+    let n_layer  = cfg.int("n_layer", 36);
+    let n_head   = cfg.int("n_head", 32);
+    let head_dim = cfg.int("head_dim", 64);
+    let n_embd   = n_head * head_dim;
+    let n_ff     = cfg.int("n_ff", 8192);
+
+    weight post_quant_w("post_quant_conv.weight"): f32[lat_ch, 1, 1, 1, lat_ch];
+    weight post_quant_b("post_quant_conv.bias"):   f32[lat_ch];
+    weight x_emb_w("decoder.x_embedder.weight"):   f32[lat_ch, n_embd];
+    weight x_emb_b("decoder.x_embedder.bias"):     f32[n_embd];
+    weight reg_tok("decoder.register_tokens"):     f32[n_embd, 4, 1];
+    weight mask_tok("decoder.mask_token"):         f32[n_embd, 1, 1];
+
+    layer blocks[n_layer]("decoder.transformer_blocks.{l}.") {
+        weight norm1("norm1.weight"):        f32[n_embd];
+        weight qkv_w("attn.to_qkv.weight"):  f32[n_embd, 3 * n_embd];
+        weight qkv_b("attn.to_qkv.bias"):    f32[3 * n_embd];
+        weight out_w("attn.to_out.weight"):  f32[n_embd, n_embd];
+        weight out_b("attn.to_out.bias"):    f32[n_embd];
+        weight scale1("scale1"):             f32[n_embd];
+        weight norm2("norm2.weight"):        f32[n_embd];
+        weight w1_w("ff.w1.weight"):         f32[n_embd, 2 * n_ff];
+        weight w1_b("ff.w1.bias"):           f32[2 * n_ff];
+        weight w2_w("ff.w2.weight"):         f32[n_ff, n_embd];
+        weight w2_b("ff.w2.bias"):           f32[n_embd];
+        weight scale2("scale2"):             f32[n_embd];
+    }
+
+    weight norm_out_w("decoder.norm_out.weight"): f32[n_embd];
+    weight norm_out_b("decoder.norm_out.bias"):   f32[n_embd];
+    weight proj_out_w("decoder.proj_out.weight"): f32[n_embd, 3072];
+    weight proj_out_b("decoder.proj_out.bias"):   f32[3072];
+}
+
+@optimize(forward)
+fn opt(s: ComputeSchedule) {
+    s.periodic_eval_layers(6);
+}
+
+fn forward(
+    a: Arch,
+    z_tok: f32[.., a.lat_ch],
+    rope_cos: f32[.., 24],
+    rope_sin: f32[.., 24],
+    patch_range: f32[2]
+) -> f32[.., 3] {
+    let h0  = z_tok >> conv3d(a.post_quant_w, a.post_quant_b, padding=0)
+                    >> linear(a.x_emb_w, a.x_emb_b);
+    let reg = weight_tensor(a.reg_tok, reshape_dim=a.n_embd);
+    let z0  = weight_tensor(a.mask_tok, reshape_dim=a.n_embd, scale=0.0);
+    let mut h = h0 >> concat(reg, z0, axis=-2);
+
+    for l in 0..a.n_layer {
+        let b = a.blocks[l];
+        let hn = h >> rmsnorm(b.norm1, eps=1e-5);
+        let (q_raw, k_raw, v) = (hn >> linear(b.qkv_w, b.qkv_b)) >> slice_qkv(head_dim=a.head_dim);
+        let q = q_raw >> rmsnorm(head_dim=a.head_dim, eps=1e-5)
+                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head, rotary=0.75);
+        let k = k_raw >> rmsnorm(head_dim=a.head_dim, eps=1e-5)
+                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head, rotary=0.75);
+        let ao = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim)
+                   >> linear(b.out_w, b.out_b);
+        h = h + ao * b.scale1;
+
+        let h2 = h >> rmsnorm(b.norm2, eps=1e-5);
+        let (gate, up) = (h2 >> linear(b.w1_w, b.w1_b)) >> split(2);
+        let ff = (up >> swiglu(gate)) >> linear(b.w2_w, b.w2_b);
+        h = h + ff * b.scale2;
+    }
+
+    return h >> slice_rows(patch_range)
+             >> layernorm(a.norm_out_w, a.norm_out_b, eps=1e-5)
+             >> linear(a.proj_out_w, a.proj_out_b)
+             >> depth_to_space_3d(up_t=4, up_h=16, up_w=16);
+}

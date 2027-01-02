@@ -3609,6 +3609,12 @@ public:
     void op_GATED_DELTANET(const OpNode& n, EmitCtx&){ if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
     void op_QSA_ATTENTION(const OpNode& n, EmitCtx&) { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
     void op_SPARSE_MOE(const OpNode& n, EmitCtx&)    { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
+    void op_CONV3D(const OpNode& n, EmitCtx&)            { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
+    void op_DEPTH_TO_SPACE_3D(const OpNode& n, EmitCtx&) { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
+    void op_CONV_TRANSPOSE_1D(const OpNode& n, EmitCtx&) { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
+    void op_SNAKE_BETA(const OpNode& n, EmitCtx&)        { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
+    void op_APPLY_ROPE(const OpNode& n, EmitCtx&)        { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
+    void op_ADALN_MODULATE(const OpNode& n, EmitCtx&)    { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
 
 #ifdef LLMOO_HAS_OPTIMIZE_OPS
     // Forward-compatible @optimize MoE ops for seamless Wave-2 merge with `optimize-moe-paged`!
@@ -5200,6 +5206,12 @@ TargetCapabilities TpuBackend::capabilities() const {
     TargetCapabilities caps;
     caps.target_name              = "TPU";
     caps.supported_ops_mask       = all_ops_mask();
+    caps.disallow_op(OpType::CONV3D);
+    caps.disallow_op(OpType::DEPTH_TO_SPACE_3D);
+    caps.disallow_op(OpType::CONV_TRANSPOSE_1D);
+    caps.disallow_op(OpType::SNAKE_BETA);
+    caps.disallow_op(OpType::APPLY_ROPE);
+    caps.disallow_op(OpType::ADALN_MODULATE);
     caps.has_fp16_tensor_core     = true;
     caps.fuse_qkv                 = true;
     caps.fuse_parallel_linear     = true;
@@ -5622,6 +5634,10 @@ bool can_bucket_prefill_ir(const CompiledIR& compiled) {
             case OpType::MEAN_POOL:
             case OpType::CONV1D:
             case OpType::CONV2D:
+            case OpType::CONV3D:
+            case OpType::DEPTH_TO_SPACE_3D:
+            case OpType::CONV_TRANSPOSE_1D:
+            case OpType::SNAKE_BETA:
             case OpType::SPATIAL_2D:
             case OpType::SPATIAL_MERGE:
             case OpType::REDUCE_MEAN:

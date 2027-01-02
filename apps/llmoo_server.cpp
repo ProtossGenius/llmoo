@@ -207,11 +207,37 @@ int main(int argc, char* argv[]) {
 
     llmoo::ServerModelPool pool(cache_ttl, /*start_sweeper=*/true);
     pool.apply_kv_cache_dir(kv_controller.cache_dir());
+    llmoo::DedicatedVideoServerConfig dedicated_video_cfg;
 
     for (size_t idx = 0; idx < model_paths.size(); ++idx) {
         std::string resolved_model_path = model_paths[idx];
         int         resolved_max_ctx    = max_ctx;
         std::string resolved_model_id   = (idx == 0) ? model_name : std::string();
+
+        // Detect LTX-2.5 / MiniMax-H3 dedicated video bundles (avoid loading 42-66 GB DiT into LLM pool)
+        {
+            llmoo::DedicatedVideoServerConfig dv_try;
+            if (llmoo::detect_dedicated_video_bundle(resolved_model_path, dv_try, nullptr)) {
+                if (!resolved_model_id.empty()) dv_try.model_id = resolved_model_id;
+                dv_try.preferred_backend = preferred_backend;
+                std::printf("[llmoo_server] Detected dedicated video model '%s' (engine=%s)\n"
+                            "  DiT  : %s\n"
+                            "  TE   : %s\n"
+                            "  VVAE : %s\n"
+                            "  AVAE : %s\n"
+                            "  UP   : %s\n"
+                            "  LoRA : %s\n",
+                            dv_try.model_id.c_str(), dv_try.engine.c_str(),
+                            dv_try.dit_path.c_str(),
+                            dv_try.text_encoder_path.empty() ? "(none)" : dv_try.text_encoder_path.c_str(),
+                            dv_try.video_vae_path.empty() ? "(none)" : dv_try.video_vae_path.c_str(),
+                            dv_try.audio_vae_path.empty() ? "(none)" : dv_try.audio_vae_path.c_str(),
+                            dv_try.upsampler_path.empty() ? "(none)" : dv_try.upsampler_path.c_str(),
+                            dv_try.lora_path.empty() ? "(none)" : dv_try.lora_path.c_str());
+                dedicated_video_cfg = std::move(dv_try);
+                continue;
+            }
+        }
 
         // Support precompiled .llmooc artifacts directly on `llmoo server -m <artifact.llmooc>`
         if (ends_with(resolved_model_path, ".llmooc") || llmoo::is_aot_artifact_file(resolved_model_path)) {
@@ -288,14 +314,24 @@ int main(int argc, char* argv[]) {
     }
 
     httplib::Server svr;
-    svr.set_read_timeout(600, 0);
-    svr.set_write_timeout(600, 0);
+    svr.set_read_timeout(1200, 0);
+    svr.set_write_timeout(1200, 0);
     svr.set_idle_interval(0, 100000);
     llmoo::ServerPortalOptions portal_opts;
-    portal_opts.models_dir    = models_dir;
-    portal_opts.kv_cache      = &kv_controller;
-    portal_opts.prompt_limits = &prompt_limits;
+    portal_opts.models_dir      = models_dir;
+    portal_opts.kv_cache        = &kv_controller;
+    portal_opts.prompt_limits   = &prompt_limits;
+    portal_opts.dedicated_video = dedicated_video_cfg;
+    bool        dv_ok  = true;
+    std::string dv_err;
+    portal_opts.dedicated_video_ok  = &dv_ok;
+    portal_opts.dedicated_video_err = &dv_err;
     llmoo::register_server_pool_routes(svr, pool, &trace_recorder, &portal_opts);
+    if (dedicated_video_cfg.enabled() && !dv_ok) {
+        std::fprintf(stderr, "[llmoo_server] Failed to initialize dedicated video engine '%s': %s\n",
+                     dedicated_video_cfg.engine.c_str(), dv_err.c_str());
+        return 1;
+    }
 
     int bound_port = port;
     if (port == 0) {
@@ -347,6 +383,10 @@ int main(int argc, char* argv[]) {
                 prompt_limits.default_limit(), model_prompt_overrides.size());
     std::printf("[llmoo_server] ModelsDir: %s\n", models_dir.empty() ? "(none)" : models_dir.c_str());
     std::printf("[llmoo_server] Loaded   : %d model(s)\n", health.loaded_models);
+    if (dedicated_video_cfg.enabled()) {
+        std::printf("[llmoo_server] VideoEng : %s (model_id=%s, /v1/videos/generations, /api/v1/video/state)\n",
+                    dedicated_video_cfg.engine.c_str(), dedicated_video_cfg.model_id.c_str());
+    }
     if (trace_recorder.is_enabled()) {
         std::printf("[llmoo_server] Recording: ON -> %s\n", trace_recorder.output_path().c_str());
     }

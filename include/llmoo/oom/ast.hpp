@@ -53,6 +53,7 @@ struct Expr {
         Call,       // fn(args...) or obj.method(args...)
         Pipe,       // lhs >> rhs_call
         ListLit,    // [a, b, ...]
+        TupleLit,   // (a, b, ...)
     };
 
     Kind                    kind = Kind::IntLit;
@@ -188,13 +189,14 @@ struct ArchFn {
 };
 
 struct ForwardFn {
-    bool                      present = false;
-    SourceSpan                name_span;
-    SourceSpan                span;
-    std::vector<ForwardParam> params;
-    TensorTypeNode            return_type;
-    bool                      has_return_type = false;
-    std::vector<StmtPtr>      body;
+    bool                        present = false;
+    SourceSpan                  name_span;
+    SourceSpan                  span;
+    std::vector<ForwardParam>   params;
+    TensorTypeNode              return_type;
+    std::vector<TensorTypeNode> tuple_return_types;
+    bool                        has_return_type = false;
+    std::vector<StmtPtr>        body;
 };
 
 struct TrainParam {
@@ -238,13 +240,14 @@ struct HelperParam {
 };
 
 struct HelperFn {
-    std::string              name;
-    SourceSpan               name_span;
-    SourceSpan               span;
-    std::vector<HelperParam> params;
-    TensorTypeNode           return_type;
-    bool                     has_return_type = false;
-    std::vector<StmtPtr>     body;
+    std::string                 name;
+    SourceSpan                  name_span;
+    SourceSpan                  span;
+    std::vector<HelperParam>    params;
+    TensorTypeNode              return_type;
+    std::vector<TensorTypeNode> tuple_return_types;
+    bool                        has_return_type = false;
+    std::vector<StmtPtr>        body;
 };
 
 enum class ScheduleKind : uint8_t {

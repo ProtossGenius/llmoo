@@ -1,0 +1,56 @@
+#!/usr/bin/env llmoo
+
+@arch("minimax_h3_refiner")
+
+fn arch(cfg: Config) -> Arch {
+    let text_dim = cfg.int("text_dim", 5120);
+    let n_embd   = cfg.int("n_embd", 5376);
+    let n_layer  = cfg.int("n_refiner_layer", 2);
+    let n_head   = cfg.int("n_head", 56);
+    let head_dim = cfg.int("head_dim", 128);
+    let attn_dim = n_head * head_dim;
+    let n_ff     = cfg.int("n_ff", 14336);
+
+    weight cond_proj("condition_proj.weight"):   f32[text_dim, n_embd];
+    weight cond_proj_b("condition_proj.bias"):   f32[n_embd];
+
+    layer blocks[n_layer]("token_refiner.blocks.{l}.") {
+        weight norm1("norm1.weight"):        f32[n_embd];
+        weight qkv_w("attn.qkv_proj.weight"): f32[n_embd, 3 * attn_dim];
+        weight q_norm("attn.q_norm.weight"): f32[head_dim];
+        weight k_norm("attn.k_norm.weight"): f32[head_dim];
+        weight out_w("attn.out_proj.weight"): f32[attn_dim, n_embd];
+        weight norm2("norm2.weight"):        f32[n_embd];
+        weight fc1_w("mlp.fc1.weight"):      f32[n_embd, 2 * n_ff];
+        weight fc2_w("mlp.fc2.weight"):      f32[n_ff, n_embd];
+    }
+
+    weight final_norm("token_refiner.final_norm.weight"): f32[n_embd];
+}
+
+@optimize(forward)
+fn opt(s: ComputeSchedule) {
+    s.fuse_epilogues(false);
+}
+
+fn forward(a: Arch, cond_raw: f32[.., a.text_dim]) -> f32[.., a.n_embd] {
+    let mut x = cond_raw >> linear(a.cond_proj, a.cond_proj_b);
+
+    for l in 0..a.n_layer {
+        let b = a.blocks[l];
+        let h1 = x >> rmsnorm(b.norm1, eps=1e-5);
+        let (q_raw, k_raw, v) = (h1 >> linear(b.qkv_w)) >> slice_qkv();
+        let q = q_raw >> rmsnorm(b.q_norm, head_dim=a.head_dim, eps=1e-5);
+        let k = k_raw >> rmsnorm(b.k_norm, head_dim=a.head_dim, eps=1e-5);
+        let y_sa = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim)
+                     >> linear(b.out_w);
+        x = x + y_sa;
+
+        let h2 = x >> rmsnorm(b.norm2, eps=1e-5);
+        let (gate, up) = (h2 >> linear(b.fc1_w)) >> split(2);
+        let y_ff = (up >> swiglu(gate)) >> linear(b.fc2_w);
+        x = x + y_ff;
+    }
+
+    return x >> rmsnorm(a.final_norm, eps=1e-5);
+}

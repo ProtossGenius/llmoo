@@ -22,9 +22,10 @@ namespace llmoo {
 
 // 可被选择实现的 step 类别（与 FusedStepKind 的对应关系见 kernel_op_class_for_step）
 enum class KernelOpClass : uint8_t {
-    Linear = 0, // SingleOp LINEAR / FusedLinearResidual
-    GateUp = 1, // FusedGateUpSwiGLU / FusedGateUpGeGLU
-    QKV    = 2, // FusedQKV / FusedParallelLinear
+    Linear    = 0, // SingleOp LINEAR / FusedLinearResidual
+    GateUp    = 1, // FusedGateUpSwiGLU / FusedGateUpGeGLU
+    QKV       = 2, // FusedQKV / FusedParallelLinear
+    Attention = 3, // SingleOp BIDIR_ATTENTION / CROSS_ATTENTION
 };
 
 constexpr uint32_t kernel_op_class_bit(KernelOpClass c) noexcept {
@@ -33,9 +34,10 @@ constexpr uint32_t kernel_op_class_bit(KernelOpClass c) noexcept {
 
 inline const char* kernel_op_class_name(KernelOpClass c) noexcept {
     switch (c) {
-        case KernelOpClass::Linear: return "linear";
-        case KernelOpClass::GateUp: return "gate_up";
-        case KernelOpClass::QKV:    return "qkv";
+        case KernelOpClass::Linear:    return "linear";
+        case KernelOpClass::GateUp:    return "gate_up";
+        case KernelOpClass::QKV:       return "qkv";
+        case KernelOpClass::Attention: return "attention";
     }
     return "linear";
 }

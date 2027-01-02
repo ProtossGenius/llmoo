@@ -762,7 +762,33 @@ struct alignas(16) Spatial2DParams { uint32_t N, H_in, W_in, C, H_out, W_out, KH
 struct alignas(16) ElemChainParams { uint32_t n, cols, pad0, pad1; float c[16]; };
 struct alignas(16) AddInplParams   { uint32_t n, pad0; float alpha; uint32_t pad1; };
 struct alignas(16) SliceParams     { uint32_t rows, in_cols, offset, out_cols; };
-struct alignas(16) SliceQkvParams  { uint32_t rows, d, pad0, pad1; };
+struct alignas(16) SliceQkvParams  { uint32_t rows, d, head_dim, pad1; };
+struct alignas(16) Conv3DParams {
+    uint32_t N, T_in, H_in, W_in;
+    uint32_t C_in, T_out, H_out, W_out;
+    uint32_t C_out, kT, kH, kW;
+    uint32_t st, sh, sw, dil;
+    uint32_t pt, ph, pw, pad_mode;
+    uint32_t groups, w_cin, has_bias, pad0;
+};
+struct alignas(16) DepthToSpace3DParams {
+    uint32_t N, T, H, W;
+    uint32_t C_in, C_out, up_t, up_h;
+    uint32_t up_w, drop_t, mode, T_out;
+};
+struct alignas(16) ConvTranspose1DParams {
+    uint32_t B, L_in, C_in, L_out;
+    uint32_t C_out, K, stride, pad;
+    uint32_t dil, groups, w_cin, has_bias;
+};
+struct alignas(16) SnakeBetaCoreParams { uint32_t total_rows, C, pad0, pad1; };
+struct alignas(16) SnakeUpDown1DParams { uint32_t B, L_in, C, L_out, K, mode, pad_l, trim; };
+struct alignas(16) ApplyRopeParams     { uint32_t S, H, hd, half_rot, cos_cols, per_head, interleaved, cos_rows; };
+struct alignas(16) AdaLnModParams      {
+    uint32_t L, D, mod_rows, mod_cols;
+    uint32_t idx_rows, has_mod, has_idx, has_sst;
+    uint32_t sc_off; int32_t sh_off; uint32_t sst_rows, pad0;
+};
 struct alignas(16) Dim2Params      { uint32_t rows, cols, pad0, pad1; };
 struct alignas(16) Conv1DParams    { uint32_t L_in, C_in, L_out, C_out, K, stride, padding, dilation, groups, w_cin, has_bias, pad0; };
 struct alignas(16) ArgmaxParams    { uint32_t offset, len, pad0, pad1; };
@@ -897,8 +923,16 @@ struct WgpuBackend::Impl {
         BufferHandle buf{};
     };
 
+    struct Grid3D {
+        int t = 0;
+        int h = 0;
+        int w = 0;
+        bool valid() const noexcept { return t > 0 && h > 0 && w > 0; }
+    };
+
     struct ExecCtx {
         int                                            batch             = 1;
+        int                                            num_batches       = 1;
         int                                            n_past            = 0;
         bool                                           is_training       = false;
         BufferHandle                                   tokens_buf{};
@@ -906,6 +940,7 @@ struct WgpuBackend::Impl {
         const CompiledIR*                              compiled          = nullptr;
         size_t                                         op_idx            = 0;
         std::unordered_map<std::string, GpuTensor>     slots;
+        std::unordered_map<std::string, Grid3D>        slot_grid_3d;
         // Phase 3B ragged/paged execution context
         const RaggedBatchEnvelope*                     ragged_env        = nullptr;
         PagedKvPool*                                   paged_pool        = nullptr;
@@ -1626,6 +1661,9 @@ struct WgpuBackend::Impl {
         } else if (td.dims.size() == 4) {
             gw.cols = static_cast<int>(td.dims[0] * td.dims[1] * td.dims[2]);
             gw.rows = static_cast<int>(td.dims[3]);
+        } else if (td.dims.size() == 5) {
+            gw.cols = static_cast<int>(td.dims[0] * td.dims[1] * td.dims[2] * td.dims[3]);
+            gw.rows = static_cast<int>(td.dims[4]);
         } else {
             return false;
         }
@@ -2612,7 +2650,10 @@ struct WgpuBackend::Impl {
         GpuTensor q   = alloc_tensor(d, x.rows);
         GpuTensor k   = alloc_tensor(d, x.rows);
         GpuTensor v   = alloc_tensor(d, x.rows);
-        SliceQkvParams p{static_cast<uint32_t>(x.rows), static_cast<uint32_t>(d), 0u, 0u};
+        const uint32_t hd = (node.attr.head_dim > 0 && (d % node.attr.head_dim) == 0)
+                                ? static_cast<uint32_t>(node.attr.head_dim)
+                                : 0u;
+        SliceQkvParams p{static_cast<uint32_t>(x.rows), static_cast<uint32_t>(d), hd, 0u};
         hal.dispatch(pipe("slice_qkv", wgpu_shaders::kSliceQkv), {x.buf, q.buf, k.buf, v.buf},
                      &p, sizeof(p), grid_1d_256(static_cast<uint32_t>(x.rows * d)));
         c.slots[node.out] = q;
@@ -2647,7 +2688,7 @@ struct WgpuBackend::Impl {
     void op_GELU(const OpNode& node, ExecCtx& c) {
         const auto& x = c.slots.at(node.in0);
         GpuTensor y   = alloc_tensor(x.cols, x.rows);
-        dispatch_unary(x.buf, y.buf, static_cast<uint32_t>(x.numel()), 1u);
+        dispatch_unary(x.buf, y.buf, static_cast<uint32_t>(x.numel()), node.attr.gelu_tanh ? 1u : 20u);
         c.slots[node.out] = y;
     }
 
@@ -2700,8 +2741,21 @@ struct WgpuBackend::Impl {
     void op_EW_MINMAX(const OpNode& node, ExecCtx& c) { run_binary_broadcast(node, c, node.attr.is_min ? 7u : 6u); }
 
     void op_SCALE(const OpNode& node, ExecCtx& c) {
-        const auto& x      = c.slots.at(node.in0);
         const GpuWeight* w = node.weight.empty() ? nullptr : find_weight(node.weight);
+        if (node.in0.empty() || !c.slots.count(node.in0)) {
+            if (!w) return;
+            const int C = (node.attr.reshape_dim > 0) ? node.attr.reshape_dim : std::max(1, w->cols);
+            const int R = std::max(1, static_cast<int>(w->numel) / C);
+            GpuTensor y = alloc_tensor(C, R);
+            if (node.attr.scale != 0.0f && node.attr.scale != 1.0f) {
+                dispatch_unary(w->buf, y.buf, static_cast<uint32_t>(R * C), 11u, node.attr.scale);
+            } else {
+                hal.copy_buffer(w->buf, 0, y.buf, 0, static_cast<size_t>(R) * static_cast<size_t>(C) * sizeof(float));
+            }
+            c.slots[node.out] = y;
+            return;
+        }
+        const auto& x      = c.slots.at(node.in0);
         GpuTensor y        = alloc_tensor(x.cols, x.rows);
         dispatch_unary(x.buf, y.buf, static_cast<uint32_t>(x.numel()), 11u,
                        node.attr.scale, w ? w->buf : BufferHandle{});
@@ -2710,6 +2764,31 @@ struct WgpuBackend::Impl {
 
     void op_SLICE(const OpNode& node, ExecCtx& c) {
         const auto& x = c.slots.at(node.in0);
+        if (node.attr.axis == 0 || node.attr.axis == -2) {
+            int off = node.attr.slice_offset;
+            int len = node.attr.slice_len;
+            if (!node.in1.empty() && c.slots.count(node.in1)) {
+                const auto& r = c.slots.at(node.in1);
+                const size_t rn = std::min<size_t>(2u, r.numel());
+                std::vector<float> rv(rn, 0.0f);
+                if (rn > 0 && hal.read_buffer(r.buf, rv.data(), rn * sizeof(float), 0)) {
+                    off = static_cast<int>(std::lround(rv[0]));
+                    if (rn >= 2) len = static_cast<int>(std::lround(rv[1]));
+                }
+            }
+            if (off < 0) off += x.rows;
+            off = std::clamp(off, 0, x.rows);
+            if (len <= 0) len = x.rows - off;
+            len = std::clamp(len, 0, x.rows - off);
+            GpuTensor y = alloc_tensor(x.cols, std::max(1, len));
+            if (len > 0) {
+                const size_t byte_off = static_cast<size_t>(off) * static_cast<size_t>(x.cols) * sizeof(float);
+                const size_t byte_len = static_cast<size_t>(len) * static_cast<size_t>(x.cols) * sizeof(float);
+                hal.copy_buffer(x.buf, byte_off, y.buf, 0, byte_len);
+            }
+            c.slots[node.out] = y;
+            return;
+        }
         const int off = node.attr.slice_offset;
         const int len = node.attr.slice_len;
         GpuTensor y   = alloc_tensor(len, x.rows);
@@ -3045,6 +3124,14 @@ struct WgpuBackend::Impl {
 
         int H_in = node.attr.in_h;
         int W_in = node.attr.in_w;
+        Grid3D in_g{};
+        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
+            in_g = git->second;
+            if (H_in <= 0 && W_in <= 0) {
+                H_in = in_g.h;
+                W_in = in_g.w;
+            }
+        }
         if (H_in <= 0 && W_in <= 0) {
             H_in = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(x.rows)))));
             W_in = std::max(1, x.rows / H_in);
@@ -3115,6 +3202,7 @@ struct WgpuBackend::Impl {
         hal.dispatch(pipe("conv2d_nhwc", wgpu_shaders::kConv2DNhwc),
                      {x.buf, w->buf, b ? b->buf : hal.dummy_buffer(), y.buf},
                      &p, sizeof(p), grid_1d_256(static_cast<uint32_t>(y.numel())));
+        if (in_g.valid()) c.slot_grid_3d[node.out] = Grid3D{in_g.t, H_out, W_out};
         c.slots[node.out] = y;
     }
 
@@ -3134,6 +3222,9 @@ struct WgpuBackend::Impl {
             const int H = (node.attr.in_h > 0) ? node.attr.in_h : std::max(1, x.rows / node.attr.in_w);
             const int W = (node.attr.in_w > 0) ? node.attr.in_w : std::max(1, x.rows / node.attr.in_h);
             const int sp = H * W;
+            if (sp > 0 && (x.rows % sp) == 0) spatial = sp;
+        } else if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
+            const int sp = git->second.t * git->second.h * git->second.w;
             if (sp > 0 && (x.rows % sp) == 0) spatial = sp;
         }
         const int N = std::max(1, x.rows / spatial);
@@ -3507,6 +3598,241 @@ struct WgpuBackend::Impl {
                      &cp, sizeof(cp), grid_1d_256(static_cast<uint32_t>(T * D)));
 
         c.slots[node.out] = out;
+    }
+
+    void op_CONV3D(const OpNode& node, ExecCtx& c) {
+        const auto& x      = c.slots.at(node.in0);
+        const GpuWeight* w = find_weight(node.weight);
+        if (!w) return;
+        const GpuWeight* b = node.bias.empty() ? nullptr : find_weight(node.bias);
+
+        int T_in = (node.attr.in_t > 0) ? node.attr.in_t : 1;
+        int H_in = node.attr.in_h;
+        int W_in = node.attr.in_w;
+        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
+            T_in = git->second.t;
+            H_in = git->second.h;
+            W_in = git->second.w;
+        }
+        const int hw = std::max(1, x.rows / std::max(1, T_in));
+        if (H_in <= 0 && W_in <= 0) {
+            H_in = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw)))));
+            W_in = std::max(1, hw / H_in);
+        } else if (H_in <= 0) H_in = std::max(1, hw / W_in);
+        else if (W_in <= 0) W_in = std::max(1, hw / H_in);
+        const int N      = std::max(1, x.rows / std::max(1, T_in * H_in * W_in));
+        const int C_in   = x.cols;
+        const int groups = std::max(1, node.attr.groups);
+        int w_cin = std::max(1, C_in / groups);
+        int kT = std::max(1, node.attr.kernel_t), kH = std::max(1, node.attr.kernel_h), kW = std::max(1, node.attr.kernel_w);
+        int C_out = w->rows;
+        if (w->dims.size() == 5) {
+            w_cin = static_cast<int>(w->dims[0]);
+            kW    = static_cast<int>(w->dims[1]);
+            kH    = static_cast<int>(w->dims[2]);
+            kT    = static_cast<int>(w->dims[3]);
+            C_out = static_cast<int>(w->dims[4]);
+        }
+        const int st = std::max(1, node.attr.stride_t);
+        const int sh = std::max(1, node.attr.stride_h);
+        const int sw = std::max(1, node.attr.stride_w);
+        const int dil = std::max(1, node.attr.dilation);
+        const int pmode = node.attr.pad_mode;
+        int pt = std::max(0, node.attr.pad_t);
+        int ph = std::max(0, node.attr.pad_h);
+        int pw = std::max(0, node.attr.pad_w);
+        if (pmode == 2) {
+            if (ph <= 0) ph = ((kH - 1) * dil) / 2;
+            if (pw <= 0) pw = ((kW - 1) * dil) / 2;
+        }
+        const int pad_t_tot = (pmode == 2 || pmode == 3) ? ((kT - 1) * dil) : (2 * pt);
+        const int pad_h_tot = (pmode == 3) ? 1 : (2 * ph);
+        const int pad_w_tot = (pmode == 3) ? 1 : (2 * pw);
+        const int T_out = std::max(1, (T_in + pad_t_tot - ((kT - 1) * dil + 1)) / st + 1);
+        const int H_out = std::max(1, (H_in + pad_h_tot - ((kH - 1) * dil + 1)) / sh + 1);
+        const int W_out = std::max(1, (W_in + pad_w_tot - ((kW - 1) * dil + 1)) / sw + 1);
+
+        GpuTensor y = alloc_tensor(C_out, N * T_out * H_out * W_out);
+        Conv3DParams p{
+            static_cast<uint32_t>(N), static_cast<uint32_t>(T_in), static_cast<uint32_t>(H_in), static_cast<uint32_t>(W_in),
+            static_cast<uint32_t>(C_in), static_cast<uint32_t>(T_out), static_cast<uint32_t>(H_out), static_cast<uint32_t>(W_out),
+            static_cast<uint32_t>(C_out), static_cast<uint32_t>(kT), static_cast<uint32_t>(kH), static_cast<uint32_t>(kW),
+            static_cast<uint32_t>(st), static_cast<uint32_t>(sh), static_cast<uint32_t>(sw), static_cast<uint32_t>(dil),
+            static_cast<uint32_t>(pt), static_cast<uint32_t>(ph), static_cast<uint32_t>(pw), static_cast<uint32_t>(pmode),
+            static_cast<uint32_t>(groups), static_cast<uint32_t>(w_cin), b ? 1u : 0u, 0u
+        };
+        hal.dispatch(pipe("conv3d", wgpu_shaders::kConv3D),
+                     {x.buf, w->buf, b ? b->buf : hal.dummy_buffer(), y.buf},
+                     &p, sizeof(p), grid_1d_256(static_cast<uint32_t>(y.numel())));
+        c.slot_grid_3d[node.out] = Grid3D{T_out, H_out, W_out};
+        c.slots[node.out] = y;
+    }
+
+    void op_DEPTH_TO_SPACE_3D(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0);
+        const int ut = std::max(1, node.attr.up_t);
+        const int uh = std::max(1, node.attr.up_h);
+        const int uw = std::max(1, node.attr.up_w);
+        const int drop_t = std::max(0, node.attr.drop_t);
+        const int mode = node.attr.spatial_mode;
+        int T = (node.attr.in_t > 0) ? node.attr.in_t : 1;
+        int H = node.attr.in_h, W = node.attr.in_w;
+        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
+            T = git->second.t; H = git->second.h; W = git->second.w;
+        }
+        const int hw = std::max(1, x.rows / std::max(1, T));
+        if (H <= 0 && W <= 0) {
+            H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw)))));
+            W = std::max(1, hw / H);
+        } else if (H <= 0) H = std::max(1, hw / W);
+        else if (W <= 0) W = std::max(1, hw / H);
+        const int N = std::max(1, x.rows / std::max(1, T * H * W));
+        const int C_out = std::max(1, x.cols / (ut * uh * uw));
+        const int T_out = std::max(1, T * ut - drop_t);
+        const int H_out = H * uh, W_out = W * uw;
+        GpuTensor y = alloc_tensor(C_out, N * T_out * H_out * W_out);
+        DepthToSpace3DParams p{
+            static_cast<uint32_t>(N), static_cast<uint32_t>(T), static_cast<uint32_t>(H), static_cast<uint32_t>(W),
+            static_cast<uint32_t>(x.cols), static_cast<uint32_t>(C_out), static_cast<uint32_t>(ut), static_cast<uint32_t>(uh),
+            static_cast<uint32_t>(uw), static_cast<uint32_t>(drop_t), static_cast<uint32_t>(mode), static_cast<uint32_t>(T_out)
+        };
+        hal.dispatch(pipe("depth_to_space_3d", wgpu_shaders::kDepthToSpace3D), {x.buf, y.buf},
+                     &p, sizeof(p), grid_1d_256(static_cast<uint32_t>(y.numel())));
+        c.slot_grid_3d[node.out] = Grid3D{T_out, H_out, W_out};
+        c.slots[node.out] = y;
+    }
+
+    void op_CONV_TRANSPOSE_1D(const OpNode& node, ExecCtx& c) {
+        const auto& x      = c.slots.at(node.in0);
+        const GpuWeight* w = find_weight(node.weight);
+        if (!w) return;
+        const GpuWeight* b = node.bias.empty() ? nullptr : find_weight(node.bias);
+        const int B = (c.num_batches > 1 && (x.rows % c.num_batches) == 0) ? c.num_batches : 1;
+        const int L_in = std::max(1, x.rows / B);
+        int w_cin = x.cols, K = 1, C_out = w->rows;
+        if (w->dims.size() == 3) {
+            w_cin = static_cast<int>(w->dims[0]);
+            K     = static_cast<int>(w->dims[1]);
+            C_out = static_cast<int>(w->dims[2]);
+        }
+        const int st = std::max(1, node.attr.stride);
+        const int pad = std::max(0, node.attr.padding);
+        const int dil = std::max(1, node.attr.dilation);
+        const int groups = std::max(1, node.attr.groups);
+        const int L_out = std::max(1, (L_in - 1) * st - 2 * pad + dil * (K - 1) + 1);
+        GpuTensor y = alloc_tensor(C_out, B * L_out);
+        ConvTranspose1DParams p{
+            static_cast<uint32_t>(B), static_cast<uint32_t>(L_in), static_cast<uint32_t>(x.cols), static_cast<uint32_t>(L_out),
+            static_cast<uint32_t>(C_out), static_cast<uint32_t>(K), static_cast<uint32_t>(st), static_cast<uint32_t>(pad),
+            static_cast<uint32_t>(dil), static_cast<uint32_t>(groups), static_cast<uint32_t>(w_cin), b ? 1u : 0u
+        };
+        hal.dispatch(pipe("conv_transpose1d", wgpu_shaders::kConvTranspose1D),
+                     {x.buf, w->buf, b ? b->buf : hal.dummy_buffer(), y.buf},
+                     &p, sizeof(p), grid_1d_256(static_cast<uint32_t>(y.numel())));
+        c.slots[node.out] = y;
+    }
+
+    void op_SNAKE_BETA(const OpNode& node, ExecCtx& c) {
+        const auto& x        = c.slots.at(node.in0);
+        const GpuWeight* aw  = find_weight(node.weight);
+        const GpuWeight* bw  = find_weight(node.bias);
+        if (!aw || !bw) return;
+        const GpuWeight* ufw = node.aux_weight.empty()  ? nullptr : find_weight(node.aux_weight);
+        const GpuWeight* dfw = node.aux_weight2.empty() ? nullptr : find_weight(node.aux_weight2);
+        const int B = (c.num_batches > 1 && (x.rows % c.num_batches) == 0) ? c.num_batches : 1;
+        const int L = std::max(1, x.rows / B);
+        const int C = x.cols;
+        const bool has_aa = (ufw != nullptr && dfw != nullptr);
+
+        GpuTensor cur = x;
+        if (has_aa) {
+            const int ku = static_cast<int>(ufw->numel);
+            const int pad_u = std::max(0, ku / 2 - 1);
+            const int trim  = std::max(0, ku + ku / 4);
+            const int L_up_raw = (L + 2 * pad_u - 1) * 2 + ku;
+            const int L_up = std::max(1, L_up_raw - 2 * trim);
+            GpuTensor up = alloc_tensor(C, B * L_up);
+            SnakeUpDown1DParams up_p{
+                static_cast<uint32_t>(B), static_cast<uint32_t>(L), static_cast<uint32_t>(C), static_cast<uint32_t>(L_up),
+                static_cast<uint32_t>(ku), 0u, static_cast<uint32_t>(pad_u), static_cast<uint32_t>(trim)
+            };
+            hal.dispatch(pipe("snake_up_down_1d", wgpu_shaders::kSnakeUpDown1D),
+                         {x.buf, ufw->buf, up.buf}, &up_p, sizeof(up_p), grid_1d_256(static_cast<uint32_t>(up.numel())));
+            cur = up;
+        }
+        GpuTensor act = alloc_tensor(C, cur.rows);
+        SnakeBetaCoreParams cp{static_cast<uint32_t>(cur.rows), static_cast<uint32_t>(C), 0u, 0u};
+        hal.dispatch(pipe("snake_beta_core", wgpu_shaders::kSnakeBetaCore),
+                     {cur.buf, aw->buf, bw->buf, act.buf}, &cp, sizeof(cp), grid_1d_256(static_cast<uint32_t>(act.numel())));
+        if (has_aa) {
+            const int kd = static_cast<int>(dfw->numel);
+            const int pl = std::max(0, kd / 2 - 1);
+            const int pr = std::max(0, kd / 2);
+            const int L_cur = std::max(1, act.rows / B);
+            const int L_out = std::max(1, (L_cur + pl + pr - kd) / 2 + 1);
+            GpuTensor out = alloc_tensor(C, B * L_out);
+            SnakeUpDown1DParams dn_p{
+                static_cast<uint32_t>(B), static_cast<uint32_t>(L_cur), static_cast<uint32_t>(C), static_cast<uint32_t>(L_out),
+                static_cast<uint32_t>(kd), 1u, static_cast<uint32_t>(pl), 0u
+            };
+            hal.dispatch(pipe("snake_up_down_1d", wgpu_shaders::kSnakeUpDown1D),
+                         {act.buf, dfw->buf, out.buf}, &dn_p, sizeof(dn_p), grid_1d_256(static_cast<uint32_t>(out.numel())));
+            c.slots[node.out] = out;
+        } else {
+            c.slots[node.out] = act;
+        }
+    }
+
+    void op_APPLY_ROPE(const OpNode& node, ExecCtx& c) {
+        const auto& x     = c.slots.at(node.in0);
+        const auto& cos_t = c.slots.at(node.in1);
+        const auto& sin_t = c.slots.at(node.in2);
+        const int S = x.rows, D = x.cols;
+        const int hd = (node.attr.head_dim > 0) ? node.attr.head_dim
+                                                : ((node.attr.n_head > 0) ? std::max(1, D / node.attr.n_head) : D);
+        const int H = std::max(1, D / std::max(1, hd));
+        int half = 0;
+        if (node.attr.rope_rotary > 0.0f && node.attr.rope_rotary < 1.0f) {
+            half = std::max(1, static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary)) / 2);
+        } else if (cos_t.cols <= hd / 2) {
+            half = cos_t.cols;
+        } else if ((cos_t.cols % H) == 0 && (cos_t.cols / H) <= hd / 2) {
+            half = cos_t.cols / H;
+        } else {
+            half = std::max(1, hd / 2);
+        }
+        half = std::min(half, hd / 2);
+        const uint32_t per_head = (cos_t.cols == H * half && H > 1) ? 1u : 0u;
+        GpuTensor y = alloc_tensor(D, S);
+        ApplyRopeParams p{
+            static_cast<uint32_t>(S), static_cast<uint32_t>(H), static_cast<uint32_t>(hd), static_cast<uint32_t>(half),
+            static_cast<uint32_t>(cos_t.cols), per_head, node.attr.rope_interleaved ? 1u : 0u, static_cast<uint32_t>(cos_t.rows)
+        };
+        hal.dispatch(pipe("apply_rope", wgpu_shaders::kApplyRope),
+                     {x.buf, cos_t.buf, sin_t.buf, y.buf}, &p, sizeof(p), grid_1d_256(static_cast<uint32_t>(y.numel())));
+        c.slots[node.out] = y;
+    }
+
+    void op_ADALN_MODULATE(const OpNode& node, ExecCtx& c) {
+        const auto& x      = c.slots.at(node.in0);
+        const GpuTensor* m = (!node.in1.empty() && c.slots.count(node.in1)) ? &c.slots.at(node.in1) : nullptr;
+        const GpuTensor* ix= (!node.in2.empty() && c.slots.count(node.in2)) ? &c.slots.at(node.in2) : nullptr;
+        const GpuWeight* w = node.weight.empty() ? nullptr : find_weight(node.weight);
+        const int sst_rows = (w && x.cols > 0) ? static_cast<int>(w->numel / static_cast<size_t>(x.cols)) : 0;
+        GpuTensor y = alloc_tensor(x.cols, x.rows);
+        AdaLnModParams p{
+            static_cast<uint32_t>(x.rows), static_cast<uint32_t>(x.cols),
+            m ? static_cast<uint32_t>(m->rows) : 0u, m ? static_cast<uint32_t>(m->cols) : 0u,
+            ix ? static_cast<uint32_t>(ix->rows) : 0u, m ? 1u : 0u, ix ? 1u : 0u, w ? 1u : 0u,
+            static_cast<uint32_t>(std::max(0, node.attr.mod_scale_off)),
+            static_cast<int32_t>(node.attr.mod_shift_off),
+            static_cast<uint32_t>(sst_rows), 0u
+        };
+        hal.dispatch(pipe("adaln_modulate", wgpu_shaders::kAdaLnModulate),
+                     {x.buf, m ? m->buf : hal.dummy_buffer(), ix ? ix->buf : hal.dummy_buffer(),
+                      w ? w->buf : hal.dummy_buffer(), y.buf},
+                     &p, sizeof(p), grid_1d_256(static_cast<uint32_t>(y.numel())));
+        c.slots[node.out] = y;
     }
 
     // Dynamic Cached Single-Dispatch WGSL Kernel for FusedStepKind::FusedMoeRouterTopK
@@ -5911,6 +6237,12 @@ TargetCapabilities WgpuBackend::capabilities() const {
     caps.allow_op(OpType::SPATIAL_2D);
     caps.allow_op(OpType::TOPK);
     caps.allow_op(OpType::MOE_DISPATCH);
+    caps.allow_op(OpType::CONV3D);
+    caps.allow_op(OpType::DEPTH_TO_SPACE_3D);
+    caps.allow_op(OpType::CONV_TRANSPOSE_1D);
+    caps.allow_op(OpType::SNAKE_BETA);
+    caps.allow_op(OpType::APPLY_ROPE);
+    caps.allow_op(OpType::ADALN_MODULATE);
     caps.fuse_qkv             = true;
     caps.fuse_parallel_linear = true;
     caps.fuse_gate_up_swiglu  = true;
@@ -6796,6 +7128,99 @@ bool WgpuBackend::train_step(const CompiledIR&           compiled,
     out_metrics.loss     = (valid_cnt > 0) ? (sum_loss / static_cast<double>(valid_cnt)) : 0.0;
     out_metrics.accuracy = (valid_cnt > 0) ? (static_cast<double>(correct) / static_cast<double>(valid_cnt)) : 0.0;
     return true;
+}
+
+bool WgpuBackend::execute_subgraph(const CompiledIR&                                          compiled,
+                                   int                                                        op_begin,
+                                   int                                                        op_end,
+                                   const std::vector<int32_t>&                                tokens,
+                                   int                                                        n_past,
+                                   const std::unordered_map<std::string, std::vector<float>>& in_slots,
+                                   std::unordered_map<std::string, std::vector<float>>&       out_slots) {
+    const int total_ops = static_cast<int>(compiled.ir.ops.size());
+    if (!impl_->hal.is_ready() || op_begin < 0 || op_end > total_ops || op_begin >= op_end) return false;
+    impl_->hal.clear_error();
+
+    Impl::ExecCtx ctx;
+    ctx.n_past   = n_past;
+    ctx.compiled = &compiled;
+    Impl::Grid3D init_grid{};
+    if (auto bit = in_slots.find("__batch_size"); bit != in_slots.end() && !bit->second.empty()) {
+        ctx.num_batches = std::max(1, static_cast<int>(std::lround(bit->second[0])));
+    }
+    if (auto git = in_slots.find("__grid_thw"); git != in_slots.end() && git->second.size() >= 3u) {
+        init_grid.t = std::max(1, static_cast<int>(std::lround(git->second[0])));
+        init_grid.h = std::max(1, static_cast<int>(std::lround(git->second[1])));
+        init_grid.w = std::max(1, static_cast<int>(std::lround(git->second[2])));
+    }
+    if (!tokens.empty()) {
+        const size_t tb = tokens.size() * sizeof(int32_t);
+        impl_->ensure_buf(impl_->d_tokens, tb, "llmoo_sub_tokens");
+        if (!impl_->hal.write_buffer(impl_->d_tokens, tokens.data(), tb, 0)) return false;
+        ctx.tokens_buf = impl_->d_tokens;
+        ctx.n_tokens   = static_cast<int>(tokens.size());
+        ctx.batch      = ctx.n_tokens;
+    }
+
+    const std::string first_param = (!compiled.ir.input_param_names.empty() &&
+                                     compiled.ir.input_param_names[0] != "inputs")
+                                        ? compiled.ir.input_param_names[0]
+                                        : std::string();
+    for (const auto& [sn, vec] : in_slots) {
+        if (sn == "__batch_size" || sn == "__cross_attn_valid_lens" || sn == "__grid_thw" || vec.empty()) continue;
+        std::string mapped = (!first_param.empty() && sn == first_param && !in_slots.count("inputs")) ? "inputs" : sn;
+        int feat = 0;
+        if (auto dit = compiled.slot_feature_dims.find(mapped); dit != compiled.slot_feature_dims.end()) feat = dit->second;
+        else if (auto dit2 = compiled.slot_feature_dims.find(sn); dit2 != compiled.slot_feature_dims.end()) feat = dit2->second;
+        else if (auto idit = compiled.ir.input_slot_dims.find(sn); idit != compiled.ir.input_slot_dims.end()) feat = idit->second;
+        if (feat <= 0) feat = static_cast<int>(vec.size());
+        const int rows = std::max(1, static_cast<int>(vec.size() / static_cast<size_t>(feat)));
+        GpuTensor gt = impl_->alloc_tensor(feat, rows);
+        if (!impl_->hal.write_buffer(gt.buf, vec.data(), vec.size() * sizeof(float), 0)) {
+            impl_->scratch.release_all();
+            return false;
+        }
+        ctx.slots[mapped] = gt;
+        if (mapped != sn) ctx.slots[sn] = gt;
+        if (init_grid.valid() && (rows % (init_grid.t * init_grid.h * init_grid.w)) == 0) {
+            ctx.slot_grid_3d[mapped] = init_grid;
+            if (mapped != sn) ctx.slot_grid_3d[sn] = init_grid;
+        }
+    }
+
+    for (int oi = op_begin; oi < op_end; ++oi) {
+        const auto& nd = compiled.ir.ops[static_cast<size_t>(oi)];
+        ctx.op_idx = static_cast<size_t>(oi);
+        dispatch_op(*impl_, nd, ctx);
+        if (nd.op != OpType::CONV3D && nd.op != OpType::CONV2D && nd.op != OpType::DEPTH_TO_SPACE_3D &&
+            !nd.in0.empty() && !nd.out.empty()) {
+            if (auto git = ctx.slot_grid_3d.find(nd.in0); git != ctx.slot_grid_3d.end() && git->second.valid()) {
+                ctx.slot_grid_3d[nd.out] = git->second;
+            }
+        }
+    }
+
+    std::vector<std::string> wanted;
+    if (!out_slots.empty()) {
+        for (const auto& [k, _] : out_slots) wanted.push_back(k);
+    } else if (op_end == total_ops && !compiled.ir.output_slots.empty()) {
+        wanted = compiled.ir.output_slots;
+    } else if (ctx.slots.count("logits")) {
+        wanted.push_back("logits");
+    } else {
+        wanted.push_back(compiled.ir.ops[static_cast<size_t>(op_end - 1)].out);
+    }
+    bool ok = true;
+    for (const auto& sn : wanted) {
+        auto it = ctx.slots.find(sn);
+        if (it == ctx.slots.end()) continue;
+        const size_t n = it->second.numel();
+        auto& dst = out_slots[sn];
+        dst.resize(n);
+        if (n > 0 && !impl_->hal.read_buffer(it->second.buf, dst.data(), n * sizeof(float), 0)) ok = false;
+    }
+    impl_->scratch.release_all();
+    return ok && !impl_->hal.has_error();
 }
 
 bool WgpuBackend::train_step_tokens(const CompiledIR&           compiled,

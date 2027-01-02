@@ -925,6 +925,8 @@ nlohmann::json ProbedDeviceProfile::to_json() const {
             {"fuse_linear_residual",     target_caps.fuse_linear_residual},
             {"fuse_elem_chain",          target_caps.fuse_elem_chain},
             {"fuse_moe_router_topk",     target_caps.fuse_moe_router_topk},
+            {"fuse_norm_adaln",          target_caps.fuse_norm_adaln},
+            {"fuse_gate_residual",       target_caps.fuse_gate_residual},
             {"allow_mixed_quant_fusion", target_caps.allow_mixed_quant_fusion},
             {"fast_quant_mask",          target_caps.fast_quant_mask},
             {"preferred_kv_dtype",       dtype_name(target_caps.preferred_kv_dtype)},
@@ -977,6 +979,8 @@ ProbedDeviceProfile ProbedDeviceProfile::from_json(const nlohmann::json& j) {
         if (tc.contains("kernel_catalog")) d.target_caps.kernel_catalog = kernel_catalog_from_json(tc.at("kernel_catalog"));
         d.target_caps.fuse_elem_chain          = tc.value("fuse_elem_chain", true);
         d.target_caps.fuse_moe_router_topk     = tc.value("fuse_moe_router_topk", true);
+        d.target_caps.fuse_norm_adaln          = tc.value("fuse_norm_adaln", false);
+        d.target_caps.fuse_gate_residual       = tc.value("fuse_gate_residual", false);
         d.target_caps.allow_mixed_quant_fusion = tc.value("allow_mixed_quant_fusion", false);
         d.target_caps.fast_quant_mask          = tc.value("fast_quant_mask", uint32_t{0});
         d.target_caps.preferred_kv_dtype       = dtype_from_str_fallback(tc.value("preferred_kv_dtype", std::string("F16")));

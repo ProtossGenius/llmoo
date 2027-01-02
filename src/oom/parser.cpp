@@ -765,10 +765,27 @@ private:
             }
             expect(TokenKind::RParen, "Expected ')' after 'fn forward' parameters", "E016");
             if (match(TokenKind::Arrow)) {
-                TensorTypeNode rt;
-                if (parse_tensor_type(rt)) {
-                    mod.forward_fn.return_type     = std::move(rt);
-                    mod.forward_fn.has_return_type = true;
+                if (match(TokenKind::LParen)) {
+                    if (!check(TokenKind::RParen)) {
+                        do {
+                            if (check(TokenKind::RParen)) break;
+                            TensorTypeNode rt;
+                            if (parse_tensor_type(rt)) {
+                                mod.forward_fn.tuple_return_types.push_back(std::move(rt));
+                            }
+                        } while (match(TokenKind::Comma));
+                    }
+                    expect(TokenKind::RParen, "Expected ')' after tuple return type in 'fn forward'", "E016");
+                    if (!mod.forward_fn.tuple_return_types.empty()) {
+                        mod.forward_fn.return_type     = mod.forward_fn.tuple_return_types[0];
+                        mod.forward_fn.has_return_type = true;
+                    }
+                } else {
+                    TensorTypeNode rt;
+                    if (parse_tensor_type(rt)) {
+                        mod.forward_fn.return_type     = std::move(rt);
+                        mod.forward_fn.has_return_type = true;
+                    }
                 }
             } else {
                 error(peek().span,
@@ -930,10 +947,27 @@ private:
         }
         expect(TokenKind::RParen, "Expected ')' after helper function parameters", "E016");
         if (match(TokenKind::Arrow)) {
-            TensorTypeNode rt;
-            if (parse_tensor_type(rt)) {
-                hfn.return_type     = std::move(rt);
-                hfn.has_return_type = true;
+            if (match(TokenKind::LParen)) {
+                if (!check(TokenKind::RParen)) {
+                    do {
+                        if (check(TokenKind::RParen)) break;
+                        TensorTypeNode rt;
+                        if (parse_tensor_type(rt)) {
+                            hfn.tuple_return_types.push_back(std::move(rt));
+                        }
+                    } while (match(TokenKind::Comma));
+                }
+                expect(TokenKind::RParen, "Expected ')' after tuple return type in helper function", "E016");
+                if (!hfn.tuple_return_types.empty()) {
+                    hfn.return_type     = hfn.tuple_return_types[0];
+                    hfn.has_return_type = true;
+                }
+            } else {
+                TensorTypeNode rt;
+                if (parse_tensor_type(rt)) {
+                    hfn.return_type     = std::move(rt);
+                    hfn.has_return_type = true;
+                }
             }
         } else {
             error(peek().span,
@@ -1701,9 +1735,24 @@ private:
             return node;
         }
         if (match(TokenKind::LParen)) {
-            ExprPtr inner = parse_expr();
+            SourceSpan start = t.span;
+            ExprPtr first = parse_expr();
+            if (match(TokenKind::Comma)) {
+                auto tup = std::make_shared<Expr>();
+                tup->kind = Expr::Kind::TupleLit;
+                if (first) tup->elements.push_back(std::move(first));
+                if (!check(TokenKind::RParen)) {
+                    do {
+                        if (check(TokenKind::RParen)) break;
+                        tup->elements.push_back(parse_expr());
+                    } while (match(TokenKind::Comma));
+                }
+                Token rp = expect(TokenKind::RParen, "Expected ')' after tuple expression", "E010");
+                tup->span = merge_span(start, rp.span);
+                return tup;
+            }
             expect(TokenKind::RParen, "Expected ')' after parenthesized expression", "E010");
-            return inner;
+            return first;
         }
         if (match(TokenKind::LBracket)) {
             auto node = std::make_shared<Expr>();
