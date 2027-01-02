@@ -2743,6 +2743,15 @@ private:
         if (fn == "int" && !call->args.empty()) {
             return RtVal::make_int(eval_expr(call->args[0].value, err).as_int());
         }
+        if (fn == "grid_t" || fn == "grid_h" || fn == "grid_w" || fn == "grid_b") {
+            int64_t scale = 1;
+            if (!call->args.empty()) {
+                scale = std::max<int64_t>(1, eval_expr(call->args[0].value, err).as_int());
+                if (!err.empty()) return {};
+            }
+            const int64_t base = (fn == "grid_t") ? -1000 : ((fn == "grid_h") ? -2000 : ((fn == "grid_w") ? -3000 : -4000));
+            return RtVal::make_int(base - scale);
+        }
         if (fn == "weight_tensor" && !call->args.empty()) {
             RtVal wv = eval_expr(call->args[0].value, err);
             if (!err.empty()) return {};
@@ -3338,6 +3347,8 @@ private:
         if (op == "reshape" || op == "repeat") {
             bool h0 = false, ha = false, hb = false;
             RtVal v0 = (op == "reshape") ? eval_named(0, "dim", h0) : eval_named(0, "times", h0);
+            if (!h0 && op == "reshape") v0 = eval_named(0, "dims", h0);
+            if (!h0 && op == "reshape") v0 = eval_named(0, "shape", h0);
             if (!h0 && op == "repeat") v0 = eval_named(0, "repeats", h0);
             RtVal av = eval_named(1, "axis", ha);
             RtVal bv = eval_kw("block", hb);
@@ -3346,8 +3357,15 @@ private:
             Slot out = builder_.temp_var();
             OpNode n{OpType::REPEAT, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
             if (op == "reshape") {
-                n.attr.repeats     = 0;
-                n.attr.reshape_dim = static_cast<int>(v0.as_int());
+                n.attr.repeats = 0;
+                if (v0.kind == RtVal::Kind::IntList) {
+                    const int rk = static_cast<int>(std::min<size_t>(v0.ilist.size(), 8u));
+                    n.attr.nd_rank = rk;
+                    for (int ri = 0; ri < rk; ++ri) n.attr.nd_dims[ri] = static_cast<int32_t>(v0.ilist[static_cast<size_t>(ri)]);
+                    if (rk > 0 && n.attr.nd_dims[rk - 1] > 0) n.attr.reshape_dim = n.attr.nd_dims[rk - 1];
+                } else {
+                    n.attr.reshape_dim = static_cast<int>(v0.as_int());
+                }
             } else {
                 n.attr.repeats = std::max(1, static_cast<int>(v0.as_int()));
                 if (ha) n.attr.axis = static_cast<int>(av.as_int());
@@ -3360,6 +3378,83 @@ private:
             err = "Operator '" + op + "' requires LLMOO_HAS_EXTENDED_OPS";
             return {};
 #endif
+        }
+
+        if (op == "permute") {
+            bool h0 = false;
+            RtVal av = eval_named(0, "axes", h0);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::TRANSPOSE, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            if (av.kind == RtVal::Kind::IntList) {
+                const int rk = static_cast<int>(std::min<size_t>(av.ilist.size(), 8u));
+                n.attr.nd_rank = rk;
+                for (int ri = 0; ri < rk; ++ri) n.attr.nd_dims[ri] = static_cast<int32_t>(av.ilist[static_cast<size_t>(ri)]);
+            }
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "pad") {
+            bool h0 = false, h1 = false, ht = false, hh = false, hw = false, hp = false, hm = false, hv = false;
+            RtVal v0  = eval_named(0, "left", h0);
+            RtVal v1  = eval_named(1, "right", h1);
+            RtVal tv  = eval_kw("t", ht);
+            RtVal hv2 = eval_kw("h", hh);
+            RtVal wv  = eval_kw("w", hw);
+            RtVal pv  = eval_kw("pairs", hp);
+            RtVal mv  = eval_kw("mode", hm);
+            RtVal val = eval_kw("value", hv);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::PAD, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            if (ht || hh || hw) {
+                n.attr.pad_rank = 3;
+                auto fill_pair = [&](const RtVal& lv, int off) {
+                    if (lv.kind == RtVal::Kind::IntList && lv.ilist.size() >= 2u) {
+                        n.attr.pad_pairs[off]     = static_cast<int32_t>(lv.ilist[0]);
+                        n.attr.pad_pairs[off + 1] = static_cast<int32_t>(lv.ilist[1]);
+                    } else if (lv.kind == RtVal::Kind::Int) {
+                        n.attr.pad_pairs[off] = n.attr.pad_pairs[off + 1] = static_cast<int32_t>(lv.as_int());
+                    }
+                };
+                if (ht) fill_pair(tv, 0);
+                if (hh) fill_pair(hv2, 2);
+                if (hw) fill_pair(wv, 4);
+            } else if (hp && pv.kind == RtVal::Kind::IntList) {
+                const int cnt = static_cast<int>(std::min<size_t>(pv.ilist.size(), 8u));
+                n.attr.pad_rank = cnt / 2;
+                for (int pi = 0; pi < cnt; ++pi) n.attr.pad_pairs[pi] = static_cast<int32_t>(pv.ilist[static_cast<size_t>(pi)]);
+            } else {
+                n.attr.pad_rank     = 1;
+                n.attr.pad_pairs[0] = h0 ? static_cast<int32_t>(v0.as_int()) : 0;
+                n.attr.pad_pairs[1] = h1 ? static_cast<int32_t>(v1.as_int()) : n.attr.pad_pairs[0];
+            }
+            if (hm) {
+                if (mv.kind == RtVal::Kind::String) {
+                    if (mv.s_val == "replicate")    n.attr.pad_mode = 1;
+                    else if (mv.s_val == "reflect") n.attr.pad_mode = 2;
+                    else                            n.attr.pad_mode = 0;
+                } else {
+                    n.attr.pad_mode = static_cast<int>(mv.as_int());
+                }
+            }
+            if (hv) n.attr.scalar = static_cast<float>(val.as_double());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "gather") {
+            bool hi = false, ha = false;
+            RtVal iv = eval_named(0, "indices", hi);
+            if (!hi) iv = eval_named(0, "idx", hi);
+            RtVal av = eval_named(1, "axis", ha);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::GATHER, -1, lhs.s_val, iv.s_val, "", out.name, "", "", "", {}};
+            n.attr.axis = ha ? static_cast<int>(av.as_int()) : -2;
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
         }
 
         if (op == "where_cond") {
@@ -3380,14 +3475,8 @@ private:
 #endif
         }
 
-        auto parse_pad_mode = [](const RtVal& v) -> int {
-            if (v.kind == RtVal::Kind::String) {
-                if (v.s_val == "replicate_t")       return 1;
-                if (v.s_val == "causal_reflect_hw") return 2;
-                if (v.s_val == "asym_down2_hw")     return 3;
-                return 0;
-            }
-            return static_cast<int>(v.as_int());
+        auto parse_pad_mode = [](const RtVal&) -> int {
+            return 0; // Explicit padding uses pad(...) before conv2d/conv3d
         };
 
         if (op == "conv2d") {
@@ -3493,39 +3582,6 @@ private:
             return RtVal::make_slot(out.name);
         }
 
-        if (op == "depth_to_space_3d") {
-            bool hut = false, huh = false, huw = false, hdt = false, hm = false, hit = false, hih = false, hiw = false;
-            RtVal utv = eval_kw("up_t", hut);
-            RtVal uhv = eval_kw("up_h", huh);
-            RtVal uwv = eval_kw("up_w", huw);
-            RtVal dtv = eval_kw("drop_t", hdt);
-            RtVal mv  = eval_kw("mode", hm);
-            RtVal itv = eval_kw("in_t", hit);
-            RtVal ihv = eval_kw("in_h", hih);
-            RtVal iwv = eval_kw("in_w", hiw);
-            if (!err.empty()) return {};
-            Slot out = builder_.temp_var();
-            OpNode n{OpType::DEPTH_TO_SPACE_3D, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
-            if (hut) n.attr.up_t   = std::max(1, static_cast<int>(utv.as_int()));
-            if (huh) n.attr.up_h   = std::max(1, static_cast<int>(uhv.as_int()));
-            if (huw) n.attr.up_w   = std::max(1, static_cast<int>(uwv.as_int()));
-            if (hdt) n.attr.drop_t = std::max(0, static_cast<int>(dtv.as_int()));
-            if (hm) {
-                if (mv.kind == RtVal::Kind::String) {
-                    if (mv.s_val == "ltx_unpatchify")     n.attr.spatial_mode = 1;
-                    else if (mv.s_val == "spatial_first") n.attr.spatial_mode = 2;
-                    else                                  n.attr.spatial_mode = 0;
-                } else {
-                    n.attr.spatial_mode = static_cast<int>(mv.as_int());
-                }
-            }
-            if (hit) n.attr.in_t = static_cast<int>(itv.as_int());
-            if (hih) n.attr.in_h = static_cast<int>(ihv.as_int());
-            if (hiw) n.attr.in_w = static_cast<int>(iwv.as_int());
-            builder_.emit(std::move(n));
-            return RtVal::make_slot(out.name);
-        }
-
         if (op == "conv_transpose1d") {
             bool hw = false, hb = false, hs = false, hp = false, hd = false, hg = false;
             RtVal wv = eval_named(0, "weight", hw);
@@ -3536,70 +3592,14 @@ private:
             RtVal gv = eval_kw("groups", hg);
             if (!err.empty()) return {};
             Slot out = builder_.temp_var();
-            OpNode n{OpType::CONV_TRANSPOSE_1D, -1, lhs.s_val, "", "", out.name,
-                     resolve_weight_for_op(wv, false),
+            const bool dyn_w = (wv.kind == RtVal::Kind::Slot);
+            OpNode n{OpType::CONV_TRANSPOSE_1D, -1, lhs.s_val, dyn_w ? wv.s_val : "", "", out.name,
+                     dyn_w ? "" : resolve_weight_for_op(wv, false),
                      hb ? resolve_weight_for_op(bv, true) : "", "", {}};
             if (hs) n.attr.stride   = std::max(1, static_cast<int>(sv.as_int()));
             if (hp) n.attr.padding  = std::max(0, static_cast<int>(pv.as_int()));
             if (hd) n.attr.dilation = std::max(1, static_cast<int>(dv.as_int()));
             if (hg) n.attr.groups   = std::max(1, static_cast<int>(gv.as_int()));
-            builder_.emit(std::move(n));
-            return RtVal::make_slot(out.name);
-        }
-
-        if (op == "snake_beta") {
-            bool ha = false, hb = false, hu = false, hd = false;
-            RtVal av = eval_named(0, "alpha", ha);
-            RtVal bv = eval_named(1, "beta", hb);
-            RtVal uv = eval_named(2, "up_filter", hu);
-            RtVal dv = eval_named(3, "down_filter", hd);
-            if (!err.empty()) return {};
-            Slot out = builder_.temp_var();
-            OpNode n{OpType::SNAKE_BETA, -1, lhs.s_val, "", "", out.name,
-                     resolve_weight_for_op(av, false),
-                     resolve_weight_for_op(bv, false), "", {}};
-            if (hu) n.aux_weight  = resolve_weight_for_op(uv, true);
-            if (hd) n.aux_weight2 = resolve_weight_for_op(dv, true);
-            builder_.emit(std::move(n));
-            return RtVal::make_slot(out.name);
-        }
-
-        if (op == "apply_rope") {
-            bool hc = false, hs = false, hhd = false, hnh = false, hrf = false, hil = false;
-            RtVal cv  = eval_named(0, "cos", hc);
-            RtVal sv  = eval_named(1, "sin", hs);
-            RtVal hdv = eval_kw("head_dim", hhd);
-            RtVal nhv = eval_kw("n_head", hnh);
-            RtVal rfv = eval_kw("rotary", hrf);
-            if (!hrf) rfv = eval_kw("rotary_factor", hrf);
-            RtVal ilv = eval_kw("interleaved", hil);
-            if (!err.empty()) return {};
-            Slot out = builder_.temp_var();
-            OpNode n{OpType::APPLY_ROPE, -1, lhs.s_val, cv.s_val, sv.s_val, out.name, "", "", "", {}};
-            if (hhd) n.attr.head_dim         = static_cast<int>(hdv.as_int());
-            if (hnh) n.attr.n_head           = static_cast<int>(nhv.as_int());
-            if (hrf) n.attr.rope_rotary      = static_cast<float>(rfv.as_double());
-            if (hil) n.attr.rope_interleaved = ilv.b_val;
-            builder_.emit(std::move(n));
-            return RtVal::make_slot(out.name);
-        }
-
-        if (op == "adaln_modulate" || op == "gate_scale") {
-            bool hm = false, ht = false, hsc = false, hsh = false, hix = false;
-            RtVal mv  = eval_named(0, "mod", hm);
-            RtVal tv  = eval_kw("table", ht);
-            RtVal ixv = eval_kw("idx", hix);
-            RtVal scv = (op == "gate_scale") ? eval_kw("gate_off", hsc) : eval_kw("scale_off", hsc);
-            RtVal shv = (op == "gate_scale") ? RtVal{} : eval_kw("shift_off", hsh);
-            if (!err.empty()) return {};
-            Slot out = builder_.temp_var();
-            OpNode n{OpType::ADALN_MODULATE, -1, lhs.s_val,
-                     (hm && mv.kind == RtVal::Kind::Slot) ? mv.s_val : "",
-                     (hix && ixv.kind == RtVal::Kind::Slot) ? ixv.s_val : "",
-                     out.name,
-                     ht ? resolve_weight_for_op(tv, true) : "", "", "", {}};
-            n.attr.mod_scale_off = hsc ? static_cast<int>(scv.as_int()) : 0;
-            n.attr.mod_shift_off = (op == "gate_scale") ? -2 : (hsh ? static_cast<int>(shv.as_int()) : 1);
             builder_.emit(std::move(n));
             return RtVal::make_slot(out.name);
         }
@@ -3699,17 +3699,6 @@ private:
             return RtVal::make_slot(out.name);
         }
 
-        if (op == "logit_softcap") {
-            bool has_c = false;
-            RtVal cv = eval_named(0, "cap", has_c);
-            if (!err.empty()) return {};
-            Slot out = builder_.temp_var();
-            OpNode n{OpType::LOGIT_SOFTCAP, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
-            n.attr.softcap = static_cast<float>(cv.as_double());
-            builder_.emit(std::move(n));
-            return RtVal::make_slot(out.name);
-        }
-
         if (op == "slice_rows") {
             bool h0 = false, h1 = false;
             RtVal v0 = eval_named(0, "offset", h0);
@@ -3729,14 +3718,16 @@ private:
         }
 
         if (op == "slice") {
-            bool has_o = false, has_l = false;
+            bool has_o = false, has_l = false, has_a = false;
             RtVal ov = eval_named(0, "offset", has_o);
             RtVal lv = eval_named(1, "len", has_l);
+            RtVal av = eval_named(2, "axis", has_a);
             if (!err.empty()) return {};
             Slot out = builder_.temp_var();
             OpNode n{OpType::SLICE, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
             n.attr.slice_offset = static_cast<int>(ov.as_int());
             n.attr.slice_len    = static_cast<int>(lv.as_int());
+            if (has_a) n.attr.axis = static_cast<int>(av.as_int());
             builder_.emit(std::move(n));
             return RtVal::make_slot(out.name);
         }
@@ -3789,12 +3780,6 @@ private:
             return tup;
         }
 
-        if (op == "spatial_merge") {
-            Slot out = builder_.temp_var();
-            builder_.emit({OpType::SPATIAL_MERGE, -1, lhs.s_val, "", "", out.name, "", "", "", {}});
-            return RtVal::make_slot(out.name);
-        }
-
         if (op == "conv1d") {
             bool hw = false, hb = false, hs = false, hp = false, hd = false, hg = false;
             RtVal wv = eval_named(0, "weight", hw);
@@ -3805,8 +3790,9 @@ private:
             RtVal gv = eval_named(-1, "groups", hg);
             if (!err.empty()) return {};
             Slot out = builder_.temp_var();
-            OpNode n{OpType::CONV1D, -1, lhs.s_val, "", "", out.name,
-                     resolve_weight_for_op(wv, false),
+            const bool dyn_w = (wv.kind == RtVal::Kind::Slot);
+            OpNode n{OpType::CONV1D, -1, lhs.s_val, dyn_w ? wv.s_val : "", "", out.name,
+                     dyn_w ? "" : resolve_weight_for_op(wv, false),
                      hb ? resolve_weight_for_op(bv, true) : "", "", {}};
             if (hs) n.attr.stride   = std::max(1, static_cast<int>(sv.as_int()));
             if (hp) n.attr.padding  = std::max(0, static_cast<int>(pv.as_int()));
@@ -4423,10 +4409,6 @@ private:
                         return sum;
                     }
                     return infer_slot_feat_dim(op.in0, depth + 1);
-                case OpType::DEPTH_TO_SPACE_3D: {
-                    const int factor = std::max(1, op.attr.up_t) * std::max(1, op.attr.up_h) * std::max(1, op.attr.up_w);
-                    return infer_slot_feat_dim(op.in0, depth + 1) / factor;
-                }
                 case OpType::REPEAT:
                     if (op.attr.axis != -2 && op.attr.repeats > 0) {
                         return infer_slot_feat_dim(op.in0, depth + 1) * op.attr.repeats;
@@ -7809,7 +7791,7 @@ private:
             return out;
         }
 
-        if (op == "logit_softcap" || op == "l2_norm" || op == "add_scalar" || op == "clamp") {
+        if (op == "l2_norm" || op == "add_scalar" || op == "clamp") {
             for (const auto& a : rhs->args) {
                 record_typed_arg_scalar(a.value, arch_p, ScalarKind::Float);
             }

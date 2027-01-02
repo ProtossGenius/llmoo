@@ -61,7 +61,7 @@ fn forward(a: Arch, patches: f32[B, L, a.n_embd]) -> f32[B, _, a.n_vocab] {
     }
 
     return x >> layernorm(a.v_post_ln, a.v_post_ln_bias)
-             >> spatial_merge()
+             >> reshape(4 * a.n_embd)
              >> linear(a.mm_0, a.mm_0_bias)
              >> gelu()
              >> linear(a.mm_2, a.mm_2_bias);

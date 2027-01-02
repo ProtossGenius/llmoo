@@ -762,7 +762,7 @@ TEST(AotDpAndHeterogeneousTest, RooflineGapDiagnosticsDetectionSerializationAndF
         Slot down = up >> geglu(gate) >> linear(pfx + "ffn_down.weight") >> rmsnorm(pfx + "post_ffn_norm.weight");
         x         = down >> ew_add(x);
     });
-    x >> rmsnorm("output_norm.weight") >> linear("output.weight") >> logit_softcap(30.0f) >> gb.logits;
+    x >> rmsnorm("output_norm.weight") >> linear("output.weight") >> scale(1.0f / 30.0f) >> tanh() >> scale(30.0f) >> gb.logits;
     const ModelIR ir = gb.build();
 
     constexpr int kEmbd  = 1024;

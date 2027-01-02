@@ -2,6 +2,9 @@
 
 @arch("ltx2_5", "ltx_2_5", "ltx2", "ltx_2", "ltx-2.5", "ltx-2")
 
+import "blocks/adaln_modulate.oom" as adaln;
+import "blocks/apply_rope.oom" as rope_apply;
+
 fn arch(cfg: Config) -> Arch {
     let n_layer          = cfg.int("n_layer", 48);
     let n_head           = cfg.int("n_head", 32);
@@ -94,17 +97,17 @@ fn arch(cfg: Config) -> Arch {
     weight ca_v2a_proj("av_ca_v2a_gate_adaln_single.linear.weight"):                       f32[audio_embd, audio_embd];
     weight ca_v2a_proj_b("av_ca_v2a_gate_adaln_single.linear.bias"):                       f32[audio_embd];
 
-    // Output Head Scale/Shift Tables (flattened 1D by model_io)
-    weight v_head_sst("scale_shift_table"):       f32[2 * n_embd];
-    weight a_head_sst("audio_scale_shift_table"): f32[2 * audio_embd];
+    // Output Head Scale/Shift Tables (bound via reusable adaln block)
+    block vh_ada: adaln("") mapping { "scale_shift_table": "scale_shift_table" };
+    block ah_ada: adaln("") mapping { "scale_shift_table": "audio_scale_shift_table" };
 
     layer blocks[n_layer]("transformer_blocks.{l}.") {
-        weight v_sst("scale_shift_table"):                 f32[9 * n_embd];
-        weight v_psst("prompt_scale_shift_table"):         f32[2 * n_embd];
-        weight a_sst("audio_scale_shift_table"):           f32[9 * audio_embd];
-        weight a_psst("audio_prompt_scale_shift_table"):   f32[2 * audio_embd];
-        weight ca_v_sst("scale_shift_table_a2v_ca_video"): f32[5 * n_embd];
-        weight ca_a_sst("scale_shift_table_a2v_ca_audio"): f32[5 * audio_embd];
+        block v_ada:    adaln("") mapping { "scale_shift_table": "scale_shift_table" };
+        block vp_ada:   adaln("") mapping { "scale_shift_table": "prompt_scale_shift_table" };
+        block a_ada:    adaln("") mapping { "scale_shift_table": "audio_scale_shift_table" };
+        block ap_ada:   adaln("") mapping { "scale_shift_table": "audio_prompt_scale_shift_table" };
+        block ca_v_ada: adaln("") mapping { "scale_shift_table": "scale_shift_table_a2v_ca_video" };
+        block ca_a_ada: adaln("") mapping { "scale_shift_table": "scale_shift_table_a2v_ca_audio" };
 
         // 1. Video Self-Attention
         weight sa_q("attn1.to_q.weight"):              f32[n_embd, n_embd];
@@ -278,24 +281,24 @@ fn forward(
         let b = a.blocks[l];
         // 3a. Video Self-Attention (slots: shift=0, scale=1, gate=2)
         let hv_sa = vx >> rmsnorm(eps=1e-6)
-                       >> adaln_modulate(v_mod, table=b.v_sst, scale_off=1, shift_off=0, idx=v_idx);
+                       >> b.v_ada(v_mod, v_idx, dim=a.n_embd, scale_off=1, shift_off=0);
         let qv_sa = hv_sa >> linear(b.sa_q, b.sa_q_b) >> rmsnorm(b.sa_q_norm, eps=1e-6)
-                          >> apply_rope(v_cos, v_sin, head_dim=a.head_dim, n_head=a.n_head);
+                          >> rope_apply(v_cos, v_sin, head_dim=a.head_dim, n_head=a.n_head);
         let kv_sa = hv_sa >> linear(b.sa_k, b.sa_k_b) >> rmsnorm(b.sa_k_norm, eps=1e-6)
-                          >> apply_rope(v_cos, v_sin, head_dim=a.head_dim, n_head=a.n_head);
+                          >> rope_apply(v_cos, v_sin, head_dim=a.head_dim, n_head=a.n_head);
         let vv_sa = hv_sa >> linear(b.sa_v, b.sa_v_b);
         let av_sa = qv_sa >> bidir_attention(kv_sa, vv_sa, n_head=a.n_head, head_dim=a.head_dim);
         let gv_sa = exists(b.sa_g)
             ? (av_sa * ((hv_sa >> linear(b.sa_g, b.sa_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.head_dim, block=1)))
             : av_sa;
         let yv_sa = gv_sa >> linear(b.sa_o, b.sa_o_b)
-                          >> gate_scale(v_mod, table=b.v_sst, gate_off=2, idx=v_idx);
+                          >> b.v_ada(v_mod, v_idx, dim=a.n_embd, scale_off=2, gate_only=true);
         vx = vx + yv_sa;
 
         // 3b. Video Text Cross-Attention (slots: shift=6, scale=7, gate=8; prompt table: shift=0, scale=1)
         let hv_ca = vx >> rmsnorm(eps=1e-6)
-                       >> adaln_modulate(v_mod, table=b.v_sst, scale_off=7, shift_off=6, idx=v_idx);
-        let cv_ca = v_ctx >> adaln_modulate(v_pmod, table=b.v_psst, scale_off=1, shift_off=0);
+                       >> b.v_ada(v_mod, v_idx, dim=a.n_embd, scale_off=7, shift_off=6);
+        let cv_ca = v_ctx >> b.vp_ada(v_pmod, v_idx, dim=a.n_embd, scale_off=1, shift_off=0, use_idx=false);
         let qv_ca = hv_ca >> linear(b.ca_q, b.ca_q_b) >> rmsnorm(b.ca_q_norm, eps=1e-6);
         let kv_ca = cv_ca >> linear(b.ca_k, b.ca_k_b) >> rmsnorm(b.ca_k_norm, eps=1e-6);
         let vv_ca = cv_ca >> linear(b.ca_v, b.ca_v_b);
@@ -304,29 +307,29 @@ fn forward(
             ? (av_ca * ((hv_ca >> linear(b.ca_g, b.ca_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.head_dim, block=1)))
             : av_ca;
         let yv_ca = gv_ca >> linear(b.ca_o, b.ca_o_b)
-                          >> gate_scale(v_mod, table=b.v_sst, gate_off=8, idx=v_idx);
+                          >> b.v_ada(v_mod, v_idx, dim=a.n_embd, scale_off=8, gate_only=true);
         vx = vx + yv_ca;
 
         // 3c. Audio Self-Attention (slots: shift=0, scale=1, gate=2)
         let ha_sa = ax >> rmsnorm(eps=1e-6)
-                       >> adaln_modulate(a_mod, table=b.a_sst, scale_off=1, shift_off=0, idx=a_idx);
+                       >> b.a_ada(a_mod, a_idx, dim=a.audio_embd, scale_off=1, shift_off=0);
         let qa_sa = ha_sa >> linear(b.asa_q, b.asa_q_b) >> rmsnorm(b.asa_q_norm, eps=1e-6)
-                          >> apply_rope(a_cos, a_sin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+                          >> rope_apply(a_cos, a_sin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
         let ka_sa = ha_sa >> linear(b.asa_k, b.asa_k_b) >> rmsnorm(b.asa_k_norm, eps=1e-6)
-                          >> apply_rope(a_cos, a_sin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+                          >> rope_apply(a_cos, a_sin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
         let va_sa = ha_sa >> linear(b.asa_v, b.asa_v_b);
         let aa_sa = qa_sa >> bidir_attention(ka_sa, va_sa, n_head=a.audio_n_head, head_dim=a.audio_head_dim);
         let ga_sa = exists(b.asa_g)
             ? (aa_sa * ((ha_sa >> linear(b.asa_g, b.asa_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.audio_head_dim, block=1)))
             : aa_sa;
         let ya_sa = ga_sa >> linear(b.asa_o, b.asa_o_b)
-                          >> gate_scale(a_mod, table=b.a_sst, gate_off=2, idx=a_idx);
+                          >> b.a_ada(a_mod, a_idx, dim=a.audio_embd, scale_off=2, gate_only=true);
         ax = ax + ya_sa;
 
         // 3d. Audio Text Cross-Attention (slots: shift=6, scale=7, gate=8)
         let ha_ca = ax >> rmsnorm(eps=1e-6)
-                       >> adaln_modulate(a_mod, table=b.a_sst, scale_off=7, shift_off=6, idx=a_idx);
-        let ca_ca = a_ctx >> adaln_modulate(a_pmod, table=b.a_psst, scale_off=1, shift_off=0);
+                       >> b.a_ada(a_mod, a_idx, dim=a.audio_embd, scale_off=7, shift_off=6);
+        let ca_ca = a_ctx >> b.ap_ada(a_pmod, a_idx, dim=a.audio_embd, scale_off=1, shift_off=0, use_idx=false);
         let qa_ca = ha_ca >> linear(b.aca_q, b.aca_q_b) >> rmsnorm(b.aca_q_norm, eps=1e-6);
         let ka_ca = ca_ca >> linear(b.aca_k, b.aca_k_b) >> rmsnorm(b.aca_k_norm, eps=1e-6);
         let va_ca = ca_ca >> linear(b.aca_v, b.aca_v_b);
@@ -335,7 +338,7 @@ fn forward(
             ? (aa_ca * ((ha_ca >> linear(b.aca_g, b.aca_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.audio_head_dim, block=1)))
             : aa_ca;
         let ya_ca = ga_ca >> linear(b.aca_o, b.aca_o_b)
-                          >> gate_scale(a_mod, table=b.a_sst, gate_off=8, idx=a_idx);
+                          >> b.a_ada(a_mod, a_idx, dim=a.audio_embd, scale_off=8, gate_only=true);
         ax = ax + ya_ca;
 
         // 3e. Bidirectional Audio <-> Video Cross-Attention (pre-AV normalized snapshot!)
@@ -343,64 +346,64 @@ fn forward(
         let vx_rn = vx >> rmsnorm(eps=1e-6);
         let ax_rn = ax >> rmsnorm(eps=1e-6);
 
-        let q_a2v_in = vx_rn >> adaln_modulate(v_ca_mod, table=b.ca_v_sst, scale_off=0, shift_off=1, idx=v_idx);
-        let k_a2v_in = ax_rn >> adaln_modulate(a_ca_mod, table=b.ca_a_sst, scale_off=0, shift_off=1, idx=a_idx);
+        let q_a2v_in = vx_rn >> b.ca_v_ada(v_ca_mod, v_idx, dim=a.n_embd, scale_off=0, shift_off=1);
+        let k_a2v_in = ax_rn >> b.ca_a_ada(a_ca_mod, a_idx, dim=a.audio_embd, scale_off=0, shift_off=1);
         let q_a2v = q_a2v_in >> linear(b.a2v_q, b.a2v_q_b) >> rmsnorm(b.a2v_q_norm, eps=1e-6)
-                             >> apply_rope(v_xcos, v_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+                             >> rope_apply(v_xcos, v_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
         let k_a2v = k_a2v_in >> linear(b.a2v_k, b.a2v_k_b) >> rmsnorm(b.a2v_k_norm, eps=1e-6)
-                             >> apply_rope(a_xcos, a_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+                             >> rope_apply(a_xcos, a_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
         let v_a2v = k_a2v_in >> linear(b.a2v_v, b.a2v_v_b);
         let aa_a2v = q_a2v >> cross_attention(k_a2v, v_a2v, n_head=a.audio_n_head, n_head_kv=a.audio_n_head, head_dim=a.audio_head_dim);
         let ga_a2v = exists(b.a2v_g)
             ? (aa_a2v * ((q_a2v_in >> linear(b.a2v_g, b.a2v_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.audio_head_dim, block=1)))
             : aa_a2v;
         let y_a2v = ga_a2v >> linear(b.a2v_o, b.a2v_o_b)
-                           >> gate_scale(v_ca_mod, table=b.ca_v_sst, gate_off=4, idx=v_idx);
+                           >> b.ca_v_ada(v_ca_mod, v_idx, dim=a.n_embd, scale_off=4, gate_only=true);
         vx = vx + y_a2v;
 
-        let q_v2a_in = ax_rn >> adaln_modulate(a_ca_mod, table=b.ca_a_sst, scale_off=2, shift_off=3, idx=a_idx);
-        let k_v2a_in = vx_rn >> adaln_modulate(v_ca_mod, table=b.ca_v_sst, scale_off=2, shift_off=3, idx=v_idx);
+        let q_v2a_in = ax_rn >> b.ca_a_ada(a_ca_mod, a_idx, dim=a.audio_embd, scale_off=2, shift_off=3);
+        let k_v2a_in = vx_rn >> b.ca_v_ada(v_ca_mod, v_idx, dim=a.n_embd, scale_off=2, shift_off=3);
         let q_v2a = q_v2a_in >> linear(b.v2a_q, b.v2a_q_b) >> rmsnorm(b.v2a_q_norm, eps=1e-6)
-                             >> apply_rope(a_xcos, a_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+                             >> rope_apply(a_xcos, a_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
         let k_v2a = k_v2a_in >> linear(b.v2a_k, b.v2a_k_b) >> rmsnorm(b.v2a_k_norm, eps=1e-6)
-                             >> apply_rope(v_xcos, v_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
+                             >> rope_apply(v_xcos, v_xsin, head_dim=a.audio_head_dim, n_head=a.audio_n_head);
         let v_v2a = k_v2a_in >> linear(b.v2a_v, b.v2a_v_b);
         let aa_v2a = q_v2a >> cross_attention(k_v2a, v_v2a, n_head=a.audio_n_head, n_head_kv=a.audio_n_head, head_dim=a.audio_head_dim);
         let ga_v2a = exists(b.v2a_g)
             ? (aa_v2a * ((q_v2a_in >> linear(b.v2a_g, b.v2a_g_b) >> sigmoid() >> scale(2.0)) >> repeat(a.audio_head_dim, block=1)))
             : aa_v2a;
         let y_v2a = ga_v2a >> linear(b.v2a_o, b.v2a_o_b)
-                           >> gate_scale(a_ca_mod, table=b.ca_a_sst, gate_off=4, idx=a_idx);
+                           >> b.ca_a_ada(a_ca_mod, a_idx, dim=a.audio_embd, scale_off=4, gate_only=true);
         ax = ax + y_v2a;
 
         // 3f. Video FFN (slots: shift=3, scale=4, gate=5)
         let hv_ff = vx >> rmsnorm(eps=1e-6)
-                       >> adaln_modulate(v_mod, table=b.v_sst, scale_off=4, shift_off=3, idx=v_idx);
+                       >> b.v_ada(v_mod, v_idx, dim=a.n_embd, scale_off=4, shift_off=3);
         let hvf1  = exists(b.ff0_b) ? (hv_ff >> linear(b.ff0, b.ff0_b)) : (hv_ff >> linear(b.ff0));
         let hvf2  = hvf1 >> gelu(tanh=true);
         let yv_ff = (exists(b.ff2_b) ? (hvf2 >> linear(b.ff2, b.ff2_b)) : (hvf2 >> linear(b.ff2)))
-                    >> gate_scale(v_mod, table=b.v_sst, gate_off=5, idx=v_idx);
+                    >> b.v_ada(v_mod, v_idx, dim=a.n_embd, scale_off=5, gate_only=true);
         vx = vx + yv_ff;
 
         // 3g. Audio FFN (slots: shift=3, scale=4, gate=5)
         let ha_ff = ax >> rmsnorm(eps=1e-6)
-                       >> adaln_modulate(a_mod, table=b.a_sst, scale_off=4, shift_off=3, idx=a_idx);
+                       >> b.a_ada(a_mod, a_idx, dim=a.audio_embd, scale_off=4, shift_off=3);
         let haf1  = exists(b.aff0_b) ? (ha_ff >> linear(b.aff0, b.aff0_b)) : (ha_ff >> linear(b.aff0));
         let haf2  = haf1 >> gelu(tanh=true);
         let ya_ff = (exists(b.aff2_b) ? (haf2 >> linear(b.aff2, b.aff2_b)) : (haf2 >> linear(b.aff2)))
-                    >> gate_scale(a_mod, table=b.a_sst, gate_off=5, idx=a_idx);
+                    >> b.a_ada(a_mod, a_idx, dim=a.audio_embd, scale_off=5, gate_only=true);
         ax = ax + ya_ff;
     }
 
     // 4. Output Heads (weightless LayerNorm + 2-slot head AdaLN: shift=0, scale=1)
     let v_head_mod = v_emb >> concat(v_emb, axis=-1);
     let v_out = vx >> layernorm(eps=1e-6)
-                   >> adaln_modulate(v_head_mod, table=a.v_head_sst, scale_off=1, shift_off=0, idx=v_idx)
+                   >> a.vh_ada(v_head_mod, v_idx, dim=a.n_embd, scale_off=1, shift_off=0)
                    >> linear(a.v_proj_out, a.v_proj_out_b);
 
     let a_head_mod = a_emb >> concat(a_emb, axis=-1);
     let a_out = ax >> layernorm(eps=1e-6)
-                   >> adaln_modulate(a_head_mod, table=a.a_head_sst, scale_off=1, shift_off=0, idx=a_idx)
+                   >> a.ah_ada(a_head_mod, a_idx, dim=a.audio_embd, scale_off=1, shift_off=0)
                    >> linear(a.a_proj_out, a.a_proj_out_b);
 
     return (v_out, a_out);

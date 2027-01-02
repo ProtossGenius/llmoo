@@ -2,6 +2,8 @@
 
 @arch("ltx2_5_text_encoder")
 
+import "blocks/apply_rope.oom" as rope_apply;
+
 fn arch(cfg: Config) -> Arch {
     let d          = cfg.int("n_embd", 3840);
     let n_layer    = cfg.int("n_layer", 48);
@@ -62,10 +64,10 @@ fn forward(
 
         if is_global {
             let q = h >> linear(b.q_w) >> rmsnorm(b.q_norm, eps=a.eps, head_dim=a.glo_hd)
-                      >> apply_rope(glo_q_cos, glo_q_sin, head_dim=a.glo_hd, n_head=a.n_head);
+                      >> rope_apply(glo_q_cos, glo_q_sin, head_dim=a.glo_hd, n_head=a.n_head);
             let k_raw = h >> linear(b.k_w);
             let k = k_raw >> rmsnorm(b.k_norm, eps=a.eps, head_dim=a.glo_hd)
-                          >> apply_rope(glo_k_cos, glo_k_sin, head_dim=a.glo_hd, n_head=a.glo_kv);
+                          >> rope_apply(glo_k_cos, glo_k_sin, head_dim=a.glo_hd, n_head=a.glo_kv);
             let v    = k_raw >> rmsnorm(eps=a.eps, head_dim=a.glo_hd);
             let attn = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.glo_kv, head_dim=a.glo_hd, scale=1.0);
             x = (attn >> linear(b.o_w) >> rmsnorm(b.post_attn_norm, eps=a.eps)) + x;

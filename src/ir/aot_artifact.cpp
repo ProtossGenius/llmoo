@@ -179,14 +179,12 @@ nlohmann::json op_attr_to_json(const OpAttr& a) {
     put_i("pad_h",             a.pad_h,             def.pad_h);
     put_i("pad_w",             a.pad_w,             def.pad_w);
     put_i("pad_mode",          a.pad_mode,          def.pad_mode);
-    put_i("up_t",              a.up_t,              def.up_t);
-    put_i("up_h",              a.up_h,              def.up_h);
-    put_i("up_w",              a.up_w,              def.up_w);
-    put_i("drop_t",            a.drop_t,            def.drop_t);
-    put_i("mod_scale_off",     a.mod_scale_off,     def.mod_scale_off);
-    put_i("mod_shift_off",     a.mod_shift_off,     def.mod_shift_off);
     put_b("gelu_tanh",         a.gelu_tanh,         def.gelu_tanh);
     put_i("cast_dtype",        a.cast_dtype,        def.cast_dtype);
+    put_i("nd_rank",           a.nd_rank,           def.nd_rank);
+    if (a.nd_rank > 0) j["nd_dims"] = std::vector<int32_t>(a.nd_dims, a.nd_dims + std::min(8, a.nd_rank));
+    put_i("pad_rank",          a.pad_rank,          def.pad_rank);
+    if (a.pad_rank > 0) j["pad_pairs"] = std::vector<int32_t>(a.pad_pairs, a.pad_pairs + std::min(8, a.pad_rank * 2));
     return j;
 }
 
@@ -247,14 +245,18 @@ OpAttr op_attr_from_json(const nlohmann::json& j) {
     a.pad_h             = j.value("pad_h",             a.pad_h);
     a.pad_w             = j.value("pad_w",             a.pad_w);
     a.pad_mode          = j.value("pad_mode",          a.pad_mode);
-    a.up_t              = j.value("up_t",              a.up_t);
-    a.up_h              = j.value("up_h",              a.up_h);
-    a.up_w              = j.value("up_w",              a.up_w);
-    a.drop_t            = j.value("drop_t",            a.drop_t);
-    a.mod_scale_off     = j.value("mod_scale_off",     a.mod_scale_off);
-    a.mod_shift_off     = j.value("mod_shift_off",     a.mod_shift_off);
     a.gelu_tanh         = j.value("gelu_tanh",         a.gelu_tanh);
     a.cast_dtype        = j.value("cast_dtype",        a.cast_dtype);
+    a.nd_rank           = j.value("nd_rank",           a.nd_rank);
+    if (j.contains("nd_dims") && j["nd_dims"].is_array()) {
+        const auto& arr = j["nd_dims"];
+        for (size_t i = 0; i < 8u && i < arr.size(); ++i) a.nd_dims[i] = arr[i].get<int32_t>();
+    }
+    a.pad_rank          = j.value("pad_rank",          a.pad_rank);
+    if (j.contains("pad_pairs") && j["pad_pairs"].is_array()) {
+        const auto& arr = j["pad_pairs"];
+        for (size_t i = 0; i < 8u && i < arr.size(); ++i) a.pad_pairs[i] = arr[i].get<int32_t>();
+    }
     return a;
 }
 
@@ -722,8 +724,6 @@ nlohmann::json serialize_compiled_ir_json(const CompiledIR& c) {
         if (!op.out2.empty())         oj["out2"]       = op.out2;
         if (!op.cache_refs.empty())   oj["cache_refs"]  = op.cache_refs;
         if (!op.extra_outs.empty())   oj["extra_outs"]  = op.extra_outs;
-        if (!op.aux_weight.empty())   oj["aux_weight"]  = op.aux_weight;
-        if (!op.aux_weight2.empty())  oj["aux_weight2"] = op.aux_weight2;
         nlohmann::json attr_j = op_attr_to_json(op.attr);
         if (!attr_j.empty())          oj["attr"]       = std::move(attr_j);
         ops_j.push_back(std::move(oj));
@@ -971,8 +971,6 @@ bool deserialize_compiled_ir_json(const nlohmann::json& j, CompiledIR& out, std:
             if (oj.contains("extra_outs") && oj.at("extra_outs").is_array()) {
                 n.extra_outs = oj.at("extra_outs").get<std::vector<std::string>>();
             }
-            n.aux_weight  = oj.value("aux_weight", std::string());
-            n.aux_weight2 = oj.value("aux_weight2", std::string());
             if (oj.contains("attr")) {
                 n.attr = op_attr_from_json(oj.at("attr"));
             }

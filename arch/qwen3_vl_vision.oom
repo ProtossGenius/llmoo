@@ -134,7 +134,7 @@ fn forward(a: Arch, patches: f32[B, L, a.n_embd]) -> f32[B, _, a.n_vocab] {
         // Qwen3-VL DeepStack intermediate multi-scale spatial feature tap
         let ds = a.v_deepstack[l];
         if exists(ds.fc1) && exists(ds.fc2) {
-            let ds_merged = x >> spatial_merge();
+            let ds_merged = x >> reshape(4 * a.n_embd);
             let ds_normed = exists(ds.norm)
                 ? (exists(ds.norm_bias) ? (ds_merged >> layernorm(ds.norm, ds.norm_bias, eps=a.norm_eps))
                                         : (ds_merged >> rmsnorm(ds.norm, eps=a.norm_eps)))
@@ -154,7 +154,7 @@ fn forward(a: Arch, patches: f32[B, L, a.n_embd]) -> f32[B, _, a.n_vocab] {
         : (exists(a.v_post_ln_bias) ? (x >> layernorm(a.v_post_ln, a.v_post_ln_bias, eps=a.norm_eps))
                                     : (x >> layernorm(a.v_post_ln, eps=a.norm_eps)));
 
-    let merged = post_h >> spatial_merge();
+    let merged = post_h >> reshape(4 * a.n_embd);
     let mm_h   = (exists(a.mm_0_bias)
         ? (merged >> linear(a.mm_0, a.mm_0_bias))
         : (merged >> linear(a.mm_0))) >> gelu();

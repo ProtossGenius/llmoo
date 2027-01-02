@@ -594,9 +594,7 @@ public:
         caps.allow_op(OpType::GEGLU);
         caps.allow_op(OpType::LAYER_NORM);
         caps.allow_op(OpType::SLICE_QKV);
-        caps.allow_op(OpType::SPATIAL_MERGE);
         caps.allow_op(OpType::BIDIR_ATTENTION);
-        caps.allow_op(OpType::LOGIT_SOFTCAP);
         caps.allow_op(OpType::EW_MUL);
         caps.allow_op(OpType::EW_ADD);
         caps.allow_op(OpType::SCALE);
@@ -610,11 +608,9 @@ public:
         caps.allow_op(OpType::CONCAT);
         caps.allow_op(OpType::GROUP_NORM);
         caps.allow_op(OpType::CONV3D);
-        caps.allow_op(OpType::DEPTH_TO_SPACE_3D);
         caps.allow_op(OpType::CONV_TRANSPOSE_1D);
-        caps.allow_op(OpType::SNAKE_BETA);
-        caps.allow_op(OpType::APPLY_ROPE);
-        caps.allow_op(OpType::ADALN_MODULATE);
+        caps.allow_op(OpType::PAD);
+        caps.allow_op(OpType::GATHER);
 
         // 启用量化感知 + 目标感知 IR 融合：支持同构与异构量化权重融合（QKV/GateUp），全原生高速量化核能力
         caps.fuse_qkv                 = true;
@@ -2581,9 +2577,7 @@ public:
         for (size_t i = 0; i < compiled.ir.ops.size(); ++i) {
             const auto& op = compiled.ir.ops[i];
             if (!run_single_op_prefill(op, compiled.op_shapes[i], cur_L, 0)) return false;
-            if (op.op == OpType::SPATIAL_MERGE) {
-                cur_L = std::max(1, cur_L / 4);
-            } else if (op.op == OpType::MEAN_POOL) {
+            if (op.op == OpType::MEAN_POOL) {
                 cur_L = 1;
             } else if (op.op == OpType::CONV1D) {
                 const auto& w = weights_.at(op.weight);
@@ -4113,14 +4107,19 @@ private:
             int         idx    = static_cast<int>(compiled.exec_plan.size()) - 1;
             std::string target = "logits";
             bool        ok_tail = true;
-            if (idx >= 0 && compiled.exec_plan[static_cast<size_t>(idx)].kind == FusedStepKind::SingleOp) {
-                const int opi = compiled.exec_plan[static_cast<size_t>(idx)].op_begin;
-                const auto& op = ops[static_cast<size_t>(opi)];
-                const auto& sh = compiled.op_shapes[static_cast<size_t>(opi)];
-                if (op.op == OpType::LOGIT_SOFTCAP && op.out == target) {
-                    tail_softcap = (sh.softcap > 0.0f) ? sh.softcap : 30.0f;
-                    target       = op.in0;
-                    --idx;
+            if (idx >= 2 &&
+                compiled.exec_plan[static_cast<size_t>(idx)].kind == FusedStepKind::SingleOp &&
+                compiled.exec_plan[static_cast<size_t>(idx - 1)].kind == FusedStepKind::SingleOp &&
+                compiled.exec_plan[static_cast<size_t>(idx - 2)].kind == FusedStepKind::SingleOp) {
+                const auto& o2 = ops[static_cast<size_t>(compiled.exec_plan[static_cast<size_t>(idx)].op_begin)];
+                const auto& o1 = ops[static_cast<size_t>(compiled.exec_plan[static_cast<size_t>(idx - 1)].op_begin)];
+                const auto& o0 = ops[static_cast<size_t>(compiled.exec_plan[static_cast<size_t>(idx - 2)].op_begin)];
+                if (o2.op == OpType::SCALE && o1.op == OpType::TANH && o0.op == OpType::SCALE &&
+                    o2.out == target && o2.in0 == o1.out && o1.in0 == o0.out &&
+                    o2.attr.scale > 0.0f && std::fabs(o0.attr.scale * o2.attr.scale - 1.0f) < 1e-3f) {
+                    tail_softcap = o2.attr.scale;
+                    target       = o0.in0;
+                    idx         -= 3;
                 }
             }
             if (idx >= 0 && compiled.exec_plan[static_cast<size_t>(idx)].kind == FusedStepKind::SingleOp) {
@@ -4938,21 +4937,6 @@ private:
                     const int d = sh.out_dim;
                     cuda_kernels::transpose_2d_f32_kernel<<<(d + 255) / 256, 256, 0, stream_>>>(
                         slot_bufs_.at(node.in0), slot_bufs_.at(node.out), 1, d);
-                    if (q8_ready_slot == node.out) q8_ready_slot.clear();
-                    break;
-                }
-                case OpType::SPATIAL_MERGE: {
-                    const int d = sh.in0_dim;
-                    cuda_kernels::spatial_merge_2x2_f32_kernel<<<(4 * d + 255) / 256, 256, 0, stream_>>>(
-                        slot_bufs_.at(node.in0), slot_bufs_.at(node.out), 1, d);
-                    if (q8_ready_slot == node.out) q8_ready_slot.clear();
-                    break;
-                }
-                case OpType::LOGIT_SOFTCAP: {
-                    const int n = sh.out_dim;
-                    const float cap = (sh.softcap > 0.0f) ? sh.softcap : 30.0f;
-                    cuda_kernels::logit_softcap_f32_kernel<<<(n + 255) / 256, 256, 0, stream_>>>(
-                        slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n, cap);
                     if (q8_ready_slot == node.out) q8_ready_slot.clear();
                     break;
                 }
@@ -7440,64 +7424,6 @@ private:
                 }
             }
 
-            if (step.kind == FusedStepKind::FusedNormAdaLN) {
-                const auto& n0 = ops[static_cast<size_t>(step.op_begin)];
-                const auto& n1 = ops[static_cast<size_t>(step.op_begin + 1)];
-                const auto& s0 = compiled.op_shapes[static_cast<size_t>(step.op_begin)];
-                const int op_L = get_rows(n0.in0);
-                const int D    = (s0.out_dim > 0) ? s0.out_dim : cfg_.get_int("n_embd", 0);
-                const float eps = (s0.eps > 0.0f) ? s0.eps : 1e-6f;
-                const DeviceWeight* nw = n0.weight.empty() ? nullptr : find_weight(n0.weight);
-                const DeviceWeight* nb = n0.bias.empty() ? nullptr : find_weight(n0.bias);
-                float* tmp_out = slot_bufs_.at(n0.out);
-                if (n0.op == OpType::RMS_NORM) {
-                    cuda_kernels::rmsnorm_f32_kernel<<<op_L, 256, 0, stream_>>>(
-                        slot_bufs_.at(n0.in0), nw ? nw->d_f32 : nullptr, tmp_out, op_L, D, eps, n0.attr.add_one_weight);
-                } else {
-                    cuda_kernels::layernorm_f32_kernel<<<op_L, 256, 0, stream_>>>(
-                        slot_bufs_.at(n0.in0), nw ? nw->d_f32 : nullptr, nb ? nb->d_f32 : nullptr, tmp_out, op_L, D, eps);
-                }
-                const float* mp = (!n1.in1.empty() && slot_bufs_.count(n1.in1)) ? slot_bufs_.at(n1.in1) : nullptr;
-                const float* ip = (!n1.in2.empty() && slot_bufs_.count(n1.in2)) ? slot_bufs_.at(n1.in2) : nullptr;
-                const DeviceWeight* tw = n1.weight.empty() ? nullptr : find_weight(n1.weight);
-                const int mr = mp ? get_rows(n1.in1) : 0;
-                const int mc = mp ? compiled.slot_feature_dims.at(n1.in1) : 0;
-                const int ir = ip ? get_rows(n1.in2) : 0;
-                const int sr = (tw && D > 0) ? static_cast<int>((static_cast<size_t>(tw->out_dim) * static_cast<size_t>(std::max(1, tw->in_dim))) / static_cast<size_t>(D)) : 0;
-                const size_t tot = static_cast<size_t>(op_L) * static_cast<size_t>(D);
-                cuda_kernels::adaln_modulate_f32_kernel<<<(tot + 255u) / 256u, 256, 0, stream_>>>(
-                    tmp_out, mp, ip, tw ? tw->d_f32 : nullptr, nullptr, slot_bufs_.at(n1.out),
-                    op_L, D, mr, mc, ir, std::max(0, n1.attr.mod_scale_off), n1.attr.mod_shift_off, sr);
-                if (prefill_f16_slot_ == n1.out) prefill_f16_slot_.clear();
-                if (prefill_q8_slot_ == n1.out)  prefill_q8_slot_.clear();
-                set_rows(n1.out, op_L);
-                continue;
-            }
-
-            if (step.kind == FusedStepKind::FusedGateResidual) {
-                const auto& n0 = ops[static_cast<size_t>(step.op_begin)];
-                const auto& n1 = ops[static_cast<size_t>(step.op_begin + 1)];
-                const auto& s0 = compiled.op_shapes[static_cast<size_t>(step.op_begin)];
-                const std::string& res_slot = (n1.in0 == n0.out) ? n1.in1 : n1.in0;
-                const int op_L = get_rows(n0.in0);
-                const int D    = (s0.out_dim > 0) ? s0.out_dim : compiled.slot_feature_dims.at(n1.out);
-                const float* mp = (!n0.in1.empty() && slot_bufs_.count(n0.in1)) ? slot_bufs_.at(n0.in1) : nullptr;
-                const float* ip = (!n0.in2.empty() && slot_bufs_.count(n0.in2)) ? slot_bufs_.at(n0.in2) : nullptr;
-                const DeviceWeight* tw = n0.weight.empty() ? nullptr : find_weight(n0.weight);
-                const int mr = mp ? get_rows(n0.in1) : 0;
-                const int mc = mp ? compiled.slot_feature_dims.at(n0.in1) : 0;
-                const int ir = ip ? get_rows(n0.in2) : 0;
-                const int sr = (tw && D > 0) ? static_cast<int>((static_cast<size_t>(tw->out_dim) * static_cast<size_t>(std::max(1, tw->in_dim))) / static_cast<size_t>(D)) : 0;
-                const size_t tot = static_cast<size_t>(op_L) * static_cast<size_t>(D);
-                cuda_kernels::adaln_modulate_f32_kernel<<<(tot + 255u) / 256u, 256, 0, stream_>>>(
-                    slot_bufs_.at(n0.in0), mp, ip, tw ? tw->d_f32 : nullptr, slot_bufs_.at(res_slot),
-                    slot_bufs_.at(n1.out), op_L, D, mr, mc, ir, std::max(0, n0.attr.mod_scale_off), -2, sr);
-                if (prefill_f16_slot_ == n1.out) prefill_f16_slot_.clear();
-                if (prefill_q8_slot_ == n1.out)  prefill_q8_slot_.clear();
-                set_rows(n1.out, op_L);
-                continue;
-            }
-
             if (step.kind == FusedStepKind::FusedResidualNorm) {
                 const auto& nr = ops[static_cast<size_t>(step.op_begin)];
                 const auto& nn = ops[static_cast<size_t>(step.op_begin + 1)];
@@ -8984,25 +8910,6 @@ private:
                 set_r(node.out, L);
                 return true;
             }
-            case OpType::SPATIAL_MERGE: {
-                const int d = sh.in0_dim;
-                const int n_out = std::max(1, L / 4);
-                const int total = n_out * 4 * d;
-                cuda_kernels::spatial_merge_2x2_f32_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
-                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n_out, d);
-                invalidate_act(node.out);
-                set_r(node.out, n_out);
-                return true;
-            }
-            case OpType::LOGIT_SOFTCAP: {
-                const int n = L * sh.out_dim;
-                const float cap = (sh.softcap > 0.0f) ? sh.softcap : 30.0f;
-                cuda_kernels::logit_softcap_f32_kernel<<<(n + 255) / 256, 256, 0, stream_>>>(
-                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n, cap);
-                invalidate_act(node.out);
-                set_r(node.out, L);
-                return true;
-            }
             case OpType::EW_MUL:
             case OpType::EW_ADD: {
                 const int mode     = (node.op == OpType::EW_ADD) ? 0 : 2;
@@ -9319,29 +9226,6 @@ private:
                 set_r(node.out, M_out);
                 return true;
             }
-            case OpType::DEPTH_TO_SPACE_3D: {
-                const int in_rows = get_r(node.in0);
-                const int ut = std::max(1, node.attr.up_t), uh = std::max(1, node.attr.up_h), uw = std::max(1, node.attr.up_w);
-                const int drop_t = std::max(0, node.attr.drop_t);
-                int T = (node.attr.in_t > 0) ? node.attr.in_t : 1, H = node.attr.in_h, W = node.attr.in_w;
-                auto git = slot_grid_3d_.find(node.in0);
-                if (git != slot_grid_3d_.end() && git->second.valid()) { T = git->second.t; H = git->second.h; W = git->second.w; }
-                const int hw = std::max(1, in_rows / std::max(1, T));
-                if (H <= 0 && W <= 0) { H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw))))); W = std::max(1, hw / H); }
-                else if (H <= 0) H = std::max(1, hw / W);
-                else if (W <= 0) W = std::max(1, hw / H);
-                const int N = std::max(1, in_rows / std::max(1, T * H * W));
-                const int C_in = sh.in0_dim, C_out = std::max(1, C_in / (ut * uh * uw));
-                const int T_out = std::max(1, T * ut - drop_t), H_out = H * uh, W_out = W * uw;
-                const size_t tot = static_cast<size_t>(N) * T_out * H_out * W_out * C_out;
-                cuda_kernels::depth_to_space_3d_f32_kernel<<<(tot + 255u) / 256u, 256, 0, stream_>>>(
-                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out),
-                    N, T, H, W, C_in, C_out, ut, uh, uw, drop_t, node.attr.spatial_mode, T_out);
-                slot_grid_3d_[node.out] = Grid3D{T_out, H_out, W_out};
-                invalidate_act(node.out);
-                set_r(node.out, N * T_out * H_out * W_out);
-                return true;
-            }
             case OpType::CONV_TRANSPOSE_1D: {
                 const DeviceWeight* w = find_weight(node.weight);
                 if (!w || !w->d_f32) return false;
@@ -9361,78 +9245,42 @@ private:
                 set_r(node.out, B * L_out);
                 return true;
             }
-            case OpType::SNAKE_BETA: {
-                const DeviceWeight* aw = find_weight(node.weight);
-                const DeviceWeight* bw = find_weight(node.bias);
-                if (!aw || !aw->d_f32 || !bw || !bw->d_f32) return false;
-                const DeviceWeight* ufw = node.aux_weight.empty()  ? nullptr : find_weight(node.aux_weight);
-                const DeviceWeight* dfw = node.aux_weight2.empty() ? nullptr : find_weight(node.aux_weight2);
-                const int in_rows = get_r(node.in0);
-                const int B = (batch_B > 1 && (in_rows % batch_B) == 0) ? batch_B : 1;
-                const int L_in = std::max(1, in_rows / B), C = sh.out_dim;
-                if (ufw && ufw->d_f32 && dfw && dfw->d_f32) {
-                    const int ku = std::max(1, ufw->in_dim * std::max(1, ufw->out_dim));
-                    const int kd = std::max(1, dfw->in_dim * std::max(1, dfw->out_dim));
-                    const int pad_u = std::max(0, ku / 2 - 1), trim = std::max(0, ku + ku / 4);
-                    const int L_up = std::max(1, (L_in + 2 * pad_u - 1) * 2 + ku - 2 * trim);
-                    const size_t up_el = static_cast<size_t>(B) * L_up * C;
-                    if (!ensure_prefill_tmp_buf(up_el * 2u)) return false;
-                    float* d_up  = d_prefill_tmp_;
-                    float* d_act = d_prefill_tmp_ + up_el;
-                    cuda_kernels::snake_up_down_1d_f32_kernel<<<(up_el + 255u) / 256u, 256, 0, stream_>>>(
-                        slot_bufs_.at(node.in0), ufw->d_f32, d_up, B, L_in, C, L_up, ku, 0, pad_u, trim);
-                    cuda_kernels::snake_beta_core_f32_kernel<<<(up_el + 255u) / 256u, 256, 0, stream_>>>(
-                        d_up, aw->d_f32, bw->d_f32, d_act, B * L_up, C);
-                    const int pl = std::max(0, kd / 2 - 1), pr = std::max(0, kd / 2);
-                    const int L_out = std::max(1, (L_up + pl + pr - kd) / 2 + 1);
-                    const size_t out_el = static_cast<size_t>(B) * L_out * C;
-                    cuda_kernels::snake_up_down_1d_f32_kernel<<<(out_el + 255u) / 256u, 256, 0, stream_>>>(
-                        d_act, dfw->d_f32, slot_bufs_.at(node.out), B, L_up, C, L_out, kd, 1, pl, 0);
-                    invalidate_act(node.out);
-                    set_r(node.out, B * L_out);
-                } else {
-                    const size_t tot = static_cast<size_t>(in_rows) * C;
-                    cuda_kernels::snake_beta_core_f32_kernel<<<(tot + 255u) / 256u, 256, 0, stream_>>>(
-                        slot_bufs_.at(node.in0), aw->d_f32, bw->d_f32, slot_bufs_.at(node.out), in_rows, C);
-                    invalidate_act(node.out);
-                    set_r(node.out, in_rows);
+            case OpType::PAD: {
+                const int L_in = get_r(node.in0), D = sh.out_dim;
+                const int pl = std::max(0, node.attr.pad_pairs[0]), pr = std::max(0, node.attr.pad_pairs[1]);
+                const int L_out = L_in + pl + pr;
+                std::vector<float> hx(static_cast<size_t>(L_in) * D), hy(static_cast<size_t>(L_out) * D, node.attr.scalar);
+                cudaMemcpyAsync(hx.data(), slot_bufs_.at(node.in0), hx.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+                const int pm = node.attr.pad_mode;
+                for (int ol = 0; ol < L_out; ++ol) {
+                    int il = ol - pl;
+                    if (il < 0 || il >= L_in) {
+                        if (pm == 1) il = std::clamp(il, 0, std::max(0, L_in - 1));
+                        else if (pm == 2 && L_in > 1) {
+                            while (il < 0 || il >= L_in) { if (il < 0) il = -il; if (il >= L_in) il = 2 * (L_in - 1) - il; }
+                        } else continue;
+                    }
+                    std::memcpy(hy.data() + static_cast<size_t>(ol) * D, hx.data() + static_cast<size_t>(il) * D, static_cast<size_t>(D) * sizeof(float));
                 }
+                cudaMemcpyAsync(slot_bufs_.at(node.out), hy.data(), hy.size() * sizeof(float), cudaMemcpyHostToDevice, stream_);
+                invalidate_act(node.out);
+                set_r(node.out, L_out);
                 return true;
             }
-            case OpType::APPLY_ROPE: {
-                const int S = get_r(node.in0), D = sh.out_dim;
-                const int hd = (node.attr.head_dim > 0) ? node.attr.head_dim : ((sh.n_head > 0) ? std::max(1, D / sh.n_head) : D);
-                const int H = std::max(1, D / std::max(1, hd));
-                const int cos_cols = compiled.slot_feature_dims.at(node.in1);
-                const int cos_rows = get_r(node.in1);
-                int half = (node.attr.rope_rotary > 0.0f && node.attr.rope_rotary < 1.0f)
-                               ? std::max(1, static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary)) / 2)
-                               : ((cos_cols <= hd / 2) ? cos_cols : (((cos_cols % H) == 0 && (cos_cols / H) <= hd / 2) ? (cos_cols / H) : (hd / 2)));
-                half = std::min(half, hd / 2);
-                const int per_head = (cos_cols == H * half && H > 1) ? 1 : 0;
-                const size_t tot = static_cast<size_t>(S) * D;
-                cuda_kernels::apply_rope_f32_kernel<<<(tot + 255u) / 256u, 256, 0, stream_>>>(
-                    slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.in2), slot_bufs_.at(node.out),
-                    S, H, hd, half, cos_cols, per_head, node.attr.rope_interleaved ? 1 : 0, cos_rows);
+            case OpType::GATHER: {
+                const int R = std::max(1, get_r(node.in0)), D = sh.out_dim, L_out = std::max(1, get_r(node.in1));
+                std::vector<float> hx(static_cast<size_t>(R) * D), hi(static_cast<size_t>(L_out)), hy(static_cast<size_t>(L_out) * D);
+                cudaMemcpyAsync(hx.data(), slot_bufs_.at(node.in0), hx.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+                cudaMemcpyAsync(hi.data(), slot_bufs_.at(node.in1), hi.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+                for (int i = 0; i < L_out; ++i) {
+                    const int r = std::clamp(static_cast<int>(std::lround(hi[static_cast<size_t>(i)])), 0, R - 1);
+                    std::memcpy(hy.data() + static_cast<size_t>(i) * D, hx.data() + static_cast<size_t>(r) * D, static_cast<size_t>(D) * sizeof(float));
+                }
+                cudaMemcpyAsync(slot_bufs_.at(node.out), hy.data(), hy.size() * sizeof(float), cudaMemcpyHostToDevice, stream_);
                 invalidate_act(node.out);
-                set_r(node.out, S);
-                return true;
-            }
-            case OpType::ADALN_MODULATE: {
-                const int S = get_r(node.in0), D = sh.out_dim;
-                const float* mp = (!node.in1.empty() && slot_bufs_.count(node.in1)) ? slot_bufs_.at(node.in1) : nullptr;
-                const float* ip = (!node.in2.empty() && slot_bufs_.count(node.in2)) ? slot_bufs_.at(node.in2) : nullptr;
-                const DeviceWeight* tw = node.weight.empty() ? nullptr : find_weight(node.weight);
-                const int mr = mp ? get_r(node.in1) : 0;
-                const int mc = mp ? compiled.slot_feature_dims.at(node.in1) : 0;
-                const int ir = ip ? get_r(node.in2) : 0;
-                const int sr = (tw && D > 0) ? static_cast<int>((static_cast<size_t>(tw->out_dim) * static_cast<size_t>(std::max(1, tw->in_dim))) / static_cast<size_t>(D)) : 0;
-                const size_t tot = static_cast<size_t>(S) * D;
-                cuda_kernels::adaln_modulate_f32_kernel<<<(tot + 255u) / 256u, 256, 0, stream_>>>(
-                    slot_bufs_.at(node.in0), mp, ip, tw ? tw->d_f32 : nullptr, nullptr, slot_bufs_.at(node.out),
-                    S, D, mr, mc, ir, std::max(0, node.attr.mod_scale_off), node.attr.mod_shift_off, sr);
-                invalidate_act(node.out);
-                set_r(node.out, S);
+                set_r(node.out, L_out);
                 return true;
             }
             case OpType::RELU:

@@ -112,72 +112,125 @@ fn arch(cfg: Config) -> Arch {
 }
 
 fn forward(a: Arch, rgb: f32[.., a.in_ch]) -> f32[.., 48] {
-    let mut h0 = rgb >> conv3d(a.conv_in, a.conv_in_b, padding=1, pad_mode="causal_reflect_hw");
+    let mut h0 = rgb
+        >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+        >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+        >> conv3d(a.conv_in, a.conv_in_b, padding=0);
 
     for l in 0..2 {
         let b = a.d0[l];
         let t = h0 >> groupnorm(b.n1_w, b.n1_b, groups=32, eps=1e-6) >> silu()
-                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="causal_reflect_hw")
+                   >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                   >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                   >> conv3d(b.c1_w, b.c1_b, padding=0)
                    >> groupnorm(b.n2_w, b.n2_b, groups=32, eps=1e-6) >> silu()
-                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="causal_reflect_hw");
+                   >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                   >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                   >> conv3d(b.c2_w, b.c2_b, padding=0);
         h0 = h0 + t;
     }
-    let s0 = h0 >> conv3d(a.ds0_w, a.ds0_b, stride_t=1, stride_h=2, stride_w=2, pad_mode="asym_down2_hw");
+    let s0 = h0
+        >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+        >> pad(t=[0, 0], h=[0, 1], w=[0, 1], mode="reflect")
+        >> conv3d(a.ds0_w, a.ds0_b, stride_t=1, stride_h=2, stride_w=2, padding=0);
 
     let t1_0 = s0 >> groupnorm(a.d1_0_n1w, a.d1_0_n1b, groups=32, eps=1e-6) >> silu()
-                  >> conv3d(a.d1_0_c1w, a.d1_0_c1b, padding=1, pad_mode="causal_reflect_hw")
+                  >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                  >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                  >> conv3d(a.d1_0_c1w, a.d1_0_c1b, padding=0)
                   >> groupnorm(a.d1_0_n2w, a.d1_0_n2b, groups=32, eps=1e-6) >> silu()
-                  >> conv3d(a.d1_0_c2w, a.d1_0_c2b, padding=1, pad_mode="causal_reflect_hw");
+                  >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                  >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                  >> conv3d(a.d1_0_c2w, a.d1_0_c2b, padding=0);
     let h1_0 = t1_0 + (s0 >> conv3d(a.d1_0_scw, a.d1_0_scb, padding=0));
     let t1_1 = h1_0 >> groupnorm(a.d1_1_n1w, a.d1_1_n1b, groups=32, eps=1e-6) >> silu()
-                    >> conv3d(a.d1_1_c1w, a.d1_1_c1b, padding=1, pad_mode="causal_reflect_hw")
+                    >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                    >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                    >> conv3d(a.d1_1_c1w, a.d1_1_c1b, padding=0)
                     >> groupnorm(a.d1_1_n2w, a.d1_1_n2b, groups=32, eps=1e-6) >> silu()
-                    >> conv3d(a.d1_1_c2w, a.d1_1_c2b, padding=1, pad_mode="causal_reflect_hw");
-    let mut h2 = (h1_0 + t1_1) >> conv3d(a.ds1_w, a.ds1_b, stride_t=1, stride_h=2, stride_w=2, pad_mode="asym_down2_hw");
+                    >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                    >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                    >> conv3d(a.d1_1_c2w, a.d1_1_c2b, padding=0);
+    let mut h2 = (h1_0 + t1_1)
+        >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+        >> pad(t=[0, 0], h=[0, 1], w=[0, 1], mode="reflect")
+        >> conv3d(a.ds1_w, a.ds1_b, stride_t=1, stride_h=2, stride_w=2, padding=0);
 
     for l in 0..2 {
         let b = a.d2[l];
         let t = h2 >> groupnorm(b.n1_w, b.n1_b, groups=32, eps=1e-6) >> silu()
-                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="causal_reflect_hw")
+                   >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                   >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                   >> conv3d(b.c1_w, b.c1_b, padding=0)
                    >> groupnorm(b.n2_w, b.n2_b, groups=32, eps=1e-6) >> silu()
-                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="causal_reflect_hw");
+                   >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                   >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                   >> conv3d(b.c2_w, b.c2_b, padding=0);
         h2 = h2 + t;
     }
-    let s2 = h2 >> conv3d(a.ds2_w, a.ds2_b, stride_t=1, stride_h=2, stride_w=2, pad_mode="asym_down2_hw");
+    let s2 = h2
+        >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+        >> pad(t=[0, 0], h=[0, 1], w=[0, 1], mode="reflect")
+        >> conv3d(a.ds2_w, a.ds2_b, stride_t=1, stride_h=2, stride_w=2, padding=0);
 
     let t3_0 = s2 >> groupnorm(a.d3_0_n1w, a.d3_0_n1b, groups=32, eps=1e-6) >> silu()
-                  >> conv3d(a.d3_0_c1w, a.d3_0_c1b, padding=1, pad_mode="causal_reflect_hw")
+                  >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                  >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                  >> conv3d(a.d3_0_c1w, a.d3_0_c1b, padding=0)
                   >> groupnorm(a.d3_0_n2w, a.d3_0_n2b, groups=32, eps=1e-6) >> silu()
-                  >> conv3d(a.d3_0_c2w, a.d3_0_c2b, padding=1, pad_mode="causal_reflect_hw");
+                  >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                  >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                  >> conv3d(a.d3_0_c2w, a.d3_0_c2b, padding=0);
     let h3_0 = t3_0 + (s2 >> conv3d(a.d3_0_scw, a.d3_0_scb, padding=0));
     let t3_1 = h3_0 >> groupnorm(a.d3_1_n1w, a.d3_1_n1b, groups=32, eps=1e-6) >> silu()
-                    >> conv3d(a.d3_1_c1w, a.d3_1_c1b, padding=1, pad_mode="causal_reflect_hw")
+                    >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                    >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                    >> conv3d(a.d3_1_c1w, a.d3_1_c1b, padding=0)
                     >> groupnorm(a.d3_1_n2w, a.d3_1_n2b, groups=32, eps=1e-6) >> silu()
-                    >> conv3d(a.d3_1_c2w, a.d3_1_c2b, padding=1, pad_mode="causal_reflect_hw");
-    let mut h4 = (h3_0 + t3_1) >> conv3d(a.ds3_w, a.ds3_b, stride_t=1, stride_h=2, stride_w=2, pad_mode="asym_down2_hw");
+                    >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                    >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                    >> conv3d(a.d3_1_c2w, a.d3_1_c2b, padding=0);
+    let mut h4 = (h3_0 + t3_1)
+        >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+        >> pad(t=[0, 0], h=[0, 1], w=[0, 1], mode="reflect")
+        >> conv3d(a.ds3_w, a.ds3_b, stride_t=1, stride_h=2, stride_w=2, padding=0);
 
     for l in 0..2 {
         let b = a.d4[l];
         let t = h4 >> groupnorm(b.n1_w, b.n1_b, groups=32, eps=1e-6) >> silu()
-                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="causal_reflect_hw")
+                   >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                   >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                   >> conv3d(b.c1_w, b.c1_b, padding=0)
                    >> groupnorm(b.n2_w, b.n2_b, groups=32, eps=1e-6) >> silu()
-                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="causal_reflect_hw");
+                   >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                   >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                   >> conv3d(b.c2_w, b.c2_b, padding=0);
         h4 = h4 + t;
     }
 
     let t5_0 = h4 >> groupnorm(a.d5_0_n1w, a.d5_0_n1b, groups=32, eps=1e-6) >> silu()
-                  >> conv3d(a.d5_0_c1w, a.d5_0_c1b, padding=1, pad_mode="causal_reflect_hw")
+                  >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                  >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                  >> conv3d(a.d5_0_c1w, a.d5_0_c1b, padding=0)
                   >> groupnorm(a.d5_0_n2w, a.d5_0_n2b, groups=32, eps=1e-6) >> silu()
-                  >> conv3d(a.d5_0_c2w, a.d5_0_c2b, padding=1, pad_mode="causal_reflect_hw");
+                  >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                  >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                  >> conv3d(a.d5_0_c2w, a.d5_0_c2b, padding=0);
     let h5_0 = t5_0 + (h4 >> conv3d(a.d5_0_scw, a.d5_0_scb, padding=0));
     let t5_1 = h5_0 >> groupnorm(a.d5_1_n1w, a.d5_1_n1b, groups=32, eps=1e-6) >> silu()
-                    >> conv3d(a.d5_1_c1w, a.d5_1_c1b, padding=1, pad_mode="causal_reflect_hw")
+                    >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                    >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                    >> conv3d(a.d5_1_c1w, a.d5_1_c1b, padding=0)
                     >> groupnorm(a.d5_1_n2w, a.d5_1_n2b, groups=32, eps=1e-6) >> silu()
-                    >> conv3d(a.d5_1_c2w, a.d5_1_c2b, padding=1, pad_mode="causal_reflect_hw");
+                    >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+                    >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+                    >> conv3d(a.d5_1_c2w, a.d5_1_c2b, padding=0);
     let h5 = h5_0 + t5_1;
 
     return h5
         >> groupnorm(a.norm_out_w, a.norm_out_b, groups=32, eps=1e-6) >> silu()
-        >> conv3d(a.conv_out_w, a.conv_out_b, padding=1, pad_mode="causal_reflect_hw")
+        >> pad(t=[2, 0], h=[0, 0], w=[0, 0], mode="constant", value=0.0)
+        >> pad(t=[0, 0], h=[1, 1], w=[1, 1], mode="reflect")
+        >> conv3d(a.conv_out_w, a.conv_out_b, padding=0)
         >> conv3d(a.quant_w, a.quant_b, padding=0);
 }

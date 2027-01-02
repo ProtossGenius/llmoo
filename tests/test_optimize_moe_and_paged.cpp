@@ -47,7 +47,7 @@ TEST(OptimizeMoeAndPagedTest, Step0_OpMask128BitBackwardsCompatibility) {
     FAIL() << "LLMOO_HAS_OPTIMIZE_OPS must be defined";
 #endif
     static_assert(kOpTypeCount <= 128, "OpType must fit in 128-bit OpMask");
-    EXPECT_EQ(kOpTypeCount, 72u);
+    EXPECT_EQ(kOpTypeCount, 68u);
 
     // Backwards-compatible legacy operations on OpMask
     TargetCapabilities caps;
@@ -55,6 +55,8 @@ TEST(OptimizeMoeAndPagedTest, Step0_OpMask128BitBackwardsCompatibility) {
     EXPECT_FALSE(caps.supports_op(OpType::LINEAR));
     EXPECT_FALSE(caps.supports_op(OpType::TOPK));
     EXPECT_FALSE(caps.supports_op(OpType::MOE_DISPATCH));
+    EXPECT_FALSE(caps.supports_op(OpType::PAD));
+    EXPECT_FALSE(caps.supports_op(OpType::GATHER));
     EXPECT_FALSE(static_cast<bool>(caps.supported_ops_mask));
 
     caps.supported_ops_mask = ~0ULL;
@@ -62,6 +64,8 @@ TEST(OptimizeMoeAndPagedTest, Step0_OpMask128BitBackwardsCompatibility) {
     EXPECT_TRUE(caps.supports_op(OpType::SPATIAL_2D));
     EXPECT_TRUE(caps.supports_op(OpType::TOPK));
     EXPECT_TRUE(caps.supports_op(OpType::MOE_DISPATCH));
+    EXPECT_TRUE(caps.supports_op(OpType::PAD));
+    EXPECT_TRUE(caps.supports_op(OpType::GATHER));
     EXPECT_TRUE(static_cast<bool>(caps.supported_ops_mask));
 
     // Legacy 64-bit mask &= ~(1ULL << idx) compiles and disables low ops cleanly
@@ -69,20 +73,22 @@ TEST(OptimizeMoeAndPagedTest, Step0_OpMask128BitBackwardsCompatibility) {
     EXPECT_FALSE(caps.supports_op(OpType::BIDIR_ATTENTION));
     EXPECT_TRUE(caps.supports_op(OpType::LINEAR));
 
-    // High-bit (>63) allow/disallow
+    // High-bit (>=64) allow/disallow
     caps.supported_ops_mask = 0;
-    caps.allow_op(OpType::TOPK);
-    EXPECT_TRUE(caps.supports_op(OpType::TOPK));
-    EXPECT_FALSE(caps.supports_op(OpType::MOE_DISPATCH));
-    caps.allow_op(OpType::MOE_DISPATCH);
-    EXPECT_TRUE(caps.supports_op(OpType::MOE_DISPATCH));
-    caps.disallow_op(OpType::TOPK);
-    EXPECT_FALSE(caps.supports_op(OpType::TOPK));
-    EXPECT_TRUE(caps.supports_op(OpType::MOE_DISPATCH));
+    caps.allow_op(OpType::PAD);
+    EXPECT_TRUE(caps.supports_op(OpType::PAD));
+    EXPECT_FALSE(caps.supports_op(OpType::GATHER));
+    caps.allow_op(OpType::GATHER);
+    EXPECT_TRUE(caps.supports_op(OpType::GATHER));
+    caps.disallow_op(OpType::PAD);
+    EXPECT_FALSE(caps.supports_op(OpType::PAD));
+    EXPECT_TRUE(caps.supports_op(OpType::GATHER));
 
-    EXPECT_EQ(op_bit(OpType::SPATIAL_2D), uint64_t{1} << 63);
-    EXPECT_EQ(op_bit(OpType::TOPK), OpMask(0ULL, 1ULL << 0));
-    EXPECT_EQ(op_bit(OpType::MOE_DISPATCH), OpMask(0ULL, 1ULL << 1));
+    EXPECT_EQ(op_bit(OpType::MOE_DISPATCH), uint64_t{1} << 63);
+    EXPECT_EQ(op_bit(OpType::CONV3D), OpMask(0ULL, 1ULL << 0));
+    EXPECT_EQ(op_bit(OpType::CONV_TRANSPOSE_1D), OpMask(0ULL, 1ULL << 1));
+    EXPECT_EQ(op_bit(OpType::PAD), OpMask(0ULL, 1ULL << 2));
+    EXPECT_EQ(op_bit(OpType::GATHER), OpMask(0ULL, 1ULL << 3));
     EXPECT_EQ(all_ops_mask(), ~uint64_t{0});
 }
 

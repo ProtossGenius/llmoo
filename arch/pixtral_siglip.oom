@@ -166,9 +166,9 @@ fn forward(a: Arch, patches: f32[B, L, a.n_embd]) -> f32[B, _, a.n_vocab] {
         return normed >> linear(a.mm_input_proj);
     }
 
-    // 2. InternVL style: 2x2 pixel-unshuffle spatial_merge -> optional input norm -> mm.1 -> GELU -> mm.3
+    // 2. InternVL style: 2x2 pixel-unshuffle reshape(4*D) -> optional input norm -> mm.1 -> GELU -> mm.3
     if exists(a.mm_3) && exists(a.mm_1) {
-        let merged = x >> spatial_merge();
+        let merged = x >> reshape(4 * a.n_embd);
         let normed = exists(a.mm_input_norm)
             ? (exists(a.mm_input_norm_bias)
                 ? (merged >> layernorm(a.mm_input_norm, a.mm_input_norm_bias, eps=a.norm_eps))
@@ -182,17 +182,17 @@ fn forward(a: Arch, patches: f32[B, L, a.n_embd]) -> f32[B, _, a.n_vocab] {
             : (h_mm >> linear(a.mm_3));
     }
 
-    // 3. Mistral-Small-3.1 Pixtral style: RMSNorm -> 2x2 spatial_merge -> patch_merger -> 2-layer GELU MLP
+    // 3. Mistral-Small-3.1 Pixtral style: RMSNorm -> 2x2 reshape(4*D) -> patch_merger -> 2-layer GELU MLP
     let mut feat: f32[B, _, a.n_embd] = x;
     if exists(a.mm_patch_merger) {
         let pre_m = exists(a.mm_input_norm)
             ? (feat >> rmsnorm(a.mm_input_norm, eps=a.norm_eps))
             : feat;
-        feat = pre_m >> spatial_merge() >> linear(a.mm_patch_merger);
+        feat = pre_m >> reshape(4 * a.n_embd) >> linear(a.mm_patch_merger);
     }
 
     if exists(a.mm_1) {
-        let m_in = (a.use_spatial_merge && !exists(a.mm_patch_merger)) ? (feat >> spatial_merge()) : feat;
+        let m_in = (a.use_spatial_merge && !exists(a.mm_patch_merger)) ? (feat >> reshape(4 * a.n_embd)) : feat;
         let n_in = (exists(a.mm_input_norm) && !exists(a.mm_patch_merger))
             ? (exists(a.mm_input_norm_bias)
                 ? (m_in >> layernorm(a.mm_input_norm, a.mm_input_norm_bias, eps=a.norm_eps))

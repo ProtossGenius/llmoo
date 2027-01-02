@@ -2,6 +2,8 @@
 
 @arch("ltx2_5_upsampler")
 
+import "blocks/depth_to_space_3d.oom" as d2s3d;
+
 fn arch(cfg: Config) -> Arch {
     let in_ch  = cfg.int("in_ch", 128);
     let mid_ch = cfg.int("mid_ch", 1024);
@@ -61,7 +63,7 @@ fn forward(a: Arch, latents: bf16[.., a.in_ch], vae_mean: bf16[1, a.in_ch], vae_
 
     x = x
         >> conv2d(a.up_conv, a.up_conv_b, padding=1)
-        >> depth_to_space_3d(up_t=1, up_h=2, up_w=2);
+        >> d2s3d(c_out=a.mid_ch, up_t=1, up_h=2, up_w=2);
 
     for l in 0..a.n_res {
         let b = a.post_res[l];

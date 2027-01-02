@@ -2,6 +2,8 @@
 
 @arch("ltx2_5_vae")
 
+import "blocks/depth_to_space_3d.oom" as d2s3d;
+
 fn arch(cfg: Config) -> Arch {
     let lat_ch = cfg.int("lat_ch", 128);
     let c0     = cfg.int("c0", 1024);
@@ -64,73 +66,89 @@ fn arch(cfg: Config) -> Arch {
 
 fn forward(a: Arch, latents: f32[.., a.lat_ch]) -> f32[.., 3] {
     let mut x = (latents * a.vae_std + a.vae_mean)
-        >> conv3d(a.conv_in, a.conv_in_b, padding=1, pad_mode="replicate_t");
+        >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+        >> conv3d(a.conv_in, a.conv_in_b, pad=[0, 1, 1]);
 
     for l in 0..2 {
         let b = a.up0[l];
         let h = x >> rmsnorm(eps=1e-8) >> silu()
-                  >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="replicate_t")
+                  >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+                  >> conv3d(b.c1_w, b.c1_b, pad=[0, 1, 1])
                   >> rmsnorm(eps=1e-8) >> silu()
-                  >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="replicate_t");
+                  >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+                  >> conv3d(b.c2_w, b.c2_b, pad=[0, 1, 1]);
         x = x + h;
     }
 
     let mut x1 = x
-        >> conv3d(a.up1_w, a.up1_b, padding=1, pad_mode="replicate_t")
-        >> depth_to_space_3d(up_t=2, up_h=2, up_w=2, drop_t=1);
+        >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+        >> conv3d(a.up1_w, a.up1_b, pad=[0, 1, 1])
+        >> d2s3d(c_out=a.c1, up_t=2, up_h=2, up_w=2, drop_t=1);
 
     for l in 0..2 {
         let b = a.up2[l];
         let h = x1 >> rmsnorm(eps=1e-8) >> silu()
-                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="replicate_t")
+                   >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+                   >> conv3d(b.c1_w, b.c1_b, pad=[0, 1, 1])
                    >> rmsnorm(eps=1e-8) >> silu()
-                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="replicate_t");
+                   >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+                   >> conv3d(b.c2_w, b.c2_b, pad=[0, 1, 1]);
         x1 = x1 + h;
     }
 
     let mut x2 = x1
-        >> conv3d(a.up3_w, a.up3_b, padding=1, pad_mode="replicate_t")
-        >> depth_to_space_3d(up_t=2, up_h=2, up_w=2, drop_t=1);
+        >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+        >> conv3d(a.up3_w, a.up3_b, pad=[0, 1, 1])
+        >> d2s3d(c_out=a.c1, up_t=2, up_h=2, up_w=2, drop_t=1);
 
     for l in 0..4 {
         let b = a.up4[l];
         let h = x2 >> rmsnorm(eps=1e-8) >> silu()
-                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="replicate_t")
+                   >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+                   >> conv3d(b.c1_w, b.c1_b, pad=[0, 1, 1])
                    >> rmsnorm(eps=1e-8) >> silu()
-                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="replicate_t");
+                   >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+                   >> conv3d(b.c2_w, b.c2_b, pad=[0, 1, 1]);
         x2 = x2 + h;
     }
 
     let mut x3 = x2
-        >> conv3d(a.up5_w, a.up5_b, padding=1, pad_mode="replicate_t")
-        >> depth_to_space_3d(up_t=2, up_h=1, up_w=1, drop_t=1);
+        >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+        >> conv3d(a.up5_w, a.up5_b, pad=[0, 1, 1])
+        >> d2s3d(c_out=a.c2, up_t=2, up_h=1, up_w=1, drop_t=1);
 
     for l in 0..6 {
         let b = a.up6[l];
         let h = x3 >> rmsnorm(eps=1e-8) >> silu()
-                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="replicate_t")
+                   >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+                   >> conv3d(b.c1_w, b.c1_b, pad=[0, 1, 1])
                    >> rmsnorm(eps=1e-8) >> silu()
-                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="replicate_t");
+                   >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+                   >> conv3d(b.c2_w, b.c2_b, pad=[0, 1, 1]);
         x3 = x3 + h;
     }
 
     let mut x4 = x3
-        >> conv3d(a.up7_w, a.up7_b, padding=1, pad_mode="replicate_t")
-        >> depth_to_space_3d(up_t=1, up_h=2, up_w=2, drop_t=0);
+        >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+        >> conv3d(a.up7_w, a.up7_b, pad=[0, 1, 1])
+        >> d2s3d(c_out=a.c3, up_t=1, up_h=2, up_w=2, drop_t=0);
 
     for l in 0..4 {
         let b = a.up8[l];
         let h = x4 >> rmsnorm(eps=1e-8) >> silu()
-                   >> conv3d(b.c1_w, b.c1_b, padding=1, pad_mode="replicate_t")
+                   >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+                   >> conv3d(b.c1_w, b.c1_b, pad=[0, 1, 1])
                    >> rmsnorm(eps=1e-8) >> silu()
-                   >> conv3d(b.c2_w, b.c2_b, padding=1, pad_mode="replicate_t");
+                   >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+                   >> conv3d(b.c2_w, b.c2_b, pad=[0, 1, 1]);
         x4 = x4 + h;
     }
 
     let rgb = x4
         >> rmsnorm(eps=1e-8) >> silu()
-        >> conv3d(a.conv_out, a.conv_out_b, padding=1, pad_mode="replicate_t")
-        >> depth_to_space_3d(up_t=1, up_h=4, up_w=4, mode="ltx_unpatchify");
+        >> pad(t=[1, 1], h=[0, 0], w=[0, 0], mode="replicate")
+        >> conv3d(a.conv_out, a.conv_out_b, pad=[0, 1, 1])
+        >> d2s3d(c_out=3, up_t=1, up_h=4, up_w=4, mode="ltx_unpatchify");
 
     return ((rgb + 1.0) * 0.5) >> clamp(0.0, 1.0);
 }

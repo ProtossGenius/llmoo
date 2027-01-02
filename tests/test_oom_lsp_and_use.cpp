@@ -1086,7 +1086,9 @@ TEST(OomLspAndUseTest, CompletionSnippetsPlaceCursorInsideParenthesesForRequired
         {"add",             "add(${1:x})"},
         {"mul",             "mul(${1:other})"},
         {"scale",           "scale(${1:1.0})"},
-        {"logit_softcap",   "logit_softcap(${1:30.0})"},
+        {"pad",             "pad(${1:1}, ${2:1}, mode=\"${3:replicate}\")"},
+        {"gather",          "gather(${1:idx}, axis=${2:-2})"},
+        {"permute",         "permute([${1:0, 2, 1}])"},
         {"slice",           "slice(${1:0}, ${2:dim})"},
         {"split",           "split(${1:3})"},
         {"conv1d",          "conv1d(${1:w}, ${2:b}, stride=${3:1}, padding=${4:1})"},
@@ -1103,7 +1105,7 @@ TEST(OomLspAndUseTest, CompletionSnippetsPlaceCursorInsideParenthesesForRequired
 
     const std::vector<std::string> zero_arg_pipe_ops = {
         "relu", "gelu", "silu", "sigmoid", "rope_neox",
-        "slice_qkv", "spatial_merge", "mean_pool", "l2_norm"
+        "slice_qkv", "mean_pool", "l2_norm"
     };
     for (const auto& op : zero_arg_pipe_ops) {
         ASSERT_TRUE(pipe_map.count(op)) << "Missing zero-arg pipeline op: " << op;

@@ -77,7 +77,8 @@ TEST(IrRegressionTest, VisionOpsBlockPrefillLastTokenSlice) {
     ASSERT_TRUE(llmoo::compile_ir(ir, vcfg, shapes, make_full_caps(), compiled, &err)) << err;
     int spatial_merge_idx = -1;
     for (size_t i = 0; i < compiled.ir.ops.size(); ++i) {
-        if (compiled.ir.ops[i].op == llmoo::OpType::SPATIAL_MERGE) {
+        if (compiled.ir.ops[i].op == llmoo::OpType::REPEAT &&
+            compiled.ir.ops[i].attr.reshape_dim == 4 * 1152) {
             spatial_merge_idx = static_cast<int>(i);
         }
     }
@@ -110,7 +111,7 @@ TEST(IrRegressionTest, FusedRopeCacheRespectsExtraConsumers) {
         ra.head_dim = 32;
         g.tokens >> llmoo::embedding("emb.weight") >> llmoo::rope_neox(ra)
                  >> llmoo::cache_append(kc) >> llmoo::linear("head.weight")
-                 >> llmoo::logit_softcap(30.0f) >> g.logits;
+                 >> llmoo::scale(1.0f / 30.0f) >> llmoo::tanh() >> llmoo::scale(30.0f) >> g.logits;
 
         llmoo::CompiledIR compiled;
         std::string err;
@@ -131,7 +132,7 @@ TEST(IrRegressionTest, FusedRopeCacheRespectsExtraConsumers) {
         llmoo::Slot rk = g.tokens >> llmoo::embedding("emb.weight") >> llmoo::rope_neox(ra);
         llmoo::Slot ka = rk >> llmoo::cache_append(kc);
         rk >> llmoo::ew_add(ka) >> llmoo::linear("head.weight")
-           >> llmoo::logit_softcap(30.0f) >> g.logits;
+           >> llmoo::scale(1.0f / 30.0f) >> llmoo::tanh() >> llmoo::scale(30.0f) >> g.logits;
 
         llmoo::CompiledIR compiled;
         std::string err;
@@ -191,7 +192,7 @@ TEST(IrRegressionTest, SliceQkvShapesAndDivisibleBy3Validation) {
         llmoo::GraphBuilder g("ok_qkv");
         llmoo::Slot k = g.temp_var(), v = g.temp_var();
         llmoo::Slot q = g.inputs >> llmoo::slice_qkv(k, v);
-        q >> llmoo::ew_add(k) >> llmoo::ew_add(v) >> llmoo::logit_softcap(10.0f) >> g.logits;
+        q >> llmoo::ew_add(k) >> llmoo::ew_add(v) >> llmoo::tanh() >> g.logits;
 
         llmoo::CompiledIR compiled;
         std::string err;
@@ -206,7 +207,7 @@ TEST(IrRegressionTest, SliceQkvShapesAndDivisibleBy3Validation) {
         bad_cfg.set("input_dim", 95);
         llmoo::GraphBuilder g("bad_qkv");
         llmoo::Slot k = g.temp_var(), v = g.temp_var();
-        g.inputs >> llmoo::slice_qkv(k, v) >> llmoo::logit_softcap(10.0f) >> g.logits;
+        g.inputs >> llmoo::slice_qkv(k, v) >> llmoo::tanh() >> g.logits;
 
         llmoo::CompiledIR compiled;
         std::string err;
@@ -226,7 +227,7 @@ TEST(IrRegressionTest, StaticShapeValidationRejectsInvalidGraphs) {
 
     {
         llmoo::GraphBuilder g("slice_oob");
-        g.inputs >> llmoo::slice_feat(12, 8) >> llmoo::logit_softcap(10.0f) >> g.logits;
+        g.inputs >> llmoo::slice_feat(12, 8) >> llmoo::tanh() >> g.logits;
         llmoo::CompiledIR compiled;
         std::string err;
         EXPECT_FALSE(llmoo::compile_ir(g.build(), cfg, {}, compiled, &err));
@@ -238,7 +239,7 @@ TEST(IrRegressionTest, StaticShapeValidationRejectsInvalidGraphs) {
         llmoo::OpAttr ra;
         ra.n_head   = 2;
         ra.head_dim = 7;
-        g.inputs >> llmoo::rope_neox(ra) >> llmoo::logit_softcap(10.0f) >> g.logits;
+        g.inputs >> llmoo::rope_neox(ra) >> llmoo::tanh() >> g.logits;
         llmoo::CompiledIR compiled;
         std::string err;
         EXPECT_FALSE(llmoo::compile_ir(g.build(), cfg, {}, compiled, &err));
@@ -248,7 +249,7 @@ TEST(IrRegressionTest, StaticShapeValidationRejectsInvalidGraphs) {
     {
         llmoo::GraphBuilder g("unused_cache");
         (void)g.cached_var("orphan_cache");
-        g.inputs >> llmoo::logit_softcap(10.0f) >> g.logits;
+        g.inputs >> llmoo::tanh() >> g.logits;
         llmoo::CompiledIR compiled;
         std::string err;
         EXPECT_FALSE(llmoo::compile_ir(g.build(), cfg, {}, compiled, &err));
@@ -330,6 +331,8 @@ TEST(Gemma4RegressionTest, Full35LayerE2BTopologyAndScaling) {
     int n_global_rope_freqs = 0;
     int n_gqa_scale_1 = 0;
     int n_softcap = 0;
+    bool found_softcap_inv = false;
+    bool found_softcap_mul = false;
     bool found_embd_sqrt_scale = false;
     const float expected_embd_scale = std::sqrt(1536.0f);
 
@@ -344,9 +347,14 @@ TEST(Gemma4RegressionTest, Full35LayerE2BTopologyAndScaling) {
         if (op.op == llmoo::OpType::GQA_ATTENTION) {
             if (std::fabs(op.attr.scale - 1.0f) < 1e-6f) ++n_gqa_scale_1;
         }
-        if (op.op == llmoo::OpType::LOGIT_SOFTCAP) {
+        if (op.op == llmoo::OpType::TANH) {
             ++n_softcap;
-            EXPECT_NEAR(op.attr.softcap, 30.0f, 1e-5f);
+        }
+        if (op.op == llmoo::OpType::SCALE && std::fabs(op.attr.scale - (1.0f / 30.0f)) < 1e-5f) {
+            found_softcap_inv = true;
+        }
+        if (op.op == llmoo::OpType::SCALE && std::fabs(op.attr.scale - 30.0f) < 1e-5f) {
+            found_softcap_mul = true;
         }
         if (op.op == llmoo::OpType::SCALE && std::fabs(op.attr.scale - expected_embd_scale) < 1e-3f) {
             found_embd_sqrt_scale = true;
@@ -357,6 +365,8 @@ TEST(Gemma4RegressionTest, Full35LayerE2BTopologyAndScaling) {
     EXPECT_GT(n_global_rope_freqs, 0);
     EXPECT_EQ(n_gqa_scale_1, 35);
     EXPECT_EQ(n_softcap, 1);
+    EXPECT_TRUE(found_softcap_inv);
+    EXPECT_TRUE(found_softcap_mul);
     EXPECT_TRUE(found_embd_sqrt_scale);
 }
 
@@ -449,7 +459,7 @@ TEST(BackendRegressionTest, ElemwiseGeGluSoftcapSliceAndIrSwitch) {
     llmoo::Slot gate = g1.inputs >> llmoo::slice_feat(0, 4);
     llmoo::Slot up   = g1.inputs >> llmoo::slice_feat(4, 4);
     up >> llmoo::geglu(gate) >> llmoo::scale(2.0f) >> llmoo::ew_add(gate) >> llmoo::ew_mul(up)
-       >> llmoo::logit_softcap(30.0f) >> g1.logits;
+       >> llmoo::scale(1.0f / 30.0f) >> llmoo::tanh() >> llmoo::scale(30.0f) >> g1.logits;
 
     llmoo::ModelIR ir1 = g1.build();
     llmoo::TensorShapeMap shapes1;
@@ -478,7 +488,7 @@ TEST(BackendRegressionTest, ElemwiseGeGluSoftcapSliceAndIrSwitch) {
 
     llmoo::GraphBuilder g2("reg_ops_2");
     g2.inputs >> llmoo::slice_feat(2, 4) >> llmoo::scale(3.0f)
-              >> llmoo::logit_softcap(10.0f) >> g2.logits;
+              >> llmoo::scale(0.1f) >> llmoo::tanh() >> llmoo::scale(10.0f) >> g2.logits;
 
     llmoo::CompiledIR comp2;
     err.clear();
@@ -636,7 +646,7 @@ TEST(BackendRegressionTest, UnifiedBackendsExecuteTransformerAndVisionOps) {
         ao >> llmoo::ew_add(h)
            >> llmoo::sigmoid()
            >> llmoo::rmsnorm("rn.weight", rn_a)
-           >> llmoo::spatial_merge()
+           >> llmoo::reshape(4 * 16)
            >> llmoo::linear("head.weight")
            >> g.logits;
 

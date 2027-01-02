@@ -94,7 +94,10 @@ TEST(IrCustomBlocksTest, OpCountAndContracts) {
     FAIL() << "LLMOO_HAS_STREAM_PREAD must be defined";
 #endif
     EXPECT_GE(llmoo::kOpTypeCount, 64u);
-    EXPECT_EQ(llmoo::op_bit(OpType::SPATIAL_2D), uint64_t{1} << 63);
+    EXPECT_EQ(llmoo::op_bit(OpType::SPATIAL_2D),
+              uint64_t{1} << static_cast<uint8_t>(OpType::SPATIAL_2D));
+    EXPECT_EQ(llmoo::op_bit(OpType::PAD),
+              llmoo::OpMask(0ULL, 1ULL << (static_cast<uint8_t>(OpType::PAD) - 64u)));
     EXPECT_EQ(llmoo::all_ops_mask(), ~uint64_t{0});
     EXPECT_TRUE(llmoo::op_traits(OpType::TANH).is_elementwise);
     EXPECT_TRUE(llmoo::op_traits(OpType::TANH).supports_inplace);

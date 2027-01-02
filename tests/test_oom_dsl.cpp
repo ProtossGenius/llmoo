@@ -2,6 +2,7 @@
 #include "llmoo/oom/compiler.hpp"
 #include "llmoo/oom/typechecker.hpp"
 #include <gtest/gtest.h>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -1406,10 +1407,21 @@ TEST(OomDslTest, TupleReturnAndNewVideoAudioOpsParityCpuVsMlx) {
         pm.tensors.push_back(std::move(rt));
     };
 
-    // 1. Multi-output tuple return + @optimize(forward) schedule + adaln_modulate / gate_scale /
-    //    apply_rope / slice_qkv(head_dim) / weight_tensor / slice_rows / 3-way concat / repeat(block=1) / gelu(tanh=true) / weightless layernorm
+    const std::string arch_dir = []() -> std::string {
+#ifdef LLMOO_SOURCE_DIR
+        return (std::filesystem::path(LLMOO_SOURCE_DIR) / "arch").string();
+#else
+        return "arch";
+#endif
+    }();
+
+    // 1. Multi-output tuple return + @optimize(forward) schedule + pure-.oom blocks (adaln_modulate / apply_rope) /
+    //    slice_qkv(head_dim) / weight_tensor / slice_rows / 3-way concat / repeat(block=1) / gelu(tanh=true) / weightless layernorm
     const char* kTupleAndDiTOpsOom = R"oom(
 @arch("test_tuple_dit_ops")
+
+import "blocks/adaln_modulate.oom" as adaln;
+import "blocks/apply_rope.oom" as rope_apply;
 
 fn arch(cfg: Config) -> Arch {
     let n_head = cfg.int("n_head", 2);
@@ -1420,9 +1432,11 @@ fn arch(cfg: Config) -> Arch {
     weight reg("reg"):          f32[d, 2];
     weight qkv_w("qkv.weight"): f32[d, 3 * d];
     weight gate_w("gate.weight"): f32[d, n_head];
-    weight tab("table"):        f32[3 * d];
     weight proj1("proj1.weight"): f32[d, d2];
     weight proj2("proj2.weight"): f32[d, d2];
+
+    block ada_t:     adaln("") mapping { "scale_shift_table": "table" };
+    block ada_notab: adaln("__none__.");
 }
 
 @optimize(forward)
@@ -1449,17 +1463,17 @@ fn forward(
     let y_only = cat >> slice_rows(row_rng);
 
     let xn = x_only >> layernorm(eps=1e-6)
-                    >> adaln_modulate(mod_v, table=a.tab, scale_off=0, shift_off=1, idx=idx_s);
+                    >> a.ada_t(mod_v, idx_s, dim=a.d, scale_off=0, shift_off=1);
     let (q, k, v) = (xn >> linear(a.qkv_w)) >> slice_qkv(head_dim=a.head_dim);
-    let qr = q >> apply_rope(cos_t, sin_t, head_dim=a.head_dim, n_head=a.n_head, rotary=1.0);
-    let kr = k >> apply_rope(cos_t, sin_t, head_dim=a.head_dim, n_head=a.n_head, rotary=1.0);
+    let qr = q >> rope_apply(cos_t, sin_t, head_dim=a.head_dim, n_head=a.n_head, rotary=1.0);
+    let kr = k >> rope_apply(cos_t, sin_t, head_dim=a.head_dim, n_head=a.n_head, rotary=1.0);
     let g = (xn >> linear(a.gate_w) >> sigmoid() >> scale(2.0)) >> repeat(a.head_dim, block=1);
     let h1 = ((qr + kr + v) * g) >> gelu(tanh=true)
-                                 >> gate_scale(mod_v, table=a.tab, gate_off=2, idx=idx_s);
+                                 >> a.ada_t(mod_v, idx_s, dim=a.d, scale_off=2, gate_only=true);
     let out1 = (x_only + h1) >> linear(a.proj1);
 
     let yn = y_only >> layernorm(eps=1e-6)
-                    >> adaln_modulate(mod_v, scale_off=0, shift_off=1, idx=idx_1);
+                    >> a.ada_notab(mod_v, idx_1, dim=a.d, scale_off=0, shift_off=1);
     let out2 = yn >> linear(a.proj2);
     return (out1, out2);
 }
@@ -1477,7 +1491,7 @@ fn forward(
 
         llmoo::ModelIR ir;
         std::string err;
-        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kTupleAndDiTOpsOom, pm.cfg, pm.weight_shapes, ir, &err)) << err;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kTupleAndDiTOpsOom, pm.cfg, pm.weight_shapes, ir, &err, arch_dir)) << err;
         ASSERT_EQ(ir.output_slots.size(), 2u);
         EXPECT_EQ(ir.output_slots[0], "logits");
         EXPECT_EQ(ir.output_slots[1], "logits_1");
@@ -1532,9 +1546,11 @@ fn forward(
         }
     }
 
-    // 2. Conv3D (replicate_t, causal_reflect_hw, asym_down2_hw) + DepthToSpace3D (drop_t & ltx_unpatchify)
+    // 2. Explicit pad + Conv3D + pure-.oom DepthToSpace3D (drop_t & ltx_unpatchify)
     const char* kConv3dD2sOom = R"oom(
 @arch("test_conv3d_d2s")
+
+import "blocks/depth_to_space_3d.oom" as d2s3d;
 
 fn arch(cfg: Config) -> Arch {
     let cin = cfg.int("cin", 4);
@@ -1548,11 +1564,16 @@ fn arch(cfg: Config) -> Arch {
 }
 
 fn forward(a: Arch, x: f32[.., a.cin]) -> f32[.., 4] {
-    let h1 = x >> conv3d(a.c1_w, a.c1_b, pad_t=1, pad_h=1, pad_w=1, pad_mode="replicate_t")
-               >> depth_to_space_3d(up_t=2, up_h=2, up_w=2, drop_t=1);
-    let h2 = h1 >> conv3d(a.c2_w, a.c2_b, pad_t=1, pad_h=1, pad_w=1, pad_mode="causal_reflect_hw")
-                >> depth_to_space_3d(up_t=1, up_h=2, up_w=2, mode="ltx_unpatchify");
-    let h3 = h2 >> conv3d(a.c3_w, a.c3_b, stride_t=1, stride_h=2, stride_w=2, pad_mode="asym_down2_hw");
+    let h1 = x >> pad(t=[1, 1], mode="replicate")
+               >> conv3d(a.c1_w, a.c1_b, pad_t=0, pad_h=1, pad_w=1)
+               >> d2s3d(c_out=2, up_t=2, up_h=2, up_w=2, drop_t=1);
+    let h2 = h1 >> pad(t=[2, 0], mode="constant")
+                >> pad(h=[1, 1], w=[1, 1], mode="reflect")
+                >> conv3d(a.c2_w, a.c2_b)
+                >> d2s3d(c_out=2, up_t=1, up_h=2, up_w=2, mode="ltx_unpatchify");
+    let h3 = h2 >> pad(t=[2, 0], mode="constant")
+                >> pad(h=[0, 1], w=[0, 1], mode="reflect")
+                >> conv3d(a.c3_w, a.c3_b, stride_t=1, stride_h=2, stride_w=2);
     return h3;
 }
 )oom";
@@ -1569,7 +1590,7 @@ fn forward(a: Arch, x: f32[.., a.cin]) -> f32[.., 4] {
 
         llmoo::ModelIR ir;
         std::string err;
-        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kConv3dD2sOom, pm.cfg, pm.weight_shapes, ir, &err)) << err;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kConv3dD2sOom, pm.cfg, pm.weight_shapes, ir, &err, arch_dir)) << err;
 
         auto run_backend = [&](const std::string& bname, std::vector<float>& out) -> bool {
             auto be = llmoo::create_backend(bname);
@@ -1604,27 +1625,33 @@ fn forward(a: Arch, x: f32[.., a.cin]) -> f32[.., 4] {
         }
     }
 
-    // 3. ConvTranspose1D + SnakeBeta (with & without anti-aliased 12-tap filters)
+    // 3. ConvTranspose1D + pure-.oom SnakeBeta1d (with & without anti-aliased 12-tap filters)
     const char* kAudioOpsOom = R"oom(
 @arch("test_audio_ops")
+
+import "blocks/snake_beta1d.oom" as snake_beta1d;
 
 fn arch(cfg: Config) -> Arch {
     let cin = cfg.int("cin", 4);
     let cout = cfg.int("cout", 4);
     weight up_w("up.weight"):       f32[cin, 4, cout];
     weight up_b("up.bias"):         f32[cout];
-    weight a1("s1.alpha"):          f32[cout];
-    weight b1("s1.beta"):           f32[cout];
-    weight uf("s1.up_filter"):      f32[12, 1, 1];
-    weight df("s1.down_filter"):    f32[12, 1, 1];
-    weight a2("s2.alpha"):          f32[cout];
-    weight b2("s2.beta"):           f32[cout];
+    block s1: snake_beta1d("s1.") mapping {
+        "act.alpha": "alpha",
+        "act.beta": "beta",
+        "upsample.filter": "up_filter",
+        "downsample.lowpass.filter": "down_filter"
+    };
+    block s2: snake_beta1d("s2.") mapping {
+        "act.alpha": "alpha",
+        "act.beta": "beta"
+    };
 }
 
 fn forward(a: Arch, x: f32[.., a.cin]) -> f32[.., a.cout] {
     let h = x >> conv_transpose1d(a.up_w, a.up_b, stride=2, padding=1)
-              >> snake_beta(a.a1, a.b1, a.uf, a.df)
-              >> snake_beta(a.a2, a.b2);
+              >> a.s1(channels=a.cout)
+              >> a.s2(channels=a.cout);
     return h;
 }
 )oom";
@@ -1643,7 +1670,7 @@ fn forward(a: Arch, x: f32[.., a.cin]) -> f32[.., a.cout] {
 
         llmoo::ModelIR ir;
         std::string err;
-        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kAudioOpsOom, pm.cfg, pm.weight_shapes, ir, &err)) << err;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kAudioOpsOom, pm.cfg, pm.weight_shapes, ir, &err, arch_dir)) << err;
 
         auto run_backend = [&](const std::string& bname, std::vector<float>& out) -> bool {
             auto be = llmoo::create_backend(bname);

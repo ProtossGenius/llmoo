@@ -500,9 +500,13 @@ TEST(CpuThreadPoolTest, OneThreadVsMultiThreadExactEquivalenceAllFormatsAndOps) 
             g.ops.push_back(std::move(ln));
         }
         {
-            auto sc = make_op(llmoo::OpType::LOGIT_SOFTCAP, "y1", "", "", "logits");
-            sc.attr.softcap = 30.0f;
-            g.ops.push_back(std::move(sc));
+            auto sc0 = make_op(llmoo::OpType::SCALE, "y1", "", "", "y1_sc");
+            sc0.attr.scale = 1.0f / 30.0f;
+            g.ops.push_back(std::move(sc0));
+            g.ops.push_back(make_op(llmoo::OpType::TANH, "y1_sc", "", "", "y1_th"));
+            auto sc1 = make_op(llmoo::OpType::SCALE, "y1_th", "", "", "logits");
+            sc1.attr.scale = 30.0f;
+            g.ops.push_back(std::move(sc1));
         }
 
         llmoo::CompiledIR compiled;
@@ -602,9 +606,13 @@ TEST(CpuThreadPoolTest, OneThreadVsMultiThreadExactEquivalenceAllFormatsAndOps) 
         g.ops.push_back(make_op(llmoo::OpType::EMBEDDING, "tokens", "", "", "x", "token_embd.weight", "", -1));
         g.ops.push_back(make_op(llmoo::OpType::LINEAR, "x", "", "", "raw_logits", "token_embd.weight", "", -1));
         {
-            auto sc = make_op(llmoo::OpType::LOGIT_SOFTCAP, "raw_logits", "", "", "logits", "", "", -1);
-            sc.attr.softcap = 30.0f;
-            g.ops.push_back(std::move(sc));
+            auto sc0 = make_op(llmoo::OpType::SCALE, "raw_logits", "", "", "raw_logits_sc", "", "", -1);
+            sc0.attr.scale = 1.0f / 30.0f;
+            g.ops.push_back(std::move(sc0));
+            g.ops.push_back(make_op(llmoo::OpType::TANH, "raw_logits_sc", "", "", "raw_logits_th", "", "", -1));
+            auto sc1 = make_op(llmoo::OpType::SCALE, "raw_logits_th", "", "", "logits", "", "", -1);
+            sc1.attr.scale = 30.0f;
+            g.ops.push_back(std::move(sc1));
         }
 
         llmoo::CompiledIR compiled;
@@ -645,11 +653,11 @@ TEST(CpuThreadPoolTest, OneThreadVsMultiThreadExactEquivalenceAllFormatsAndOps) 
         EXPECT_TRUE(saw_q8);
         backend->set_profiling_enabled(false);
 
-        // Execute split subgraph: [0, 1) -> slot "x", then [1, 3) -> "logits"
+        // Execute split subgraph: [0, 1) -> slot "x", then [1, N) -> "logits"
         std::unordered_map<std::string, std::vector<float>> empty_in, mid_out, final_out;
         ASSERT_TRUE(backend->execute_subgraph(compiled, 0, 1, toks, 0, empty_in, mid_out));
         ASSERT_TRUE(mid_out.count("x") > 0);
-        ASSERT_TRUE(backend->execute_subgraph(compiled, 1, 3, toks, 0, mid_out, final_out));
+        ASSERT_TRUE(backend->execute_subgraph(compiled, 1, static_cast<int>(compiled.ir.ops.size()), toks, 0, mid_out, final_out));
         ASSERT_TRUE(final_out.count("logits") > 0);
         const auto& all_sub = final_out.at("logits");
         ASSERT_EQ(all_sub.size(), static_cast<size_t>(toks.size()) * static_cast<size_t>(V_BIG));

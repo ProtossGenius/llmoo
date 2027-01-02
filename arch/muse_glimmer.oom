@@ -99,5 +99,5 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     return x >> rmsnorm(a.output_norm, eps=a.rms_norm_eps)
              >> linear(a.output)
              >> scale(a.logit_scale)
-             >> logit_softcap(a.softcap);
+             >> scale(1.0 / a.softcap) >> tanh() >> scale(a.softcap);
 }

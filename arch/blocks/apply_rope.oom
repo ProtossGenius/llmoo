@@ -1,0 +1,47 @@
+// Pure .oom Rotary Positional Embedding (RoPE) Application.
+// Composed strictly from orthogonal primitives: N-D RESHAPE + SLICE + broadcast arithmetic + CONCAT.
+// Supports full & partial rotary (rotary < 1.0), per-head & shared cos/sin tables, and split-half / interleaved layouts.
+//
+// Usage:
+//   import "blocks/apply_rope.oom" as rope_apply;
+//   q >> rope_apply(cos_t, sin_t, head_dim=a.head_dim, n_head=a.n_head, rotary=1.0, interleaved=false)
+
+fn arch(cfg: Config) -> Arch {
+    let head_dim    = cfg.int("head_dim", 128);
+    let n_head      = cfg.int("n_head", 16);
+    let rotary      = cfg.float("rotary", 1.0);
+    let interleaved = cfg.bool("interleaved", false);
+}
+
+fn forward(a: Arch, x: f32[.., a.n_head * a.head_dim], cos_t: f32[.., _], sin_t: f32[.., _]) -> f32[.., a.n_head * a.head_dim] {
+    let rot_dim = (a.rotary < 0.9999) ? ((int(float(a.head_dim) * a.rotary + 0.5) / 2) * 2) : a.head_dim;
+    let half    = rot_dim / 2;
+
+    let x4 = x >> reshape([0, a.n_head, a.head_dim]);
+    let c4 = cos_t >> reshape([0, -1, half]);
+    let s4 = sin_t >> reshape([0, -1, half]);
+
+    let xr = (rot_dim < a.head_dim) ? (x4 >> slice(0, rot_dim, axis=-1)) : x4;
+    let mut yrot: f32[..] = xr;
+    if a.interleaved {
+        let xp = xr >> reshape([0, half, 2]);
+        let x0 = xp >> slice(0, 1, axis=-1);
+        let x1 = xp >> slice(1, 1, axis=-1);
+        let c5 = c4 >> reshape([0, half, 1]);
+        let s5 = s4 >> reshape([0, half, 1]);
+        let y0 = x0 * c5 - x1 * s5;
+        let y1 = x1 * c5 + x0 * s5;
+        yrot = (y0 >> concat(y1, axis=-1)) >> reshape([0, rot_dim]);
+    } else {
+        let x0 = xr >> slice(0, half, axis=-1);
+        let x1 = xr >> slice(half, half, axis=-1);
+        let y0 = x0 * c4 - x1 * s4;
+        let y1 = x1 * c4 + x0 * s4;
+        yrot = y0 >> concat(y1, axis=-1);
+    }
+
+    let y4 = (rot_dim < a.head_dim)
+        ? (yrot >> concat(x4 >> slice(rot_dim, a.head_dim - rot_dim, axis=-1), axis=-1))
+        : yrot;
+    return y4 >> reshape([0, a.n_head * a.head_dim]);
+}

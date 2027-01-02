@@ -2,6 +2,9 @@
 
 @arch("minimax_h3", "hailuo_h3", "minimax_video", "h3_video")
 
+import "blocks/adaln_modulate.oom" as adaln;
+import "blocks/apply_rope.oom" as rope_apply;
+
 fn arch(cfg: Config) -> Arch {
     let n_embd          = cfg.int("n_embd", 5376);
     let n_layer         = cfg.int("n_layer", 50);
@@ -38,6 +41,7 @@ fn arch(cfg: Config) -> Arch {
         weight norm2("norm2.weight"):               f32[n_embd];
         weight fc1_w("mlp.fc1.weight"):             f32[n_embd, 2 * n_ff];
         weight fc2_w("mlp.fc2.weight"):             f32[n_ff, n_embd];
+        block ada: adaln("__none__.");
     }
 
     // Final Modulated Output Heads (FP32 video_out & audio_out)
@@ -48,6 +52,8 @@ fn arch(cfg: Config) -> Arch {
     weight final_v_b("final_layer.video_out.bias"):           f32[patch_out_dim];
     weight final_a_w("final_layer.audio_out.weight"):         f32[n_embd, audio_patch_dim];
     weight final_a_b("final_layer.audio_out.bias"):           f32[audio_patch_dim];
+
+    block ada: adaln("__none__.");
 }
 
 @optimize(forward)
@@ -94,22 +100,22 @@ fn forward(
         let ad = (t_silu >> linear(b.adaln_w, b.adaln_b)) >> reshape(6 * a.n_embd);
 
         let h_sa = h >> rmsnorm(b.norm1, eps=1e-5)
-                     >> adaln_modulate(ad, scale_off=1, shift_off=0, idx=mod_idx);
+                     >> b.ada(ad, mod_idx, dim=a.n_embd, scale_off=1, shift_off=0);
         let (q_raw, k_raw, v) = (h_sa >> linear(b.qkv_w)) >> slice_qkv();
         let q = q_raw >> rmsnorm(b.q_norm, head_dim=a.head_dim, eps=1e-5)
-                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head, rotary=0.75);
+                      >> rope_apply(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head, rotary=0.75);
         let k = k_raw >> rmsnorm(b.k_norm, head_dim=a.head_dim, eps=1e-5)
-                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head, rotary=0.75);
+                      >> rope_apply(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head, rotary=0.75);
         let y_sa = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim)
                      >> linear(b.out_w)
-                     >> gate_scale(ad, gate_off=2, idx=mod_idx);
+                     >> b.ada(ad, mod_idx, dim=a.n_embd, scale_off=2, gate_only=true);
         h = h + y_sa;
 
         let h_ff = h >> rmsnorm(b.norm2, eps=1e-5)
-                     >> adaln_modulate(ad, scale_off=4, shift_off=3, idx=mod_idx);
+                     >> b.ada(ad, mod_idx, dim=a.n_embd, scale_off=4, shift_off=3);
         let (gate, up) = (h_ff >> linear(b.fc1_w)) >> split(2);
         let y_ff = (up >> swiglu(gate)) >> linear(b.fc2_w)
-                                        >> gate_scale(ad, gate_off=5, idx=mod_idx);
+                                        >> b.ada(ad, mod_idx, dim=a.n_embd, scale_off=5, gate_only=true);
         h = h + y_ff;
     }
 
@@ -118,12 +124,12 @@ fn forward(
 
     let v_out = h >> slice_rows(vid_range)
                   >> rmsnorm(a.final_norm, eps=1e-5)
-                  >> adaln_modulate(fad, scale_off=1, shift_off=0, idx=rv_idx)
+                  >> a.ada(fad, rv_idx, dim=a.n_embd, scale_off=1, shift_off=0)
                   >> linear(a.final_v_w, a.final_v_b);
 
     let a_out = h >> slice_rows(aud_range)
                   >> rmsnorm(a.final_norm, eps=1e-5)
-                  >> adaln_modulate(fad, scale_off=1, shift_off=0, idx=ra_idx)
+                  >> a.ada(fad, ra_idx, dim=a.n_embd, scale_off=1, shift_off=0)
                   >> linear(a.final_a_w, a.final_a_b);
 
     return (v_out, a_out);

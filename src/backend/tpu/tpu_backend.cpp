@@ -2791,11 +2791,6 @@ public:
                 }
                 return mb.binary("stablehlo.multiply", x, mb.const_f32(node.attr.scale, x.dims));
             }
-            case OpType::LOGIT_SOFTCAP: {
-                float cap = (node.attr.softcap > 0.0f) ? node.attr.softcap : 30.0f;
-                SsaVal cv = mb.const_f32(cap, x.dims);
-                return mb.binary("stablehlo.multiply", cv, mb.unary("stablehlo.tanh", mb.binary("stablehlo.divide", x, cv)));
-            }
             case OpType::EW_ADD: return mb.binary("stablehlo.add", x, get_w_bcast());
             case OpType::EW_SUB: return mb.binary("stablehlo.subtract", x, get_w_bcast());
             case OpType::EW_MUL: return mb.binary("stablehlo.multiply", x, get_w_bcast());
@@ -3217,16 +3212,6 @@ public:
         }
     }
 
-    void op_SPATIAL_MERGE(const OpNode& node, EmitCtx&) {
-        const SsaVal& x = slots.at(node.in0).ssa;
-        slots[node.out] = SlotVal{mb.reshape(x, {std::max<int64_t>(1, x.dims[0] / 4), x.dims[1] * 4}), "", 0};
-    }
-
-    void op_LOGIT_SOFTCAP(const OpNode& node, EmitCtx&) {
-        const auto& sl = slots.at(node.in0);
-        slots[node.out] = SlotVal{emit_elem_op(node, sl.ssa), sl.valid_rows_ssa, sl.dynamic_cap};
-    }
-
     void emit_binary_slot_or_weight(const OpNode& node, const char* op_name) {
         const auto& sl_a = slots.at(node.in0);
         SsaVal a = sl_a.ssa;
@@ -3610,11 +3595,9 @@ public:
     void op_QSA_ATTENTION(const OpNode& n, EmitCtx&) { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
     void op_SPARSE_MOE(const OpNode& n, EmitCtx&)    { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
     void op_CONV3D(const OpNode& n, EmitCtx&)            { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
-    void op_DEPTH_TO_SPACE_3D(const OpNode& n, EmitCtx&) { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
     void op_CONV_TRANSPOSE_1D(const OpNode& n, EmitCtx&) { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
-    void op_SNAKE_BETA(const OpNode& n, EmitCtx&)        { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
-    void op_APPLY_ROPE(const OpNode& n, EmitCtx&)        { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
-    void op_ADALN_MODULATE(const OpNode& n, EmitCtx&)    { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
+    void op_PAD(const OpNode& n, EmitCtx&)               { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
+    void op_GATHER(const OpNode& n, EmitCtx&)            { if (slots.count(n.in0)) slots[n.out] = slots.at(n.in0); }
 
 #ifdef LLMOO_HAS_OPTIMIZE_OPS
     // Forward-compatible @optimize MoE ops for seamless Wave-2 merge with `optimize-moe-paged`!
@@ -4361,13 +4344,6 @@ bool emit_stablehlo_train_module(const CompiledIR&                              
                                 ? mb.broadcast_2d_pair(fwd.get_weight_f32(node.weight), dy.dims[0], dy.dims[1])
                                 : mb.const_f32(node.attr.scale, dy.dims);
                 accum_slot(node.in0, mb.binary("stablehlo.multiply", dy, sc));
-                break;
-            }
-            case OpType::LOGIT_SOFTCAP: {
-                float cap = (node.attr.softcap > 0.0f) ? node.attr.softcap : 30.0f;
-                SsaVal t  = mb.unary("stablehlo.tanh", mb.binary("stablehlo.divide", x0, mb.const_f32(cap, x0.dims)));
-                SsaVal dt = mb.binary("stablehlo.subtract", mb.const_f32(1.0f, x0.dims), mb.binary("stablehlo.multiply", t, t));
-                accum_slot(node.in0, mb.binary("stablehlo.multiply", dy, dt));
                 break;
             }
             case OpType::RMS_NORM: {
@@ -5207,11 +5183,7 @@ TargetCapabilities TpuBackend::capabilities() const {
     caps.target_name              = "TPU";
     caps.supported_ops_mask       = all_ops_mask();
     caps.disallow_op(OpType::CONV3D);
-    caps.disallow_op(OpType::DEPTH_TO_SPACE_3D);
     caps.disallow_op(OpType::CONV_TRANSPOSE_1D);
-    caps.disallow_op(OpType::SNAKE_BETA);
-    caps.disallow_op(OpType::APPLY_ROPE);
-    caps.disallow_op(OpType::ADALN_MODULATE);
     caps.has_fp16_tensor_core     = true;
     caps.fuse_qkv                 = true;
     caps.fuse_parallel_linear     = true;
@@ -5635,11 +5607,8 @@ bool can_bucket_prefill_ir(const CompiledIR& compiled) {
             case OpType::CONV1D:
             case OpType::CONV2D:
             case OpType::CONV3D:
-            case OpType::DEPTH_TO_SPACE_3D:
             case OpType::CONV_TRANSPOSE_1D:
-            case OpType::SNAKE_BETA:
             case OpType::SPATIAL_2D:
-            case OpType::SPATIAL_MERGE:
             case OpType::REDUCE_MEAN:
             case OpType::REDUCE_SUM:
             case OpType::REDUCE_MAX:
@@ -6503,7 +6472,6 @@ static bool tpu_can_emit_native_backward(const CompiledIR& compiled) {
             case OpType::SWIGLU:
             case OpType::GEGLU:
             case OpType::RESIDUAL_ADD:
-            case OpType::LOGIT_SOFTCAP:
             case OpType::RMS_NORM:
             case OpType::ROPE_NEOX:
             case OpType::CACHE_APPEND:

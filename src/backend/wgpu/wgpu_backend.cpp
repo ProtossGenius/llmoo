@@ -2663,21 +2663,6 @@ struct WgpuBackend::Impl {
         }
     }
 
-    void op_SPATIAL_MERGE(const OpNode& node, ExecCtx& c) {
-        const auto& x = c.slots.at(node.in0);
-        GpuTensor out = alloc_tensor(x.cols * 4, std::max(1, x.rows / 4));
-        hal.copy_buffer(x.buf, 0, out.buf, 0, x.numel() * sizeof(float));
-        c.slots[node.out] = out;
-    }
-
-    void op_LOGIT_SOFTCAP(const OpNode& node, ExecCtx& c) {
-        const auto& x = c.slots.at(node.in0);
-        GpuTensor y   = alloc_tensor(x.cols, x.rows);
-        const float cap = (node.attr.softcap > 0.0f) ? node.attr.softcap : 30.0f;
-        dispatch_unary(x.buf, y.buf, static_cast<uint32_t>(x.numel()), 12u, cap);
-        c.slots[node.out] = y;
-    }
-
     void op_RELU(const OpNode& node, ExecCtx& c) {
         const auto& x = c.slots.at(node.in0);
         GpuTensor y   = alloc_tensor(x.cols, x.rows);
@@ -3668,40 +3653,6 @@ struct WgpuBackend::Impl {
         c.slots[node.out] = y;
     }
 
-    void op_DEPTH_TO_SPACE_3D(const OpNode& node, ExecCtx& c) {
-        const auto& x = c.slots.at(node.in0);
-        const int ut = std::max(1, node.attr.up_t);
-        const int uh = std::max(1, node.attr.up_h);
-        const int uw = std::max(1, node.attr.up_w);
-        const int drop_t = std::max(0, node.attr.drop_t);
-        const int mode = node.attr.spatial_mode;
-        int T = (node.attr.in_t > 0) ? node.attr.in_t : 1;
-        int H = node.attr.in_h, W = node.attr.in_w;
-        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
-            T = git->second.t; H = git->second.h; W = git->second.w;
-        }
-        const int hw = std::max(1, x.rows / std::max(1, T));
-        if (H <= 0 && W <= 0) {
-            H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw)))));
-            W = std::max(1, hw / H);
-        } else if (H <= 0) H = std::max(1, hw / W);
-        else if (W <= 0) W = std::max(1, hw / H);
-        const int N = std::max(1, x.rows / std::max(1, T * H * W));
-        const int C_out = std::max(1, x.cols / (ut * uh * uw));
-        const int T_out = std::max(1, T * ut - drop_t);
-        const int H_out = H * uh, W_out = W * uw;
-        GpuTensor y = alloc_tensor(C_out, N * T_out * H_out * W_out);
-        DepthToSpace3DParams p{
-            static_cast<uint32_t>(N), static_cast<uint32_t>(T), static_cast<uint32_t>(H), static_cast<uint32_t>(W),
-            static_cast<uint32_t>(x.cols), static_cast<uint32_t>(C_out), static_cast<uint32_t>(ut), static_cast<uint32_t>(uh),
-            static_cast<uint32_t>(uw), static_cast<uint32_t>(drop_t), static_cast<uint32_t>(mode), static_cast<uint32_t>(T_out)
-        };
-        hal.dispatch(pipe("depth_to_space_3d", wgpu_shaders::kDepthToSpace3D), {x.buf, y.buf},
-                     &p, sizeof(p), grid_1d_256(static_cast<uint32_t>(y.numel())));
-        c.slot_grid_3d[node.out] = Grid3D{T_out, H_out, W_out};
-        c.slots[node.out] = y;
-    }
-
     void op_CONV_TRANSPOSE_1D(const OpNode& node, ExecCtx& c) {
         const auto& x      = c.slots.at(node.in0);
         const GpuWeight* w = find_weight(node.weight);
@@ -3732,106 +3683,53 @@ struct WgpuBackend::Impl {
         c.slots[node.out] = y;
     }
 
-    void op_SNAKE_BETA(const OpNode& node, ExecCtx& c) {
-        const auto& x        = c.slots.at(node.in0);
-        const GpuWeight* aw  = find_weight(node.weight);
-        const GpuWeight* bw  = find_weight(node.bias);
-        if (!aw || !bw) return;
-        const GpuWeight* ufw = node.aux_weight.empty()  ? nullptr : find_weight(node.aux_weight);
-        const GpuWeight* dfw = node.aux_weight2.empty() ? nullptr : find_weight(node.aux_weight2);
-        const int B = (c.num_batches > 1 && (x.rows % c.num_batches) == 0) ? c.num_batches : 1;
-        const int L = std::max(1, x.rows / B);
-        const int C = x.cols;
-        const bool has_aa = (ufw != nullptr && dfw != nullptr);
-
-        GpuTensor cur = x;
-        if (has_aa) {
-            const int ku = static_cast<int>(ufw->numel);
-            const int pad_u = std::max(0, ku / 2 - 1);
-            const int trim  = std::max(0, ku + ku / 4);
-            const int L_up_raw = (L + 2 * pad_u - 1) * 2 + ku;
-            const int L_up = std::max(1, L_up_raw - 2 * trim);
-            GpuTensor up = alloc_tensor(C, B * L_up);
-            SnakeUpDown1DParams up_p{
-                static_cast<uint32_t>(B), static_cast<uint32_t>(L), static_cast<uint32_t>(C), static_cast<uint32_t>(L_up),
-                static_cast<uint32_t>(ku), 0u, static_cast<uint32_t>(pad_u), static_cast<uint32_t>(trim)
-            };
-            hal.dispatch(pipe("snake_up_down_1d", wgpu_shaders::kSnakeUpDown1D),
-                         {x.buf, ufw->buf, up.buf}, &up_p, sizeof(up_p), grid_1d_256(static_cast<uint32_t>(up.numel())));
-            cur = up;
-        }
-        GpuTensor act = alloc_tensor(C, cur.rows);
-        SnakeBetaCoreParams cp{static_cast<uint32_t>(cur.rows), static_cast<uint32_t>(C), 0u, 0u};
-        hal.dispatch(pipe("snake_beta_core", wgpu_shaders::kSnakeBetaCore),
-                     {cur.buf, aw->buf, bw->buf, act.buf}, &cp, sizeof(cp), grid_1d_256(static_cast<uint32_t>(act.numel())));
-        if (has_aa) {
-            const int kd = static_cast<int>(dfw->numel);
-            const int pl = std::max(0, kd / 2 - 1);
-            const int pr = std::max(0, kd / 2);
-            const int L_cur = std::max(1, act.rows / B);
-            const int L_out = std::max(1, (L_cur + pl + pr - kd) / 2 + 1);
-            GpuTensor out = alloc_tensor(C, B * L_out);
-            SnakeUpDown1DParams dn_p{
-                static_cast<uint32_t>(B), static_cast<uint32_t>(L_cur), static_cast<uint32_t>(C), static_cast<uint32_t>(L_out),
-                static_cast<uint32_t>(kd), 1u, static_cast<uint32_t>(pl), 0u
-            };
-            hal.dispatch(pipe("snake_up_down_1d", wgpu_shaders::kSnakeUpDown1D),
-                         {act.buf, dfw->buf, out.buf}, &dn_p, sizeof(dn_p), grid_1d_256(static_cast<uint32_t>(out.numel())));
-            c.slots[node.out] = out;
-        } else {
-            c.slots[node.out] = act;
-        }
-    }
-
-    void op_APPLY_ROPE(const OpNode& node, ExecCtx& c) {
-        const auto& x     = c.slots.at(node.in0);
-        const auto& cos_t = c.slots.at(node.in1);
-        const auto& sin_t = c.slots.at(node.in2);
-        const int S = x.rows, D = x.cols;
-        const int hd = (node.attr.head_dim > 0) ? node.attr.head_dim
-                                                : ((node.attr.n_head > 0) ? std::max(1, D / node.attr.n_head) : D);
-        const int H = std::max(1, D / std::max(1, hd));
-        int half = 0;
-        if (node.attr.rope_rotary > 0.0f && node.attr.rope_rotary < 1.0f) {
-            half = std::max(1, static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary)) / 2);
-        } else if (cos_t.cols <= hd / 2) {
-            half = cos_t.cols;
-        } else if ((cos_t.cols % H) == 0 && (cos_t.cols / H) <= hd / 2) {
-            half = cos_t.cols / H;
-        } else {
-            half = std::max(1, hd / 2);
-        }
-        half = std::min(half, hd / 2);
-        const uint32_t per_head = (cos_t.cols == H * half && H > 1) ? 1u : 0u;
-        GpuTensor y = alloc_tensor(D, S);
-        ApplyRopeParams p{
-            static_cast<uint32_t>(S), static_cast<uint32_t>(H), static_cast<uint32_t>(hd), static_cast<uint32_t>(half),
-            static_cast<uint32_t>(cos_t.cols), per_head, node.attr.rope_interleaved ? 1u : 0u, static_cast<uint32_t>(cos_t.rows)
+    void op_PAD(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0);
+        const int pm = node.attr.pad_mode;
+        const float fill = node.attr.scalar;
+        std::vector<float> hx(x.numel(), 0.0f);
+        hal.read_buffer(x.buf, hx.data(), hx.size() * sizeof(float));
+        auto map_idx = [&](int i, int lim) -> int {
+            if (i >= 0 && i < lim) return i;
+            if (pm == 1) return std::clamp(i, 0, std::max(0, lim - 1));
+            if (pm == 2) {
+                if (lim <= 1) return 0;
+                int v = i;
+                while (v < 0 || v >= lim) {
+                    if (v < 0) v = -v;
+                    if (v >= lim) v = 2 * (lim - 1) - v;
+                }
+                return std::clamp(v, 0, lim - 1);
+            }
+            return -1;
         };
-        hal.dispatch(pipe("apply_rope", wgpu_shaders::kApplyRope),
-                     {x.buf, cos_t.buf, sin_t.buf, y.buf}, &p, sizeof(p), grid_1d_256(static_cast<uint32_t>(y.numel())));
+        const int pl = std::max(0, node.attr.pad_pairs[0]);
+        const int pr = std::max(0, node.attr.pad_pairs[1]);
+        const int L = x.rows, C = x.cols, Lo = L + pl + pr;
+        std::vector<float> hy(static_cast<size_t>(Lo) * C, fill);
+        for (int ol = 0; ol < Lo; ++ol) {
+            const int il = map_idx(ol - pl, L);
+            if (il >= 0) std::memcpy(hy.data() + static_cast<size_t>(ol) * C, hx.data() + static_cast<size_t>(il) * C, static_cast<size_t>(C) * sizeof(float));
+        }
+        GpuTensor y = alloc_tensor(C, Lo);
+        hal.write_buffer(y.buf, hy.data(), hy.size() * sizeof(float));
         c.slots[node.out] = y;
     }
 
-    void op_ADALN_MODULATE(const OpNode& node, ExecCtx& c) {
-        const auto& x      = c.slots.at(node.in0);
-        const GpuTensor* m = (!node.in1.empty() && c.slots.count(node.in1)) ? &c.slots.at(node.in1) : nullptr;
-        const GpuTensor* ix= (!node.in2.empty() && c.slots.count(node.in2)) ? &c.slots.at(node.in2) : nullptr;
-        const GpuWeight* w = node.weight.empty() ? nullptr : find_weight(node.weight);
-        const int sst_rows = (w && x.cols > 0) ? static_cast<int>(w->numel / static_cast<size_t>(x.cols)) : 0;
-        GpuTensor y = alloc_tensor(x.cols, x.rows);
-        AdaLnModParams p{
-            static_cast<uint32_t>(x.rows), static_cast<uint32_t>(x.cols),
-            m ? static_cast<uint32_t>(m->rows) : 0u, m ? static_cast<uint32_t>(m->cols) : 0u,
-            ix ? static_cast<uint32_t>(ix->rows) : 0u, m ? 1u : 0u, ix ? 1u : 0u, w ? 1u : 0u,
-            static_cast<uint32_t>(std::max(0, node.attr.mod_scale_off)),
-            static_cast<int32_t>(node.attr.mod_shift_off),
-            static_cast<uint32_t>(sst_rows), 0u
-        };
-        hal.dispatch(pipe("adaln_modulate", wgpu_shaders::kAdaLnModulate),
-                     {x.buf, m ? m->buf : hal.dummy_buffer(), ix ? ix->buf : hal.dummy_buffer(),
-                      w ? w->buf : hal.dummy_buffer(), y.buf},
-                     &p, sizeof(p), grid_1d_256(static_cast<uint32_t>(y.numel())));
+    void op_GATHER(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0);
+        const auto& ix = c.slots.at(node.in1);
+        std::vector<float> hx(x.numel(), 0.0f), hi(ix.numel(), 0.0f);
+        hal.read_buffer(x.buf, hx.data(), hx.size() * sizeof(float));
+        hal.read_buffer(ix.buf, hi.data(), hi.size() * sizeof(float));
+        const int R = std::max(1, x.rows), D = x.cols, L = static_cast<int>(hi.size());
+        std::vector<float> hy(static_cast<size_t>(L) * D, 0.0f);
+        for (int i = 0; i < L; ++i) {
+            const int r = std::clamp(static_cast<int>(std::lround(hi[static_cast<size_t>(i)])), 0, R - 1);
+            std::memcpy(hy.data() + static_cast<size_t>(i) * D, hx.data() + static_cast<size_t>(r) * D, static_cast<size_t>(D) * sizeof(float));
+        }
+        GpuTensor y = alloc_tensor(D, L);
+        hal.write_buffer(y.buf, hy.data(), hy.size() * sizeof(float));
         c.slots[node.out] = y;
     }
 
@@ -3980,11 +3878,6 @@ struct WgpuBackend::Impl {
                 case OpType::SCALE: {
                     if (!nd.weight.empty()) body << "            v = v * " << w_expr(nd.weight) << ";\n";
                     else body << "            v = v * " << emit_const(nd.attr.scale, key) << ";\n";
-                    break;
-                }
-                case OpType::LOGIT_SOFTCAP: {
-                    const std::string cap = emit_const((nd.attr.softcap > 0.0f) ? nd.attr.softcap : 30.0f, key);
-                    body << "            v = " << cap << " * tanh(v / " << cap << ");\n";
                     break;
                 }
                 case OpType::EW_ADD: body << "            v = v + " << w_expr(nd.weight) << ";\n"; break;
@@ -5064,7 +4957,6 @@ struct WgpuBackend::Impl {
                 case OpType::SILU:
                 case OpType::SIGMOID:
                 case OpType::TANH:
-                case OpType::LOGIT_SOFTCAP:
                 case OpType::EXP:
                 case OpType::LOG:
                 case OpType::SQRT:
@@ -5085,7 +4977,6 @@ struct WgpuBackend::Impl {
                         case OpType::SILU:          code = 2u; break;
                         case OpType::SIGMOID:       code = 3u; break;
                         case OpType::TANH:          code = 4u; break;
-                        case OpType::LOGIT_SOFTCAP: code = 5u; alpha = (node.attr.softcap > 0.0f) ? node.attr.softcap : 30.0f; break;
                         case OpType::EXP:           code = 6u; break;
                         case OpType::LOG:           code = 7u; break;
                         case OpType::SQRT:          code = 8u; break;
@@ -5803,12 +5694,6 @@ struct WgpuBackend::Impl {
                     accum_slot_grad(node.in0, dx, true);
                     break;
                 }
-                case OpType::SPATIAL_MERGE: {
-                    GpuTensor dx = alloc_tensor(sv.in0.cols, sv.in0.rows);
-                    hal.copy_buffer(dy.buf, 0, dx.buf, 0, dy.numel() * sizeof(float));
-                    accum_slot_grad(node.in0, dx, true);
-                    break;
-                }
                 default: {
                     std::fprintf(stderr,
                                  "[llmoo/wgpu] Backward error: operator '%s' (op #%d) is non-differentiable or unsupported in autograd\n",
@@ -6072,7 +5957,6 @@ struct WgpuBackend::Impl {
                     pipe("binary", wgpu_shaders::kBinary);
                     break;
                 case OpType::SCALE:
-                case OpType::LOGIT_SOFTCAP:
                 case OpType::SILU:
                 case OpType::GELU:
                 case OpType::RELU:
@@ -6192,8 +6076,6 @@ TargetCapabilities WgpuBackend::capabilities() const {
     caps.allow_op(OpType::GEGLU);
     caps.allow_op(OpType::LAYER_NORM);
     caps.allow_op(OpType::SLICE_QKV);
-    caps.allow_op(OpType::SPATIAL_MERGE);
-    caps.allow_op(OpType::LOGIT_SOFTCAP);
     caps.allow_op(OpType::RELU);
     caps.allow_op(OpType::GELU);
     caps.allow_op(OpType::SILU);
@@ -6238,11 +6120,9 @@ TargetCapabilities WgpuBackend::capabilities() const {
     caps.allow_op(OpType::TOPK);
     caps.allow_op(OpType::MOE_DISPATCH);
     caps.allow_op(OpType::CONV3D);
-    caps.allow_op(OpType::DEPTH_TO_SPACE_3D);
     caps.allow_op(OpType::CONV_TRANSPOSE_1D);
-    caps.allow_op(OpType::SNAKE_BETA);
-    caps.allow_op(OpType::APPLY_ROPE);
-    caps.allow_op(OpType::ADALN_MODULATE);
+    caps.allow_op(OpType::PAD);
+    caps.allow_op(OpType::GATHER);
     caps.fuse_qkv             = true;
     caps.fuse_parallel_linear = true;
     caps.fuse_gate_up_swiglu  = true;
@@ -7192,8 +7072,8 @@ bool WgpuBackend::execute_subgraph(const CompiledIR&                            
         const auto& nd = compiled.ir.ops[static_cast<size_t>(oi)];
         ctx.op_idx = static_cast<size_t>(oi);
         dispatch_op(*impl_, nd, ctx);
-        if (nd.op != OpType::CONV3D && nd.op != OpType::CONV2D && nd.op != OpType::DEPTH_TO_SPACE_3D &&
-            !nd.in0.empty() && !nd.out.empty()) {
+        if (nd.op != OpType::CONV3D && nd.op != OpType::CONV2D && nd.op != OpType::PAD &&
+            !(nd.op == OpType::REPEAT && nd.attr.nd_rank > 0) && !nd.in0.empty() && !nd.out.empty()) {
             if (auto git = ctx.slot_grid_3d.find(nd.in0); git != ctx.slot_grid_3d.end() && git->second.valid()) {
                 ctx.slot_grid_3d[nd.out] = git->second;
             }

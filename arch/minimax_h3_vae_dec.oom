@@ -2,6 +2,9 @@
 
 @arch("minimax_h3_vae_dec")
 
+import "blocks/apply_rope.oom" as rope_apply;
+import "blocks/depth_to_space_3d.oom" as d2s3d;
+
 fn arch(cfg: Config) -> Arch {
     let lat_ch   = cfg.int("lat_ch", 24);
     let n_layer  = cfg.int("n_layer", 36);
@@ -61,9 +64,9 @@ fn forward(
         let hn = h >> rmsnorm(b.norm1, eps=1e-5);
         let (q_raw, k_raw, v) = (hn >> linear(b.qkv_w, b.qkv_b)) >> slice_qkv(head_dim=a.head_dim);
         let q = q_raw >> rmsnorm(head_dim=a.head_dim, eps=1e-5)
-                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head, rotary=0.75);
+                      >> rope_apply(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head, rotary=0.75);
         let k = k_raw >> rmsnorm(head_dim=a.head_dim, eps=1e-5)
-                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head, rotary=0.75);
+                      >> rope_apply(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head, rotary=0.75);
         let ao = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim)
                    >> linear(b.out_w, b.out_b);
         h = h + ao * b.scale1;
@@ -77,5 +80,5 @@ fn forward(
     return h >> slice_rows(patch_range)
              >> layernorm(a.norm_out_w, a.norm_out_b, eps=1e-5)
              >> linear(a.proj_out_w, a.proj_out_b)
-             >> depth_to_space_3d(up_t=4, up_h=16, up_w=16);
+             >> d2s3d(c_out=3, up_t=4, up_h=16, up_w=16);
 }

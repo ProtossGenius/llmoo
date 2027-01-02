@@ -1,0 +1,44 @@
+// Pure .oom Adaptive LayerNorm Modulation (AdaLN) & Gated Residual Scaling.
+// Composed strictly from orthogonal primitives: SLICE + GATHER + weight_tensor + N-D broadcast arithmetic.
+//
+// Modes:
+//   - gate_only=false (default): y = x * (1 + scale) + shift
+//   - gate_only=true:            y = x * gate
+//
+// Optional learned bias table: declare `block sst: adaln_modulate` (or map `table` weight) when used with
+// per-block scale_shift_table (e.g. LTX-2.5), or omit `table` weight (e.g. MiniMax-H3).
+// Set `use_idx=false` when `mod` broadcasts directly without per-token row gather.
+
+fn arch(cfg: Config) -> Arch {
+    let dim       = cfg.int("dim", 4096);
+    let scale_off = cfg.int("scale_off", 1);
+    let shift_off = cfg.int("shift_off", 0);
+    let gate_only = cfg.bool("gate_only", false);
+    let use_idx   = cfg.bool("use_idx", true);
+    let mod_slots = cfg.int("mod_slots", 0); // >0 => slice mod at slot*dim; 0 => auto-slice at slot*dim
+
+    weight table("scale_shift_table"): f32[_, dim] optional;
+}
+
+fn forward(a: Arch, x: f32[.., a.dim], mod: f32[.., _], idx: f32[.., _]) -> f32[.., a.dim] {
+    let sc_start = a.scale_off * a.dim;
+    let m_sc0    = (a.mod_slots == 1) ? mod : (mod >> slice(sc_start, a.dim));
+    let m_sc     = a.use_idx ? (m_sc0 >> gather(idx, axis=-2)) : m_sc0;
+
+    let sc = exists(a.table)
+        ? (m_sc + (weight_tensor(a.table, reshape_dim=a.dim) >> slice(a.scale_off, 1, axis=-2)))
+        : m_sc;
+
+    if a.gate_only {
+        return x * sc;
+    }
+
+    let sh_start = a.shift_off * a.dim;
+    let m_sh0    = (a.mod_slots == 1) ? mod : (mod >> slice(sh_start, a.dim));
+    let m_sh     = a.use_idx ? (m_sh0 >> gather(idx, axis=-2)) : m_sh0;
+    let sh = exists(a.table)
+        ? (m_sh + (weight_tensor(a.table, reshape_dim=a.dim) >> slice(a.shift_off, 1, axis=-2)))
+        : m_sh;
+
+    return x * (sc + 1.0) + sh;
+}

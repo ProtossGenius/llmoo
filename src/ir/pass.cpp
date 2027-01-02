@@ -821,7 +821,6 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
         if (op.op == OpType::SOFTMAX && (op.attr.axis == -1 || op.attr.axis == 1) && !op.in0.empty()) {
             return true;
         }
-        if (op.op == OpType::LOGIT_SOFTCAP && !op.in0.empty()) return true;
         return false;
     };
 
@@ -965,35 +964,6 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
                     i += 2;
                     continue;
                 }
-            }
-        }
-
-        // 5a. FusedNormAdaLN: (RMS_NORM | LAYER_NORM) + ADALN_MODULATE (scale/shift)
-        if (caps.fuse_norm_adaln && i + 1 < n && !crosses_slice(i, i + 2)) {
-            const auto& nm  = ops[static_cast<size_t>(i)];
-            const auto& ada = ops[static_cast<size_t>(i + 1)];
-            if ((nm.op == OpType::RMS_NORM || nm.op == OpType::LAYER_NORM) &&
-                ada.op == OpType::ADALN_MODULATE &&
-                ada.attr.mod_shift_off >= 0 && ada.attr.mod_scale_off >= 0 &&
-                nm.layer_idx == ada.layer_idx && nm.out == ada.in0 &&
-                !slot_read_after(ops, i + 1, nm.out)) {
-                compiled.exec_plan.push_back({FusedStepKind::FusedNormAdaLN, i, i + 2, DType::UNKNOWN, -1, -1});
-                i += 2;
-                continue;
-            }
-        }
-
-        // 5a2. FusedGateResidual: ADALN_MODULATE(gate_scale) + (EW_ADD | RESIDUAL_ADD)
-        if (caps.fuse_gate_residual && i + 1 < n && !crosses_slice(i, i + 2)) {
-            const auto& gt  = ops[static_cast<size_t>(i)];
-            const auto& add = ops[static_cast<size_t>(i + 1)];
-            if (gt.op == OpType::ADALN_MODULATE && gt.attr.mod_shift_off == -2 &&
-                is_residual_or_add(add) && gt.layer_idx == add.layer_idx &&
-                (add.in0 == gt.out || add.in1 == gt.out) &&
-                !slot_read_after(ops, i + 1, gt.out)) {
-                compiled.exec_plan.push_back({FusedStepKind::FusedGateResidual, i, i + 2, DType::UNKNOWN, -1, -1});
-                i += 2;
-                continue;
             }
         }
 
@@ -1630,10 +1600,13 @@ bool compile_ir(const ModelIR&            ir,
             case OpType::CONV1D: {
                 int out_c = sh.in0_dim;
                 auto wit = weight_shapes.find(node.weight);
-                if (wit != weight_shapes.end() && wit->second.dims.size() >= 2) {
-                    out_c = static_cast<int>(wit->second.dims.back());
-                } else if (wit != weight_shapes.end() && wit->second.dims.size() == 1) {
-                    out_c = static_cast<int>(wit->second.dims[0]);
+                if (wit != weight_shapes.end() && !wit->second.dims.empty()) {
+                    const bool is_shared_dw =
+                        (node.attr.groups > 1 && sh.in0_dim > 0 && node.attr.groups == sh.in0_dim &&
+                         (wit->second.dims.size() <= 1u || wit->second.dims.back() == 1));
+                    if (!is_shared_dw) {
+                        out_c = static_cast<int>(wit->second.dims.back());
+                    }
                 }
                 if (out_c > 0) {
                     set_slot_dim(node.out, out_c);
@@ -1683,7 +1656,7 @@ bool compile_ir(const ModelIR&            ir,
             }
             case OpType::CONCAT: {
                 int out_d = 0;
-                if (node.attr.axis == 0 || node.attr.axis == -2) {
+                if (node.attr.axis != -1) {
                     out_d = (sh.in0_dim > 0) ? sh.in0_dim : sh.in1_dim;
                 } else {
                     out_d = sh.in0_dim + sh.in1_dim + (node.in2.empty() ? 0 : sh.in2_dim);
@@ -1696,7 +1669,10 @@ bool compile_ir(const ModelIR&            ir,
             }
             case OpType::REPEAT: {
                 int out_d = sh.in0_dim;
-                if (node.attr.repeats <= 0 && node.attr.reshape_dim > 0) {
+                if (node.attr.nd_rank > 0) {
+                    const int last_d = node.attr.nd_dims[node.attr.nd_rank - 1];
+                    if (last_d > 0) out_d = last_d;
+                } else if (node.attr.repeats <= 0 && node.attr.reshape_dim > 0) {
                     out_d = node.attr.reshape_dim;
                 } else if (node.attr.repeats == 1 && node.attr.reshape_dim > 0 && node.attr.reshape_dim != sh.in0_dim) {
                     out_d = node.attr.reshape_dim;
@@ -1723,7 +1699,13 @@ bool compile_ir(const ModelIR&            ir,
                 int out_c = sh.in0_dim;
                 auto wit = weight_shapes.find(node.weight);
                 if (wit != weight_shapes.end() && !wit->second.dims.empty()) {
-                    out_c = static_cast<int>(wit->second.dims.back());
+                    const bool is_shared_dw =
+                        (node.op == OpType::CONV_TRANSPOSE_1D && node.attr.groups > 1 &&
+                         sh.in0_dim > 0 && node.attr.groups == sh.in0_dim &&
+                         (wit->second.dims.size() <= 1u || wit->second.dims.back() == 1));
+                    if (!is_shared_dw) {
+                        out_c = static_cast<int>(wit->second.dims.back());
+                    }
                 }
                 if (out_c > 0) {
                     set_slot_dim(node.out, out_c);
@@ -1731,17 +1713,8 @@ bool compile_ir(const ModelIR&            ir,
                 }
                 break;
             }
-            case OpType::DEPTH_TO_SPACE_3D: {
-                const int up_prod = std::max(1, node.attr.up_t) * std::max(1, node.attr.up_h) * std::max(1, node.attr.up_w);
-                if (sh.in0_dim > 0) {
-                    const int out_c = std::max(1, sh.in0_dim / up_prod);
-                    set_slot_dim(node.out, out_c);
-                    sh.out_dim = out_c;
-                }
-                break;
-            }
             case OpType::SLICE: {
-                if (node.attr.axis == 0 || node.attr.axis == -2) {
+                if (node.attr.axis != -1) {
                     if (sh.in0_dim > 0) {
                         set_slot_dim(node.out, sh.in0_dim);
                         sh.out_dim = sh.in0_dim;
@@ -1749,14 +1722,20 @@ bool compile_ir(const ModelIR&            ir,
                     break;
                 }
                 const int off = node.attr.slice_offset;
-                const int len = node.attr.slice_len;
-                if (off < 0 || len <= 0 || (sh.in0_dim > 0 && off + len > sh.in0_dim)) {
-                    return fail("Op SLICE #" + std::to_string(idx) + " out of bounds: off=" +
-                                std::to_string(off) + " len=" + std::to_string(len) +
-                                " in0_dim=" + std::to_string(sh.in0_dim));
+                int len = node.attr.slice_len;
+                if (sh.in0_dim > 0) {
+                    if (len == 0) len = sh.in0_dim - off;
+                    else if (len < 0) len = (sh.in0_dim + len) - off;
+                    if (off < 0 || len <= 0 || off + len > sh.in0_dim) {
+                        return fail("Op SLICE #" + std::to_string(idx) + " out of bounds: off=" +
+                                    std::to_string(off) + " len=" + std::to_string(len) +
+                                    " in0_dim=" + std::to_string(sh.in0_dim));
+                    }
                 }
-                set_slot_dim(node.out, len);
-                sh.out_dim = len;
+                if (len > 0) {
+                    set_slot_dim(node.out, len);
+                    sh.out_dim = len;
+                }
                 break;
             }
             case OpType::SCALE: {
@@ -1778,9 +1757,8 @@ bool compile_ir(const ModelIR&            ir,
             case OpType::LAYER_NORM:
             case OpType::GROUP_NORM:
             case OpType::SPATIAL_2D:
-            case OpType::SNAKE_BETA:
-            case OpType::APPLY_ROPE:
-            case OpType::ADALN_MODULATE:
+            case OpType::PAD:
+            case OpType::GATHER:
             case OpType::SOFTMAX:
             case OpType::RELU:
             case OpType::GELU:
@@ -1804,7 +1782,6 @@ bool compile_ir(const ModelIR&            ir,
             case OpType::TRANSPOSE:
             case OpType::SWIGLU:
             case OpType::GEGLU:
-            case OpType::LOGIT_SOFTCAP:
             case OpType::RESIDUAL_ADD:
             case OpType::HC_INJECT:
             case OpType::SPARSE_MOE: {
@@ -1852,13 +1829,6 @@ bool compile_ir(const ModelIR&            ir,
                         set_slot_dim(eo, d);
                         sh.extra_out_dims.push_back(d);
                     }
-                }
-                break;
-            }
-            case OpType::SPATIAL_MERGE: {
-                if (sh.in0_dim > 0) {
-                    set_slot_dim(node.out, sh.in0_dim * 4);
-                    sh.out_dim = sh.in0_dim * 4;
                 }
                 break;
             }

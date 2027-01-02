@@ -10137,6 +10137,8 @@ public:
         FusedMoeRouterTopK,
         FusedNormAdaLN,
         FusedGateResidual,
+        FusedComplexRotate,
+        FusedPadConv3D,
         FusedRepeatBroadcastMul,
         ChunkedFfn,
     };
@@ -10153,10 +10155,15 @@ public:
         int              mod_slot        = -1;
         int              idx_slot        = -1;
         int              out_slot        = -1;
+        bool             has_norm        = true;
         bool             is_rmsnorm      = false;
         float            eps             = 1e-6f;
         int              scale_off       = 0;
         int              shift_off       = 1;
+        int              scale_slice_off = -1;
+        int              scale_slice_len = -1;
+        int              shift_slice_off = -1;
+        int              shift_slice_len = -1;
         const mx::array* norm_w          = nullptr;
         const mx::array* norm_b          = nullptr;
         const mx::array* table_w         = nullptr;
@@ -10171,8 +10178,28 @@ public:
         int              idx_slot       = -1;
         int              out_slot       = -1;
         int              gate_off       = 0;
+        int              gate_slice_off = -1;
+        int              gate_slice_len = -1;
         const mx::array* table_w        = nullptr;
         const mx::array* table_gate_row = nullptr;
+    };
+
+    struct FusedComplexRotatePlan {
+        int x0_slot  = -1;
+        int x1_slot  = -1;
+        int cos_slot = -1;
+        int sin_slot = -1;
+        int out_slot = -1;
+    };
+
+    struct FusedPadConv3DPlan {
+        int              in_slot    = -1;
+        int              out_slot   = -1;
+        size_t           pad_begin  = 0;
+        size_t           pad_count  = 0; // 1 or 2 preceding PAD(pad_rank=3) ops
+        size_t           conv_op_idx = 0;
+        const mx::array* dw         = nullptr;
+        const mx::array* dbias      = nullptr;
     };
 
     struct FusedRepeatMulPlan {
@@ -10238,8 +10265,6 @@ public:
         const NativeGgufWeight* gw               = nullptr;
         const mx::array*        dw               = nullptr;
         const mx::array*        dbias            = nullptr;
-        const mx::array*        daux             = nullptr;
-        const mx::array*        daux2            = nullptr;
         CacheBank*                cache            = nullptr;
         size_t                    fused_idx        = 0;
         std::vector<KernelChoice> kernel_choices;
@@ -10984,8 +11009,8 @@ public:
         for (int oi = op_begin; oi < op_end; ++oi) {
             const OpNode& nd = compiled.ir.ops[static_cast<size_t>(oi)];
             dispatch_op(*this, nd, ctx);
-            if (nd.op != OpType::CONV3D && nd.op != OpType::CONV2D && nd.op != OpType::DEPTH_TO_SPACE_3D &&
-                !nd.out.empty()) {
+            if (nd.op != OpType::CONV3D && nd.op != OpType::CONV2D && nd.op != OpType::PAD &&
+                !(nd.op == OpType::REPEAT && nd.attr.nd_rank > 0) && !nd.out.empty()) {
                 auto try_prop = [&](const std::string& src_sn) -> bool {
                     if (src_sn.empty()) return false;
                     auto git = ctx.slot_grid_3d.find(src_sn);
@@ -14133,8 +14158,10 @@ public:
     }
 
     mx::array apply_concat_mlx(const std::vector<mx::array>& ins, int axis) const {
-        const int ax = (axis == 0 || axis == -2) ? -2 : -1;
         if (ins.size() <= 1) return ins[0];
+        const int nd = ins[0].ndim();
+        int ax = (axis == -2 && nd == 2) ? 0 : (axis < 0 ? nd + axis : axis);
+        ax = std::clamp(ax, 0, std::max(0, nd - 1));
         bool mixed = false;
         bool has_plan_dt = false;
         for (const auto& a : ins) {
@@ -14174,34 +14201,45 @@ public:
     }
 
     static mx::array apply_slice_mlx(const mx::array& x, const OpNode& node, const mx::array* range_arr) {
-        if (node.attr.axis == 0 || node.attr.axis == -2) {
-            const int row_ax = (x.ndim() == 2) ? 0 : (x.ndim() - 2);
-            const int total_rows = x.shape(row_ax);
-            int off = node.attr.slice_offset;
-            int len = node.attr.slice_len;
-            if (range_arr != nullptr) {
-                mx::array rf = (range_arr->dtype() == mx::float32)
-                                   ? mx::contiguous(mx::reshape(*range_arr, {-1}))
-                                   : mx::contiguous(mx::astype(mx::reshape(*range_arr, {-1}), mx::float32));
-                mx::eval(rf);
-                const float* rp = rf.data<float>();
-                if (rf.size() >= 1) off = static_cast<int>(std::lround(rp[0]));
-                if (rf.size() >= 2) len = static_cast<int>(std::lround(rp[1]));
-            }
-            if (off < 0) off += total_rows;
-            off = std::clamp(off, 0, total_rows);
-            if (len < 0 || (range_arr == nullptr && len == 0)) len = total_rows - off;
-            const int end = std::clamp(off + len, off, total_rows);
-            mx::Shape st(static_cast<size_t>(x.ndim()), 0);
-            mx::Shape ed = x.shape();
-            st[static_cast<size_t>(row_ax)] = off;
-            ed[static_cast<size_t>(row_ax)] = end;
-            return mx::slice(x, st, ed);
+        const int nd = x.ndim();
+        int ax = -1;
+        if (node.attr.axis == -2) {
+            ax = (nd == 2) ? 0 : (nd - 2);
+        } else if (node.attr.axis == 0 && nd == 3 && (range_arr != nullptr || node.attr.slice_len <= 0)) {
+            ax = 1;
+        } else {
+            ax = (node.attr.axis < 0) ? (nd + node.attr.axis) : node.attr.axis;
         }
-        mx::Shape st(static_cast<size_t>(x.ndim()), 0);
+        ax = std::clamp(ax, 0, std::max(0, nd - 1));
+        const int total_dim = x.shape(ax);
+        int off = node.attr.slice_offset;
+        int len = node.attr.slice_len;
+        if (range_arr != nullptr) {
+            mx::array rf = (range_arr->dtype() == mx::float32)
+                               ? mx::contiguous(mx::reshape(*range_arr, {-1}))
+                               : mx::contiguous(mx::astype(mx::reshape(*range_arr, {-1}), mx::float32));
+            mx::eval(rf);
+            const float* rp = rf.data<float>();
+            if (rf.size() >= 1) off = static_cast<int>(std::lround(rp[0]));
+            if (rf.size() >= 2) len = static_cast<int>(std::lround(rp[1]));
+        }
+        if (off < 0) off += total_dim;
+        off = std::clamp(off, 0, total_dim);
+        int end = total_dim;
+        if (range_arr != nullptr) {
+            end = (len < 0) ? (total_dim + len) : (off + len);
+        } else if (len == 0) {
+            end = total_dim;
+        } else if (len < 0) {
+            end = total_dim + len;
+        } else {
+            end = off + len;
+        }
+        end = std::clamp(end, off, total_dim);
+        mx::Shape st(static_cast<size_t>(nd), 0);
         mx::Shape ed = x.shape();
-        st.back() = node.attr.slice_offset;
-        ed.back() = node.attr.slice_offset + node.attr.slice_len;
+        st[static_cast<size_t>(ax)] = off;
+        ed[static_cast<size_t>(ax)] = end;
         return mx::slice(x, st, ed);
     }
 
@@ -14302,13 +14340,23 @@ public:
                                       const OpNode&    node) {
         const bool was2d = (xin.ndim() == 2);
         mx::array x3 = was2d ? mx::expand_dims(xin, 0) : xin;
+        const int C_in = x3.shape(2);
+        const int groups = std::max(1, node.attr.groups);
         mx::array w  = (w_raw.dtype() == x3.dtype()) ? w_raw : mx::astype(w_raw, x3.dtype());
-        if (w.ndim() == 2) w = mx::reshape(w, {w.shape(0), 1, w.shape(1)});
+        if (groups > 1 && groups == C_in &&
+            (w.ndim() == 1 || static_cast<int>(w.size()) < C_in ||
+             (w.ndim() == 3 &&
+              static_cast<int>(w.size()) == std::max({w.shape(0), w.shape(1), w.shape(2)})))) {
+            const int K = static_cast<int>(w.size());
+            w = mx::broadcast_to(mx::reshape(w, {1, K, 1}), {C_in, K, 1});
+        } else if (w.ndim() == 2) {
+            w = mx::reshape(w, {w.shape(0), 1, w.shape(1)});
+        }
         mx::array y = mx::conv1d(x3, w,
                                  std::max(1, node.attr.stride),
                                  std::max(0, node.attr.padding),
                                  std::max(1, node.attr.dilation),
-                                 std::max(1, node.attr.groups));
+                                 groups);
         if (bias) {
             mx::array b = (bias->dtype() == y.dtype()) ? *bias : mx::astype(*bias, y.dtype());
             y = mx::add(y, b);
@@ -14360,121 +14408,21 @@ public:
         const int ph = std::max(0, node.attr.pad_h);
         const int pw = std::max(0, node.attr.pad_w);
         const int dil = std::max(1, node.attr.dilation);
-        const int pmode = node.attr.pad_mode;
 
-        // Fast-path 1: 1x1x1 pointwise conv3d -> dense matmul/addmm
+        // Fast-path: 1x1x1 pointwise conv3d -> dense matmul/addmm
         if (kT == 1 && kH == 1 && kW == 1 && st == 1 && sh == 1 && sw == 1 &&
-            pt == 0 && ph == 0 && pw == 0 && pmode == 0 && groups == 1) {
+            pt == 0 && ph == 0 && pw == 0 && groups == 1) {
             mx::array w2 = mx::reshape(w, {C_out, C_in});
             mx::array y = apply_dense_linear_mlx(x, w2, bias);
             if (out_g) *out_g = Grid3D{T, H, W};
             return y;
         }
 
-        // Fast-path 2: Single-frame T==1 causal_reflect_hw / asym_down2_hw -> exact 2D conv on t = kT - 1 slice!
-        if (T == 1 && (pmode == 2 || pmode == 3) && st == 1 && dil == 1) {
-            mx::array w4 = mx::squeeze(mx::slice(w, {0, kT - 1, 0, 0, 0}, {C_out, kT, kH, kW, w.shape(4)}), 1);
-            mx::array x4 = mx::reshape(x, {N, H, W, C_in});
-            int pl = 0, pr = 0, pt_h = 0, pb_h = 0;
-            if (pmode == 3) {
-                pl = 0; pr = 1; pt_h = 0; pb_h = 1;
-            } else {
-                const int ph_e = (ph > 0) ? ph : (kH - 1) / 2;
-                const int pw_e = (pw > 0) ? pw : (kW - 1) / 2;
-                pl = pw_e; pr = pw_e; pt_h = ph_e; pb_h = ph_e;
-            }
-            if (pl > 0 || pr > 0) x4 = reflect_pad_axis_mlx(x4, 2, pl, pr);
-            if (pt_h > 0 || pb_h > 0) x4 = reflect_pad_axis_mlx(x4, 1, pt_h, pb_h);
-            mx::array y4 = mx::conv2d(x4, w4, {sh, sw}, {0, 0}, {1, 1}, groups);
-            if (bias) {
-                mx::array b = (bias->dtype() == y4.dtype()) ? *bias : mx::astype(*bias, y4.dtype());
-                y4 = mx::add(y4, b);
-            }
-            const int Ho = y4.shape(1), Wo = y4.shape(2);
-            if (out_g) *out_g = Grid3D{1, Ho, Wo};
-            const int out_per_b = N_sub * Ho * Wo;
-            return was2d ? mx::reshape(y4, {out_per_b, C_out}) : mx::reshape(y4, {B_dim, out_per_b, C_out});
-        }
-
         mx::array x5 = mx::reshape(x, {N, T, H, W, C_in});
-        mx::array y5 = mx::array(0.0f);
-        if (pmode == 1) {
-            if (pt > 0) x5 = replicate_pad_axis_mlx(x5, 1, pt, pt);
-            y5 = mx::conv3d(x5, w, {st, sh, sw}, {0, ph, pw}, {dil, dil, dil}, groups);
-        } else if (pmode == 2 || pmode == 3) {
-            const int causal_t = std::max(0, (kT - 1) * dil);
-            if (causal_t > 0) {
-                x5 = mx::pad(x5, {{0, 0}, {causal_t, 0}, {0, 0}, {0, 0}, {0, 0}}, mx::array(0.0f, x5.dtype()));
-            }
-            if (pmode == 3) {
-                x5 = reflect_pad_axis_mlx(x5, 3, 0, 1);
-                x5 = reflect_pad_axis_mlx(x5, 2, 0, 1);
-            } else {
-                const int ph_e = (ph > 0) ? ph : ((kH - 1) * dil) / 2;
-                const int pw_e = (pw > 0) ? pw : ((kW - 1) * dil) / 2;
-                if (pw_e > 0) x5 = reflect_pad_axis_mlx(x5, 3, pw_e, pw_e);
-                if (ph_e > 0) x5 = reflect_pad_axis_mlx(x5, 2, ph_e, ph_e);
-            }
-            y5 = mx::conv3d(x5, w, {st, sh, sw}, {0, 0, 0}, {dil, dil, dil}, groups);
-        } else {
-            y5 = mx::conv3d(x5, w, {st, sh, sw}, {pt, ph, pw}, {dil, dil, dil}, groups);
-        }
+        mx::array y5 = mx::conv3d(x5, w, {st, sh, sw}, {pt, ph, pw}, {dil, dil, dil}, groups);
         if (bias) {
             mx::array b = (bias->dtype() == y5.dtype()) ? *bias : mx::astype(*bias, y5.dtype());
             y5 = mx::add(y5, b);
-        }
-        const int To = y5.shape(1), Ho = y5.shape(2), Wo = y5.shape(3);
-        if (out_g) *out_g = Grid3D{To, Ho, Wo};
-        const int out_per_b = N_sub * To * Ho * Wo;
-        return was2d ? mx::reshape(y5, {out_per_b, C_out}) : mx::reshape(y5, {B_dim, out_per_b, C_out});
-    }
-
-    static mx::array apply_depth_to_space_3d_mlx(const mx::array& x,
-                                                 const OpNode&    node,
-                                                 const Grid3D*    in_g,
-                                                 Grid3D*          out_g) {
-        const bool was2d = (x.ndim() == 2);
-        const int  B_dim = was2d ? 1 : x.shape(0);
-        const int  per_b = x.shape(x.ndim() - 2);
-        const int  C_in  = x.shape(-1);
-        const int  ut = std::max(1, node.attr.up_t);
-        const int  uh = std::max(1, node.attr.up_h);
-        const int  uw = std::max(1, node.attr.up_w);
-        const int  drop_t = std::max(0, node.attr.drop_t);
-        const int  mode = node.attr.spatial_mode;
-        const int  C_out = std::max(1, C_in / (ut * uh * uw));
-
-        int T = (in_g && in_g->valid()) ? in_g->t : ((node.attr.in_t > 0) ? node.attr.in_t : 1);
-        int H = (in_g && in_g->valid()) ? in_g->h : node.attr.in_h;
-        int W = (in_g && in_g->valid()) ? in_g->w : node.attr.in_w;
-        const int hw = std::max(1, per_b / std::max(1, T));
-        if (H <= 0 && W <= 0) {
-            H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw)))));
-            W = std::max(1, hw / H);
-        } else if (H <= 0) {
-            H = std::max(1, hw / W);
-        } else if (W <= 0) {
-            W = std::max(1, hw / H);
-        }
-        const int N_sub = std::max(1, per_b / std::max(1, T * H * W));
-        const int N     = B_dim * N_sub;
-
-        mx::array y5 = mx::array(0.0f);
-        if (mode == 1) {
-            // (C_out, up_t, up_w, up_h) -> [N, T*ut, H*uh, W*uw, C_out]
-            mx::array x8 = mx::reshape(x, {N, T, H, W, C_out, ut, uw, uh});
-            y5 = mx::reshape(mx::transpose(x8, {0, 1, 5, 2, 7, 3, 6, 4}), {N, T * ut, H * uh, W * uw, C_out});
-        } else if (mode == 2) {
-            // (up_t, up_h, up_w, C_out) -> [N, T*ut, H*uh, W*uw, C_out]
-            mx::array x8 = mx::reshape(x, {N, T, H, W, ut, uh, uw, C_out});
-            y5 = mx::reshape(mx::transpose(x8, {0, 1, 4, 2, 5, 3, 6, 7}), {N, T * ut, H * uh, W * uw, C_out});
-        } else {
-            // (C_out, up_t, up_h, up_w) -> [N, T*ut, H*uh, W*uw, C_out]
-            mx::array x8 = mx::reshape(x, {N, T, H, W, C_out, ut, uh, uw});
-            y5 = mx::reshape(mx::transpose(x8, {0, 1, 5, 2, 6, 3, 7, 4}), {N, T * ut, H * uh, W * uw, C_out});
-        }
-        if (drop_t > 0 && drop_t < y5.shape(1)) {
-            y5 = mx::slice(y5, {0, drop_t, 0, 0, 0}, {N, y5.shape(1), H * uh, W * uw, C_out});
         }
         const int To = y5.shape(1), Ho = y5.shape(2), Wo = y5.shape(3);
         if (out_g) *out_g = Grid3D{To, Ho, Wo};
@@ -14488,13 +14436,22 @@ public:
                                                 const OpNode&    node) {
         const bool was2d = (xin.ndim() == 2);
         mx::array x3 = was2d ? mx::expand_dims(xin, 0) : xin;
+        const int C_in = x3.shape(2);
+        const int groups = std::max(1, node.attr.groups);
         mx::array w  = (w_raw.dtype() == x3.dtype()) ? w_raw : mx::astype(w_raw, x3.dtype());
+        if (groups > 1 && groups == C_in &&
+            (w.ndim() == 1 || static_cast<int>(w.size()) < C_in ||
+             (w.ndim() == 3 &&
+              static_cast<int>(w.size()) == std::max({w.shape(0), w.shape(1), w.shape(2)})))) {
+            const int K = static_cast<int>(w.size());
+            w = mx::broadcast_to(mx::reshape(w, {1, K, 1}), {C_in, K, 1});
+        }
         mx::array y  = mx::conv_transpose1d(x3, w,
                                             std::max(1, node.attr.stride),
                                             std::max(0, node.attr.padding),
                                             std::max(1, node.attr.dilation),
                                             /*output_padding=*/0,
-                                            std::max(1, node.attr.groups));
+                                            groups);
         if (bias) {
             mx::array b = (bias->dtype() == y.dtype()) ? *bias : mx::astype(*bias, y.dtype());
             y = mx::add(y, b);
@@ -14502,143 +14459,64 @@ public:
         return was2d ? mx::squeeze(y, 0) : y;
     }
 
-    static mx::array apply_snake_beta_mlx(const mx::array& x,
-                                          const mx::array& alpha,
-                                          const mx::array& beta,
-                                          const mx::array* up_filt,
-                                          const mx::array* down_filt) {
-        const bool was2d = (x.ndim() == 2);
-        mx::array x3 = was2d ? mx::expand_dims(x, 0) : x;
-        const int B = x3.shape(0), C = x3.shape(2);
-        mx::array cur = (x3.dtype() == mx::float32) ? x3 : mx::astype(x3, mx::float32);
-        mx::array af  = (alpha.dtype() == mx::float32) ? alpha : mx::astype(alpha, mx::float32);
-        mx::array bf  = (beta.dtype() == mx::float32) ? beta : mx::astype(beta, mx::float32);
-
-        const bool has_aa = (up_filt != nullptr && down_filt != nullptr);
-        if (has_aa) {
-            const int ku = static_cast<int>(up_filt->size());
-            const int pad_u = std::max(0, ku / 2 - 1);
-            const int trim  = std::max(0, ku + ku / 4);
-            mx::array xp = replicate_pad_axis_mlx(cur, 1, pad_u, pad_u);
-            mx::array uf = mx::broadcast_to(
-                mx::reshape((up_filt->dtype() == mx::float32) ? *up_filt : mx::astype(*up_filt, mx::float32), {1, ku, 1}),
-                {C, ku, 1});
-            cur = mx::multiply(mx::conv_transpose1d(xp, uf, 2, 0, 1, 0, C), mx::array(2.0f, mx::float32));
-            if (trim > 0 && cur.shape(1) > 2 * trim) {
-                cur = mx::slice(cur, {0, trim, 0}, {B, cur.shape(1) - trim, C});
-            }
-        }
-
-        mx::array a = mx::reshape(mx::exp(af), {1, 1, C});
-        mx::array b = mx::reshape(mx::exp(bf), {1, 1, C});
-        mx::array s = mx::sin(mx::multiply(a, cur));
-        mx::array y = mx::add(cur, mx::divide(mx::multiply(s, s), mx::add(b, mx::array(1e-9f, mx::float32))));
-
-        if (has_aa) {
-            const int kd = static_cast<int>(down_filt->size());
-            const int pl = std::max(0, kd / 2 - 1);
-            const int pr = std::max(0, kd / 2);
-            mx::array yp = replicate_pad_axis_mlx(y, 1, pl, pr);
-            mx::array df = mx::broadcast_to(
-                mx::reshape((down_filt->dtype() == mx::float32) ? *down_filt : mx::astype(*down_filt, mx::float32), {1, kd, 1}),
-                {C, kd, 1});
-            y = mx::conv1d(yp, df, 2, 0, 1, C);
-        }
-
-        if (y.dtype() != x3.dtype()) y = mx::astype(y, x3.dtype());
-        return was2d ? mx::squeeze(y, 0) : y;
-    }
-
-    mx::array apply_rope_mlx(const mx::array& x,
-                             const mx::array& cos_raw,
-                             const mx::array& sin_raw,
-                             const OpNode&    node) const {
-        const bool was2d = (x.ndim() == 2);
-        const int  B     = was2d ? 1 : x.shape(0);
-        const int  S     = x.shape(x.ndim() - 2);
-        const int  D_tot = x.shape(-1);
-        int hd = (node.attr.head_dim > 0) ? node.attr.head_dim
-                                          : ((node.attr.n_head > 0) ? std::max(1, D_tot / node.attr.n_head) : D_tot);
-        const int H = std::max(1, D_tot / std::max(1, hd));
-        const int cos_cols = cos_raw.shape(-1);
-        int half = 0;
-        if (node.attr.rope_rotary > 0.0f && node.attr.rope_rotary < 1.0f) {
-            half = std::max(1, static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary)) / 2);
-        } else if (cos_cols <= hd / 2) {
-            half = cos_cols;
-        } else if ((cos_cols % H) == 0 && (cos_cols / H) <= hd / 2) {
-            half = cos_cols / H;
-        } else {
-            half = std::max(1, hd / 2);
-        }
-        const int rot_dim = std::min(hd, half * 2);
-        half = rot_dim / 2;
-        const bool per_head = (cos_cols == H * half && H > 1);
-        const int cos_b = (cos_raw.ndim() == 3) ? cos_raw.shape(0) : 1;
-
-        mx::array ca = (cos_raw.dtype() == x.dtype()) ? cos_raw : mx::astype(cos_raw, x.dtype());
-        mx::array sa = (sin_raw.dtype() == x.dtype()) ? sin_raw : mx::astype(sin_raw, x.dtype());
-        mx::array cos4 = per_head ? mx::reshape(ca, {cos_b, S, H, half}) : mx::reshape(ca, {cos_b, S, 1, half});
-        mx::array sin4 = per_head ? mx::reshape(sa, {cos_b, S, H, half}) : mx::reshape(sa, {cos_b, S, 1, half});
-
-        mx::array x4 = mx::reshape(x, {B, S, H, hd});
-        mx::array yrot = mx::array(0.0f);
-        if (node.attr.rope_interleaved) {
-            mx::array xr = (rot_dim < hd) ? mx::slice(x4, {0, 0, 0, 0}, {B, S, H, rot_dim}) : x4;
-            mx::array xp = mx::reshape(xr, {B, S, H, half, 2});
-            mx::array x0 = mx::squeeze(mx::slice(xp, {0, 0, 0, 0, 0}, {B, S, H, half, 1}), -1);
-            mx::array x1 = mx::squeeze(mx::slice(xp, {0, 0, 0, 0, 1}, {B, S, H, half, 2}), -1);
-            mx::array y0 = mx::subtract(mx::multiply(x0, cos4), mx::multiply(x1, sin4));
-            mx::array y1 = mx::add(mx::multiply(x1, cos4), mx::multiply(x0, sin4));
-            yrot = mx::reshape(mx::stack({y0, y1}, -1), {B, S, H, rot_dim});
-        } else {
-            mx::array x0 = mx::slice(x4, {0, 0, 0, 0},    {B, S, H, half});
-            mx::array x1 = mx::slice(x4, {0, 0, 0, half}, {B, S, H, rot_dim});
-            yrot = compiled_split_rope_({x0, x1, cos4, sin4})[0];
-        }
-        mx::array y4 = (rot_dim < hd)
-                           ? mx::concatenate({yrot, mx::slice(x4, {0, 0, 0, rot_dim}, {B, S, H, hd})}, -1)
-                           : yrot;
-        return was2d ? mx::reshape(y4, {S, D_tot}) : mx::reshape(y4, {B, S, D_tot});
-    }
-
-    static mx::array apply_adaln_modulate_mlx(const mx::array& x,
-                                              const mx::array* mod_raw,
-                                              const mx::array* idx_arr,
-                                              const mx::array* table_w,
-                                              int              scale_off,
-                                              int              shift_off,
-                                              const mx::array* pre_scale_row = nullptr,
-                                              const mx::array* pre_shift_row = nullptr) {
+    mx::array apply_adaln_modulate_mlx(const mx::array& x,
+                                       const mx::array* mod_raw,
+                                       const mx::array* idx_arr,
+                                       const mx::array* table_w,
+                                       int              scale_off,
+                                       int              shift_off,
+                                       const mx::array* pre_scale_row = nullptr,
+                                       const mx::array* pre_shift_row = nullptr,
+                                       int              scale_slice_off = -1,
+                                       int              scale_slice_len = -1,
+                                       int              shift_slice_off = -1,
+                                       int              shift_slice_len = -1) const {
         const bool was2d = (x.ndim() == 2);
         mx::array x3 = was2d ? mx::expand_dims(x, 0) : x;
         const int S = x3.shape(1);
         const int D = x3.shape(2);
 
-        auto extract_slot = [&](int off, const mx::array* pre_tr) -> mx::array {
+        // Prepare reusable index vector once across scale & shift slots
+        std::optional<mx::array> idx_clamped;
+        auto get_idx = [&](int R) -> const mx::array& {
+            if (!idx_clamped.has_value()) {
+                const int idx_n = static_cast<int>(idx_arr->size());
+                idx_clamped = mx::clip(
+                    mx::astype(mx::round(mx::reshape(*idx_arr, {idx_n})), mx::int32),
+                    mx::array(0, mx::int32), mx::array(std::max(0, R - 1), mx::int32));
+            }
+            return *idx_clamped;
+        };
+
+        auto extract_slot = [&](int off, const mx::array* pre_tr, int sl_off, int sl_len) -> mx::array {
             const int o = std::max(0, off);
             std::optional<mx::array> m;
+            bool deferred_gather = false;
+            int  deferred_R      = 1;
             if (mod_raw != nullptr) {
                 mx::array m3 = (mod_raw->ndim() == 3) ? *mod_raw : mx::expand_dims(*mod_raw, 0);
                 const int mb = m3.shape(0), R = m3.shape(1), mcols = m3.shape(2);
-                const int start_c = (mcols >= (o + 1) * D) ? (o * D) : 0;
-                mx::array sl = (start_c == 0 && mcols == D)
+                const int start_c = (sl_off >= 0 && sl_len > 0 && sl_off + sl_len <= mcols)
+                                        ? sl_off
+                                        : ((mcols >= (o + 1) * D) ? (o * D) : 0);
+                const int width_c = (sl_off >= 0 && sl_len > 0 && sl_off + sl_len <= mcols)
+                                        ? sl_len
+                                        : std::min(D, std::max(1, mcols - start_c));
+                mx::array sl = (start_c == 0 && width_c == mcols)
                                    ? m3
-                                   : mx::slice(m3, {0, 0, start_c}, {mb, R, start_c + D});
+                                   : mx::slice(m3, {0, 0, start_c}, {mb, R, start_c + width_c});
                 if (sl.dtype() != x3.dtype()) sl = mx::astype(sl, x3.dtype());
                 if (R > 1 && (idx_arr != nullptr || R != S)) {
                     if (idx_arr != nullptr) {
-                        const int idx_n = static_cast<int>(idx_arr->size());
-                        mx::array idx_i = mx::clip(
-                            mx::astype(mx::round(mx::reshape(*idx_arr, {idx_n})), mx::int32),
-                            mx::array(0, mx::int32), mx::array(R - 1, mx::int32));
-                        sl = mx::take(sl, idx_i, 1); // [mb, 1 or S, D]
+                        deferred_gather = true;
+                        deferred_R      = R;
                     } else {
-                        sl = mx::slice(sl, {0, 0, 0}, {mb, 1, D});
+                        sl = mx::slice(sl, {0, 0, 0}, {mb, 1, width_c});
                     }
                 }
                 m = std::move(sl);
             }
+            // Add learned table row BEFORE gathering along S so the add runs on [B, R, D] (R~2) instead of [B, S, D] (S~36288)!
             if (pre_tr != nullptr && pre_tr->shape(-1) == D) {
                 mx::array tr = (pre_tr->dtype() == x3.dtype()) ? *pre_tr : mx::astype(*pre_tr, x3.dtype());
                 m = m.has_value() ? mx::add(*m, tr) : std::move(tr);
@@ -14649,25 +14527,317 @@ public:
                 if (tr.dtype() != x3.dtype()) tr = mx::astype(tr, x3.dtype());
                 m = m.has_value() ? mx::add(*m, tr) : std::move(tr);
             }
+            if (deferred_gather && m.has_value()) {
+                m = mx::take(*m, get_idx(deferred_R), 1);
+            }
             return m.has_value() ? *m : mx::zeros({1, 1, D}, x3.dtype());
         };
 
         mx::array y3 = mx::array(0.0f);
         if (shift_off == -2) {
-            mx::array g = extract_slot(scale_off, pre_scale_row);
+            mx::array g = extract_slot(scale_off, pre_scale_row, scale_slice_off, scale_slice_len);
             y3 = mx::multiply(x3, g);
         } else if (shift_off == -1) {
-            mx::array sc = extract_slot(scale_off, pre_scale_row);
+            mx::array sc = extract_slot(scale_off, pre_scale_row, scale_slice_off, scale_slice_len);
             y3 = mx::multiply(x3, mx::add(mx::array(1.0f, x3.dtype()), sc));
         } else {
-            mx::array sc = extract_slot(scale_off, pre_scale_row);
-            mx::array sh = extract_slot(shift_off, pre_shift_row);
-            y3 = mx::add(mx::multiply(x3, mx::add(mx::array(1.0f, x3.dtype()), sc)), sh);
+            mx::array sc = extract_slot(scale_off, pre_scale_row, scale_slice_off, scale_slice_len);
+            mx::array sh = extract_slot(shift_off, pre_shift_row, shift_slice_off, shift_slice_len);
+            y3 = compiled_adaln_affine_({x3, sc, sh})[0];
         }
         return was2d ? mx::squeeze(y3, 0) : y3;
     }
 
-    static mx::array apply_repeat_mlx(const mx::array& x, const OpNode& node) {
+    static mx::array apply_pad_conv3d_fused_mlx(const mx::array&              x,
+                                                const mx::array&              w_raw,
+                                                const mx::array*              bias,
+                                                const std::vector<OpNode>&    ops,
+                                                const FusedPadConv3DPlan&     fp,
+                                                const Grid3D*                 in_g,
+                                                Grid3D*                       out_g) {
+        const OpNode& conv_node = ops[fp.conv_op_idx];
+        const bool was2d = (x.ndim() == 2);
+        const int  B_dim = was2d ? 1 : x.shape(0);
+        const int  per_b = x.shape(x.ndim() - 2);
+        const int  C_in  = x.shape(-1);
+        int T = (in_g && in_g->valid()) ? in_g->t : ((ops[fp.pad_begin].attr.in_t > 0) ? ops[fp.pad_begin].attr.in_t : 1);
+        int H = (in_g && in_g->valid()) ? in_g->h : ops[fp.pad_begin].attr.in_h;
+        int W = (in_g && in_g->valid()) ? in_g->w : ops[fp.pad_begin].attr.in_w;
+        const int hw = std::max(1, per_b / std::max(1, T));
+        if (H <= 0 && W <= 0) {
+            H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw)))));
+            W = std::max(1, hw / H);
+        } else if (H <= 0) {
+            H = std::max(1, hw / W);
+        } else if (W <= 0) {
+            W = std::max(1, hw / H);
+        }
+        const int N_sub  = std::max(1, per_b / std::max(1, T * H * W));
+        const int N      = B_dim * N_sub;
+        const int groups = std::max(1, conv_node.attr.groups);
+        const int cin_g  = std::max(1, C_in / groups);
+
+        mx::array w = (w_raw.dtype() == x.dtype()) ? w_raw : mx::astype(w_raw, x.dtype());
+        if (w.ndim() != 5) {
+            const int C_out = w.shape(0);
+            const int kt = std::max(1, conv_node.attr.kernel_t > 0 ? conv_node.attr.kernel_t : 1);
+            const int kh = std::max(1, conv_node.attr.kernel_h > 0 ? conv_node.attr.kernel_h : 1);
+            const int kw = std::max(1, conv_node.attr.kernel_w > 0 ? conv_node.attr.kernel_w : 1);
+            w = mx::reshape(w, {C_out, kt, kh, kw, cin_g});
+        }
+        const int C_out = w.shape(0);
+        const int kT = w.shape(1), kH = w.shape(2), kW = w.shape(3);
+        const int st = std::max(1, conv_node.attr.stride_t);
+        const int sh = std::max(1, conv_node.attr.stride_h);
+        const int sw = std::max(1, conv_node.attr.stride_w);
+        int pt = std::max(0, conv_node.attr.pad_t);
+        int ph = std::max(0, conv_node.attr.pad_h);
+        int pw = std::max(0, conv_node.attr.pad_w);
+        const int dil = std::max(1, conv_node.attr.dilation);
+
+        // Check general T==1 causal zero-left temporal pad fast-path:
+        // If T==1, stride_t==1, dil==1, pad_t==0, and total temporal padding across the PAD chain is
+        // constant-zero left-only of (kT - 1) with right=0, then the 3D conv is mathematically identical
+        // to a 2D conv using ONLY the last temporal kernel slice w[:, kT-1, :, :, :]!
+        bool t_causal_zero_only = (T == 1 && st == 1 && dil == 1 && pt == 0 && conv_node.attr.pad_mode == 0 && kT > 1);
+        int  total_t_l = 0, total_t_r = 0;
+        for (size_t k = 0; k < fp.pad_count && t_causal_zero_only; ++k) {
+            const OpNode& pn = ops[fp.pad_begin + k];
+            const int tl = pn.attr.pad_pairs[0], tr = pn.attr.pad_pairs[1];
+            if (tl > 0 || tr > 0) {
+                if (pn.attr.pad_mode != 0 || pn.attr.scalar != 0.0f) {
+                    t_causal_zero_only = false;
+                } else {
+                    total_t_l += tl;
+                    total_t_r += tr;
+                }
+            }
+        }
+        if (t_causal_zero_only && total_t_l == (kT - 1) && total_t_r == 0) {
+            mx::array w4 = mx::squeeze(mx::slice(w, {0, kT - 1, 0, 0, 0}, {C_out, kT, kH, kW, w.shape(4)}), 1);
+            mx::array x4 = mx::reshape(x, {N, H, W, C_in});
+            for (size_t k = 0; k < fp.pad_count; ++k) {
+                const OpNode& pn = ops[fp.pad_begin + k];
+                const int hl = pn.attr.pad_pairs[2], hr = pn.attr.pad_pairs[3];
+                const int wl = pn.attr.pad_pairs[4], wr = pn.attr.pad_pairs[5];
+                const int pm = pn.attr.pad_mode;
+                if (pm == 0 && pn.attr.scalar == 0.0f && hl == hr && wl == wr && k + 1 == fp.pad_count) {
+                    ph += hl;
+                    pw += wl;
+                    continue;
+                }
+                if (wl > 0 || wr > 0) {
+                    if (pm == 1) x4 = replicate_pad_axis_mlx(x4, 2, wl, wr);
+                    else if (pm == 2) x4 = reflect_pad_axis_mlx(x4, 2, wl, wr);
+                    else x4 = mx::pad(x4, {{0, 0}, {0, 0}, {wl, wr}, {0, 0}}, mx::array(pn.attr.scalar, x4.dtype()));
+                }
+                if (hl > 0 || hr > 0) {
+                    if (pm == 1) x4 = replicate_pad_axis_mlx(x4, 1, hl, hr);
+                    else if (pm == 2) x4 = reflect_pad_axis_mlx(x4, 1, hl, hr);
+                    else x4 = mx::pad(x4, {{0, 0}, {hl, hr}, {0, 0}, {0, 0}}, mx::array(pn.attr.scalar, x4.dtype()));
+                }
+            }
+            mx::array y4 = mx::conv2d(x4, w4, {sh, sw}, {ph, pw}, {1, 1}, groups);
+            if (bias) {
+                mx::array b = (bias->dtype() == y4.dtype()) ? *bias : mx::astype(*bias, y4.dtype());
+                y4 = mx::add(y4, b);
+            }
+            const int Ho = y4.shape(1), Wo = y4.shape(2);
+            if (out_g) *out_g = Grid3D{1, Ho, Wo};
+            const int out_per_b = N_sub * Ho * Wo;
+            return was2d ? mx::reshape(y4, {out_per_b, C_out}) : mx::reshape(y4, {B_dim, out_per_b, C_out});
+        }
+
+        // General 5D path: apply PAD chain directly on [N, T, H, W, C_in] and fold trailing symmetric zero-const PAD into conv3d!
+        mx::array x5 = mx::reshape(x, {N, T, H, W, C_in});
+        for (size_t k = 0; k < fp.pad_count; ++k) {
+            const OpNode& pn = ops[fp.pad_begin + k];
+            const int tl = pn.attr.pad_pairs[0], tr = pn.attr.pad_pairs[1];
+            const int hl = pn.attr.pad_pairs[2], hr = pn.attr.pad_pairs[3];
+            const int wl = pn.attr.pad_pairs[4], wr = pn.attr.pad_pairs[5];
+            const int pm = pn.attr.pad_mode;
+            if (pm == 0 && pn.attr.scalar == 0.0f && tl == tr && hl == hr && wl == wr && k + 1 == fp.pad_count) {
+                pt += tl; ph += hl; pw += wl;
+                continue;
+            }
+            if (pm == 0) {
+                if (tl > 0 || tr > 0 || hl > 0 || hr > 0 || wl > 0 || wr > 0) {
+                    x5 = mx::pad(x5, {{0, 0}, {tl, tr}, {hl, hr}, {wl, wr}, {0, 0}}, mx::array(pn.attr.scalar, x5.dtype()));
+                }
+            } else {
+                auto pa = [&](int ax, int l, int r) {
+                    if (l <= 0 && r <= 0) return;
+                    x5 = (pm == 1) ? replicate_pad_axis_mlx(x5, ax, l, r)
+                                   : reflect_pad_axis_mlx(x5, ax, l, r);
+                };
+                pa(3, wl, wr);
+                pa(2, hl, hr);
+                pa(1, tl, tr);
+            }
+        }
+        mx::array y5 = mx::conv3d(x5, w, {st, sh, sw}, {pt, ph, pw}, {dil, dil, dil}, groups);
+        if (bias) {
+            mx::array b = (bias->dtype() == y5.dtype()) ? *bias : mx::astype(*bias, y5.dtype());
+            y5 = mx::add(y5, b);
+        }
+        const int To = y5.shape(1), Ho = y5.shape(2), Wo = y5.shape(3);
+        if (out_g) *out_g = Grid3D{To, Ho, Wo};
+        const int out_per_b = N_sub * To * Ho * Wo;
+        return was2d ? mx::reshape(y5, {out_per_b, C_out}) : mx::reshape(y5, {B_dim, out_per_b, C_out});
+    }
+
+    static mx::array apply_pad_mlx(const mx::array& x,
+                                   const OpNode&    node,
+                                   const Grid3D*    in_g,
+                                   Grid3D*          out_g) {
+        const int pm = node.attr.pad_mode; // 0=constant, 1=replicate, 2=reflect
+        auto pad_axis = [&](const mx::array& arr, int ax, int pb, int pa) -> mx::array {
+            if (pb <= 0 && pa <= 0) return arr;
+            if (pm == 1) return replicate_pad_axis_mlx(arr, ax, pb, pa);
+            if (pm == 2) return reflect_pad_axis_mlx(arr, ax, pb, pa);
+            std::vector<std::pair<int, int>> widths(static_cast<size_t>(arr.ndim()), {0, 0});
+            widths[static_cast<size_t>(ax)] = {pb, pa};
+            return mx::pad(arr, widths, mx::array(node.attr.scalar, arr.dtype()));
+        };
+
+        if (node.attr.pad_rank == 3) {
+            const bool was2d = (x.ndim() == 2);
+            const int B_dim  = was2d ? 1 : x.shape(0);
+            const int per_b  = x.shape(x.ndim() - 2);
+            const int C      = x.shape(-1);
+            int T = (in_g && in_g->valid()) ? in_g->t : ((node.attr.in_t > 0) ? node.attr.in_t : 1);
+            int H = (in_g && in_g->valid()) ? in_g->h : node.attr.in_h;
+            int W = (in_g && in_g->valid()) ? in_g->w : node.attr.in_w;
+            const int hw = std::max(1, per_b / std::max(1, T));
+            if (H <= 0 && W <= 0) {
+                H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw)))));
+                W = std::max(1, hw / H);
+            } else if (H <= 0) {
+                H = std::max(1, hw / W);
+            } else if (W <= 0) {
+                W = std::max(1, hw / H);
+            }
+            const int N_sub = std::max(1, per_b / std::max(1, T * H * W));
+            const int N     = B_dim * N_sub;
+            mx::array x5 = mx::reshape(x, {N, T, H, W, C});
+            x5 = pad_axis(x5, 1, node.attr.pad_pairs[0], node.attr.pad_pairs[1]);
+            x5 = pad_axis(x5, 2, node.attr.pad_pairs[2], node.attr.pad_pairs[3]);
+            x5 = pad_axis(x5, 3, node.attr.pad_pairs[4], node.attr.pad_pairs[5]);
+            const int To = x5.shape(1), Ho = x5.shape(2), Wo = x5.shape(3);
+            if (out_g) *out_g = Grid3D{To, Ho, Wo};
+            const int out_per_b = N_sub * To * Ho * Wo;
+            return was2d ? mx::reshape(x5, {out_per_b, C}) : mx::reshape(x5, {B_dim, out_per_b, C});
+        }
+
+        const int row_ax = (x.ndim() == 2) ? 0 : (x.ndim() - 2);
+        return pad_axis(x, row_ax, node.attr.pad_pairs[0], node.attr.pad_pairs[1]);
+    }
+
+    static mx::array apply_gather_mlx(const mx::array& x, const mx::array& idx_raw, const OpNode& node) {
+        const int nd = x.ndim();
+        int ax = (node.attr.axis == -2) ? ((nd == 2) ? 0 : (nd - 2))
+                                        : ((node.attr.axis < 0) ? (nd + node.attr.axis) : node.attr.axis);
+        ax = std::clamp(ax, 0, std::max(0, nd - 1));
+        const int lim = std::max(1, x.shape(ax));
+        const int n_idx = static_cast<int>(idx_raw.size());
+        mx::array idx_i = mx::clip(
+            mx::astype(mx::round(mx::reshape(idx_raw, {n_idx})), mx::int32),
+            mx::array(0, mx::int32),
+            mx::array(lim - 1, mx::int32));
+        return mx::take(x, idx_i, ax);
+    }
+
+    static mx::array apply_repeat_mlx(const mx::array& x,
+                                      const OpNode&    node,
+                                      const Grid3D*    in_g  = nullptr,
+                                      Grid3D*          out_g = nullptr) {
+        if (node.attr.nd_rank > 0) {
+            const int rk = std::min(8, node.attr.nd_rank);
+            const auto in_sh = x.shape();
+            const size_t total = x.size();
+            const int nd_in = x.ndim();
+
+            int T = (in_g && in_g->valid()) ? in_g->t : ((node.attr.in_t > 0) ? node.attr.in_t : 1);
+            int H = (in_g && in_g->valid()) ? in_g->h : node.attr.in_h;
+            int W = (in_g && in_g->valid()) ? in_g->w : node.attr.in_w;
+            if ((H <= 0 || W <= 0) && nd_in >= 2) {
+                const int per_b = (nd_in == 2) ? in_sh[0] : (nd_in == 3 ? in_sh[1] : 1);
+                const int hw = std::max(1, per_b / std::max(1, T));
+                if (H <= 0 && W <= 0) {
+                    H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw)))));
+                    W = std::max(1, hw / H);
+                } else if (H <= 0) {
+                    H = std::max(1, hw / W);
+                } else if (W <= 0) {
+                    W = std::max(1, hw / H);
+                }
+            }
+            const int per_all_rows = (nd_in == 2) ? in_sh[0] : (nd_in == 3 ? in_sh[0] * in_sh[1] : in_sh[0]);
+            const int N_batch = (nd_in >= 5) ? in_sh[0] : std::max(1, per_all_rows / std::max(1, T * H * W));
+
+            auto decode_grid = [&](int32_t d) -> int {
+                if (d <= -4001) return N_batch * (-4000 - d);
+                if (d <= -3001) return W * (-3000 - d);
+                if (d <= -2001) return H * (-2000 - d);
+                if (d <= -1001) return T * (-1000 - d);
+                return d;
+            };
+
+            mx::Shape target;
+            if (node.attr.nd_dims[0] == 0) {
+                bool has_neg1 = false;
+                for (int ri = 1; ri < rk; ++ri) {
+                    if (node.attr.nd_dims[ri] == -1) has_neg1 = true;
+                }
+                if (has_neg1) {
+                    for (int li = 0; li < nd_in - 1; ++li) target.push_back(in_sh[static_cast<size_t>(li)]);
+                    int64_t known = 1;
+                    int neg_pos = -1;
+                    for (int ri = 1; ri < rk; ++ri) {
+                        int v = decode_grid(node.attr.nd_dims[ri]);
+                        if (v == -1) { neg_pos = static_cast<int>(target.size()); target.push_back(1); }
+                        else         { known *= std::max(1, v); target.push_back(v); }
+                    }
+                    if (neg_pos >= 0) target[static_cast<size_t>(neg_pos)] = static_cast<int>(in_sh.back() / std::max<int64_t>(1, known));
+                } else {
+                    int64_t tail_prod = 1;
+                    for (int ri = 1; ri < rk; ++ri) tail_prod *= std::max(1, decode_grid(node.attr.nd_dims[ri]));
+                    int p = nd_in - 1;
+                    if (nd_in >= 1 && in_sh.back() == tail_prod) {
+                        p = nd_in - 1;
+                    } else {
+                        int64_t suf = 1;
+                        p = nd_in;
+                        for (int k = nd_in - 1; k >= 0; --k) {
+                            suf *= in_sh[static_cast<size_t>(k)];
+                            if (suf == tail_prod) { p = k; break; }
+                        }
+                    }
+                    for (int li = 0; li < p; ++li) target.push_back(in_sh[static_cast<size_t>(li)]);
+                    for (int ri = 1; ri < rk; ++ri) target.push_back(decode_grid(node.attr.nd_dims[ri]));
+                }
+            } else {
+                int neg_pos = -1;
+                int64_t known = 1;
+                for (int ri = 0; ri < rk; ++ri) {
+                    int v = decode_grid(node.attr.nd_dims[ri]);
+                    if (v == -1) { neg_pos = ri; target.push_back(1); }
+                    else         { known *= std::max(1, v); target.push_back(v); }
+                }
+                if (neg_pos >= 0) target[static_cast<size_t>(neg_pos)] = static_cast<int>(static_cast<int64_t>(total) / std::max<int64_t>(1, known));
+            }
+            if (out_g) {
+                if (nd_in == 5 && target.size() <= 3u) {
+                    *out_g = Grid3D{in_sh[1], in_sh[2], in_sh[3]};
+                } else if (target.size() == 5u) {
+                    *out_g = Grid3D{target[1], target[2], target[3]};
+                } else if (in_g && in_g->valid()) {
+                    *out_g = *in_g;
+                }
+            }
+            return mx::reshape(x, target);
+        }
+
         const bool was2d = (x.ndim() == 2);
         const int  rows  = x.shape(x.ndim() - 2);
         const int  cols  = x.shape(-1);
@@ -14983,16 +15153,6 @@ public:
         }
     }
 
-    void op_SPATIAL_MERGE(const OpNode& node, ExecCtx& c) {
-        const mx::array& x = c.slots.at(node.in0);
-        const int d = x.shape(-1);
-        const int l = x.shape(x.ndim() - 2);
-        mx::Shape out_sh = (x.ndim() == 2)
-                               ? mx::Shape{std::max(1, l / 4), d * 4}
-                               : mx::Shape{1, std::max(1, l / 4), d * 4};
-        c.slots.insert_or_assign(node.out, mx::reshape(x, out_sh));
-    }
-
     void op_BIDIR_ATTENTION(const OpNode& node, ExecCtx& c) {
         const mx::array& q = c.slots.at(node.in0);
         const mx::array& k = c.slots.at(node.in1);
@@ -15016,13 +15176,6 @@ public:
         mx::array attn = mx::fast::scaled_dot_product_attention(q4, k4, v4, sc, -1, "");
         mx::Shape out_sh = (q.ndim() == 2) ? mx::Shape{lq, nh * hd} : mx::Shape{B, lq, nh * hd};
         c.slots.insert_or_assign(node.out, mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), out_sh));
-    }
-
-    void op_LOGIT_SOFTCAP(const OpNode& node, ExecCtx& c) {
-        const mx::array& x = c.slots.at(node.in0);
-        const float cap = (node.attr.softcap > 0.0f) ? node.attr.softcap : 30.0f;
-        mx::array ca = mx::array(cap, x.dtype());
-        c.slots.insert_or_assign(node.out, mx::multiply(ca, mx::tanh(mx::divide(x, ca))));
     }
 
     void run_binary_op_mlx(const OpNode& node, ExecCtx& c) {
@@ -15075,7 +15228,8 @@ public:
 
     void op_CONV1D(const OpNode& node, ExecCtx& c) {
         const mx::array* b = node.bias.empty() ? nullptr : try_lookup_dense(node.bias, c);
-        c.slots.insert_or_assign(node.out, apply_conv1d_mlx(c.slots.at(node.in0), lookup_dense(node.weight, c), b, node));
+        const mx::array& w = !node.weight.empty() ? lookup_dense(node.weight, c) : c.slots.at(node.in1);
+        c.slots.insert_or_assign(node.out, apply_conv1d_mlx(c.slots.at(node.in0), w, b, node));
     }
 
     void op_CROSS_ATTENTION(const OpNode& node, ExecCtx& c) {
@@ -15141,6 +15295,20 @@ public:
 
     void op_TRANSPOSE(const OpNode& node, ExecCtx& c) {
         const mx::array& x = c.slots.at(node.in0);
+        if (node.attr.nd_rank > 0) {
+            const int nd = x.ndim();
+            std::vector<int> perm(static_cast<size_t>(std::min(8, node.attr.nd_rank)));
+            for (size_t i = 0; i < perm.size(); ++i) {
+                int ax = node.attr.nd_dims[i];
+                if (ax < 0) ax += nd;
+                perm[i] = ax;
+            }
+            c.slots.insert_or_assign(node.out, mx::transpose(x, perm));
+            if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
+                c.slot_grid_3d[node.out] = git->second;
+            }
+            return;
+        }
         if (node.attr.groups > 1 && x.ndim() >= 1 && x.shape(-1) >= node.attr.groups &&
             (x.shape(-1) % node.attr.groups) == 0) {
             const int g = node.attr.groups;
@@ -15208,7 +15376,12 @@ public:
         c.slots.insert_or_assign(node.out, apply_concat_mlx(ins, node.attr.axis));
     }
     void op_REPEAT(const OpNode& node, ExecCtx& c) {
-        c.slots.insert_or_assign(node.out, apply_repeat_mlx(c.slots.at(node.in0), node));
+        const Grid3D* ig = nullptr;
+        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) ig = &git->second;
+        else if (auto git2 = c.slot_grid_3d.find("inputs"); git2 != c.slot_grid_3d.end() && git2->second.valid()) ig = &git2->second;
+        Grid3D og{};
+        c.slots.insert_or_assign(node.out, apply_repeat_mlx(c.slots.at(node.in0), node, ig, &og));
+        if (og.valid()) c.slot_grid_3d[node.out] = og;
     }
     void op_WHERE(const OpNode& node, ExecCtx& c) {
         const mx::array* tv = node.in1.empty() ? nullptr : &c.slots.at(node.in1);
@@ -15241,38 +15414,20 @@ public:
         c.slots.insert_or_assign(node.out, apply_conv3d_mlx(c.slots.at(node.in0), lookup_dense(node.weight, c), b, node, ig, &og));
         if (og.valid()) c.slot_grid_3d[node.out] = og;
     }
-    void op_DEPTH_TO_SPACE_3D(const OpNode& node, ExecCtx& c) {
-        const Grid3D* ig = nullptr;
-        const mx::array& xin = c.slots.at(node.in0);
-        const int per_b = xin.shape(xin.ndim() - 2);
-        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) {
-            ig = &git->second;
-        } else if (auto git2 = c.slot_grid_3d.find("inputs");
-                   git2 != c.slot_grid_3d.end() && git2->second.valid() &&
-                   git2->second.t * git2->second.h * git2->second.w == per_b) {
-            ig = &git2->second;
-        }
-        Grid3D og{};
-        c.slots.insert_or_assign(node.out, apply_depth_to_space_3d_mlx(xin, node, ig, &og));
-        if (og.valid()) c.slot_grid_3d[node.out] = og;
-    }
     void op_CONV_TRANSPOSE_1D(const OpNode& node, ExecCtx& c) {
         const mx::array* b = node.bias.empty() ? nullptr : try_lookup_dense(node.bias, c);
-        c.slots.insert_or_assign(node.out, apply_conv_transpose1d_mlx(c.slots.at(node.in0), lookup_dense(node.weight, c), b, node));
+        const mx::array& w = !node.weight.empty() ? lookup_dense(node.weight, c) : c.slots.at(node.in1);
+        c.slots.insert_or_assign(node.out, apply_conv_transpose1d_mlx(c.slots.at(node.in0), w, b, node));
     }
-    void op_SNAKE_BETA(const OpNode& node, ExecCtx& c) {
-        const mx::array* uf = node.aux_weight.empty()  ? nullptr : try_lookup_dense(node.aux_weight, c);
-        const mx::array* df = node.aux_weight2.empty() ? nullptr : try_lookup_dense(node.aux_weight2, c);
-        c.slots.insert_or_assign(node.out, apply_snake_beta_mlx(c.slots.at(node.in0), lookup_dense(node.weight, c), lookup_dense(node.bias, c), uf, df));
+    void op_PAD(const OpNode& node, ExecCtx& c) {
+        const Grid3D* ig = nullptr;
+        if (auto git = c.slot_grid_3d.find(node.in0); git != c.slot_grid_3d.end() && git->second.valid()) ig = &git->second;
+        Grid3D og{};
+        c.slots.insert_or_assign(node.out, apply_pad_mlx(c.slots.at(node.in0), node, ig, &og));
+        if (og.valid()) c.slot_grid_3d[node.out] = og;
     }
-    void op_APPLY_ROPE(const OpNode& node, ExecCtx& c) {
-        c.slots.insert_or_assign(node.out, apply_rope_mlx(c.slots.at(node.in0), c.slots.at(node.in1), c.slots.at(node.in2), node));
-    }
-    void op_ADALN_MODULATE(const OpNode& node, ExecCtx& c) {
-        const mx::array* mod = (!node.in1.empty() && c.slots.count(node.in1)) ? &c.slots.at(node.in1) : nullptr;
-        const mx::array* idx = (!node.in2.empty() && c.slots.count(node.in2)) ? &c.slots.at(node.in2) : nullptr;
-        const mx::array* tw  = node.weight.empty() ? nullptr : try_lookup_dense(node.weight, c);
-        c.slots.insert_or_assign(node.out, apply_adaln_modulate_mlx(c.slots.at(node.in0), mod, idx, tw, node.attr.mod_scale_off, node.attr.mod_shift_off));
+    void op_GATHER(const OpNode& node, ExecCtx& c) {
+        c.slots.insert_or_assign(node.out, apply_gather_mlx(c.slots.at(node.in0), c.slots.at(node.in1), node));
     }
 
     static std::pair<mx::array, mx::array> apply_topk_mlx(const mx::array& scores, const OpNode& node) {
@@ -15309,11 +15464,6 @@ public:
     static mx::array apply_router_step_mlx(const mx::array& v, const OpNode& nd, const mx::array* w) {
         if (nd.op == OpType::SOFTMAX) {
             return mx::softmax(v, -1, /*precise=*/true);
-        }
-        if (nd.op == OpType::LOGIT_SOFTCAP) {
-            const float cap = (nd.attr.softcap > 0.0f) ? nd.attr.softcap : 30.0f;
-            mx::array ca = mx::array(cap, v.dtype());
-            return mx::multiply(ca, mx::tanh(mx::divide(v, ca)));
         }
         return apply_pointwise_mlx(v, nd, w);
     }
@@ -15672,6 +15822,24 @@ private:
                 mx::array y0 = mx::subtract(mx::multiply(x0, c), mx::multiply(x1, s));
                 mx::array y1 = mx::add(mx::multiply(x1, c), mx::multiply(x0, s));
                 return {mx::concatenate({y0, y1}, -1)};
+            },
+            /*shapeless=*/true);
+
+        compiled_adaln_affine_ = mx::compile(
+            [](const std::vector<mx::array>& in) -> std::vector<mx::array> {
+                const mx::array& x  = in[0];
+                const mx::array& sc = in[1];
+                const mx::array& sh = in[2];
+                return {mx::add(mx::multiply(x, mx::add(mx::array(1.0f, x.dtype()), sc)), sh)};
+            },
+            /*shapeless=*/true);
+
+        compiled_gate_add_ = mx::compile(
+            [](const std::vector<mx::array>& in) -> std::vector<mx::array> {
+                const mx::array& res = in[0];
+                const mx::array& x   = in[1];
+                const mx::array& g   = in[2];
+                return {mx::add(res, mx::multiply(x, g))};
             },
             /*shapeless=*/true);
 
@@ -21202,104 +21370,311 @@ private:
                 continue;
             }
 
-            // 2c. Fused Norm + AdaLN Modulate: (LAYER_NORM | RMS_NORM) + ADALN_MODULATE
-            if (allow_fuse_epilogues &&
-                i + 1 < ops.size() &&
-                static_cast<int>(i + 1) != compiled.prefill_last_token_slice_op &&
-                (ops[i].op == OpType::LAYER_NORM || ops[i].op == OpType::RMS_NORM) &&
-                ops[i].attr.head_dim == 0 &&
-                ops[i + 1].op == OpType::ADALN_MODULATE &&
-                ops[i + 1].attr.mod_shift_off != -2 &&
-                ops[i + 1].in0 == ops[i].out &&
-                !slot_read_after_ir(i + 1, ops[i].out)) {
-                const OpNode& n0 = ops[i];
-                const OpNode& n1 = ops[i + 1];
-                FusedNormAdaLNPlan na;
-                na.x_slot     = get_slot_id(n0.in0);
-                na.mod_slot   = get_slot_id(n1.in1);
-                na.idx_slot   = get_slot_id(n1.in2);
-                na.out_slot   = get_slot_id(n1.out);
-                na.is_rmsnorm = (n0.op == OpType::RMS_NORM);
-                na.eps        = (i < compiled.op_shapes.size() && compiled.op_shapes[i].eps > 0.0f)
-                                    ? compiled.op_shapes[i].eps
-                                    : ((n0.attr.eps > 0.0f) ? n0.attr.eps : (na.is_rmsnorm ? cached_rms_eps_ : 1e-6f));
-                na.scale_off  = n1.attr.mod_scale_off;
-                na.shift_off  = n1.attr.mod_shift_off;
-                na.norm_w     = na.is_rmsnorm
-                                    ? bind_plan_rmsnorm_weight(n0.weight, n0.attr.add_one_weight)
-                                    : bind_plan_dense(n0.weight, true);
-                na.norm_b     = (!na.is_rmsnorm && !n0.bias.empty()) ? bind_plan_dense(n0.bias, true) : nullptr;
-                na.table_w    = !n1.weight.empty() ? bind_plan_dense(n1.weight, true) : nullptr;
-                if (na.table_w) {
-                    const int hint_d = (na.norm_w && na.norm_w->ndim() == 1)
-                                           ? na.norm_w->shape(0)
-                                           : (i < compiled.op_shapes.size() ? compiled.op_shapes[i].out_dim : 0);
-                    const int D = (na.table_w->ndim() == 2) ? na.table_w->shape(1) : hint_d;
-                    if (D > 0 && (static_cast<int>(na.table_w->size()) % D) == 0) {
-                        mx::array tw2 = (na.table_w->ndim() == 2) ? *na.table_w : mx::reshape(*na.table_w, {-1, D});
-                        const int n_rows = tw2.shape(0);
-                        auto slice_row = [&](int off) -> const mx::array* {
-                            if (off < 0 || n_rows <= 0) return nullptr;
-                            const int r = std::clamp(off, 0, n_rows - 1);
-                            return own_plan_array(mx::reshape(mx::slice(tw2, {r, 0}, {r + 1, D}), {1, 1, D}));
-                        };
-                        na.table_scale_row = slice_row(na.scale_off);
-                        if (na.shift_off >= 0) na.table_shift_row = slice_row(na.shift_off);
+            // 2c-2. Structural Norm+AdaLN & Gate+Residual DAG Fusion (pure primitive IR: SLICE + GATHER + LOAD_WEIGHT + EW_ADD/MUL)
+            if (allow_fuse_epilogues) {
+                struct ModBranchMatch {
+                    std::string out_slot;
+                    std::string mod_name;
+                    std::string idx_name;
+                    std::string table_weight;
+                    int         slice_off     = -1;
+                    int         slice_len     = -1;
+                    int         table_row_off = -1;
+                    int         table_rdim    = 0;
+                    size_t      end_idx       = 0;
+                    std::vector<std::string> temps;
+                };
+                auto try_match_mod_branch = [&](size_t start, ModBranchMatch& out) -> bool {
+                    size_t p = start;
+                    if (p >= ops.size()) return false;
+                    std::string cur;
+                    if (ops[p].op == OpType::SLICE && ops[p].attr.axis == -1 && ops[p].attr.slice_len > 0) {
+                        out.mod_name  = ops[p].in0;
+                        out.slice_off = ops[p].attr.slice_offset;
+                        out.slice_len = ops[p].attr.slice_len;
+                        cur = ops[p].out;
+                        out.temps.push_back(cur);
+                        ++p;
                     }
-                }
-                CompiledStep st;
-                st.kind        = StepKind::FusedNormAdaLN;
-                st.orig_op_idx = i;
-                st.layer_idx   = n0.layer_idx;
-                st.fused_idx   = fused_norm_adalns_.size();
-                fused_norm_adalns_.push_back(na);
-                plan_.push_back(st);
-                i += 2;
-                continue;
-            }
+                    if (p < ops.size() && ops[p].op == OpType::GATHER &&
+                        (ops[p].attr.axis == -2 || ops[p].attr.axis == 0)) {
+                        if (cur.empty()) {
+                            out.mod_name = ops[p].in0;
+                        } else if (ops[p].in0 != cur) {
+                            return false;
+                        }
+                        out.idx_name = ops[p].in1;
+                        cur = ops[p].out;
+                        out.temps.push_back(cur);
+                        ++p;
+                    }
+                    // Optional learned table row add: weight_tensor(table) [SCALE with empty in0] -> SLICE(row, 1, axis=-2) -> EW_ADD(cur, row)
+                    if (p + 2 < ops.size() &&
+                        ops[p].op == OpType::SCALE && ops[p].in0.empty() && !ops[p].weight.empty() &&
+                        std::fabs(ops[p].attr.scale - 1.0f) < 1e-6f &&
+                        ops[p + 1].op == OpType::SLICE && ops[p + 1].in0 == ops[p].out &&
+                        (ops[p + 1].attr.axis == -2 || ops[p + 1].attr.axis == 0) &&
+                        ops[p + 1].attr.slice_len == 1 &&
+                        ops[p + 2].op == OpType::EW_ADD &&
+                        ((ops[p + 2].in0 == cur && ops[p + 2].in1 == ops[p + 1].out) ||
+                         (ops[p + 2].in1 == cur && ops[p + 2].in0 == ops[p + 1].out) ||
+                         (cur.empty() && (ops[p + 2].in0 == ops[p + 1].out || ops[p + 2].in1 == ops[p + 1].out)))) {
+                        if (cur.empty()) {
+                            out.mod_name = (ops[p + 2].in0 == ops[p + 1].out) ? ops[p + 2].in1 : ops[p + 2].in0;
+                        }
+                        out.table_weight  = ops[p].weight;
+                        out.table_rdim    = ops[p].attr.reshape_dim;
+                        out.table_row_off = ops[p + 1].attr.slice_offset;
+                        out.temps.push_back(ops[p].out);
+                        out.temps.push_back(ops[p + 1].out);
+                        cur = ops[p + 2].out;
+                        out.temps.push_back(cur);
+                        p += 3;
+                    }
+                    if (p == start || cur.empty() || out.mod_name.empty()) return false;
+                    out.out_slot = cur;
+                    out.end_idx  = p;
+                    return true;
+                };
 
-            // 2d. Fused Gate-Scale + Residual Add: ADALN_MODULATE(shift_off == -2) + (EW_ADD | RESIDUAL_ADD)
-            if (allow_fuse_epilogues &&
-                i + 1 < ops.size() &&
-                static_cast<int>(i + 1) != compiled.prefill_last_token_slice_op &&
-                ops[i].op == OpType::ADALN_MODULATE &&
-                ops[i].attr.mod_shift_off == -2 &&
-                is_res_add_op(ops[i + 1]) &&
-                (ops[i + 1].in0 == ops[i].out || ops[i + 1].in1 == ops[i].out) &&
-                !slot_read_after_ir(i + 1, ops[i].out)) {
-                const OpNode& n0 = ops[i];
-                const OpNode& n1 = ops[i + 1];
-                const std::string& res_name = (n1.in0 == n0.out) ? n1.in1 : n1.in0;
-                FusedGateResidualPlan gr;
-                gr.x_slot   = get_slot_id(n0.in0);
-                gr.res_slot = get_slot_id(res_name);
-                gr.mod_slot = get_slot_id(n0.in1);
-                gr.idx_slot = get_slot_id(n0.in2);
-                gr.out_slot = get_slot_id(n1.out);
-                gr.gate_off = n0.attr.mod_scale_off;
-                gr.table_w  = !n0.weight.empty() ? bind_plan_dense(n0.weight, true) : nullptr;
-                if (gr.table_w) {
-                    const int hint_d = (i < compiled.op_shapes.size()) ? compiled.op_shapes[i].out_dim : 0;
-                    const int D = (gr.table_w->ndim() == 2) ? gr.table_w->shape(1) : hint_d;
-                    if (D > 0 && (static_cast<int>(gr.table_w->size()) % D) == 0 && gr.gate_off >= 0) {
-                        mx::array tw2 = (gr.table_w->ndim() == 2) ? *gr.table_w : mx::reshape(*gr.table_w, {-1, D});
-                        const int n_rows = tw2.shape(0);
-                        if (n_rows > 0) {
-                            const int r = std::clamp(gr.gate_off, 0, n_rows - 1);
-                            gr.table_gate_row = own_plan_array(
-                                mx::reshape(mx::slice(tw2, {r, 0}, {r + 1, D}), {1, 1, D}));
+                auto slice_table_row = [&](const mx::array* tw, int rdim, int off) -> const mx::array* {
+                    if (!tw || off < 0) return nullptr;
+                    const int D = (tw->ndim() == 2) ? tw->shape(1) : rdim;
+                    if (D <= 0 || (static_cast<int>(tw->size()) % D) != 0) return nullptr;
+                    mx::array tw2 = (tw->ndim() == 2) ? *tw : mx::reshape(*tw, {-1, D});
+                    const int n_rows = tw2.shape(0);
+                    if (n_rows <= 0) return nullptr;
+                    const int r = std::clamp(off, 0, n_rows - 1);
+                    return own_plan_array(mx::reshape(mx::slice(tw2, {r, 0}, {r + 1, D}), {1, 1, D}));
+                };
+
+                // Pattern A: (RMS_NORM | LAYER_NORM)? -> scale_branch -> shift_branch -> ADD_SCALAR(1.0) -> EW_MUL -> EW_ADD
+                {
+                    const bool has_norm =
+                        (ops[i].op == OpType::RMS_NORM || ops[i].op == OpType::LAYER_NORM) &&
+                        ops[i].attr.head_dim == 0;
+                    const size_t sc_start = has_norm ? (i + 1) : i;
+                    ModBranchMatch mb_sc, mb_sh;
+                    if (try_match_mod_branch(sc_start, mb_sc) &&
+                        try_match_mod_branch(mb_sc.end_idx, mb_sh) &&
+                        mb_sc.mod_name == mb_sh.mod_name &&
+                        mb_sc.idx_name == mb_sh.idx_name &&
+                        mb_sc.table_weight == mb_sh.table_weight &&
+                        mb_sh.end_idx + 2 < ops.size()) {
+                        const size_t a_i = mb_sh.end_idx;
+                        const size_t m_i = a_i + 1;
+                        const size_t d_i = a_i + 2;
+                        const OpNode& op_a = ops[a_i];
+                        const OpNode& op_m = ops[m_i];
+                        const OpNode& op_d = ops[d_i];
+                        const bool sc_is_add1 =
+                            (op_a.op == OpType::ADD_SCALAR && op_a.in0 == mb_sc.out_slot &&
+                             std::fabs(op_a.attr.scalar - 1.0f) < 1e-6f);
+                        const bool mul_ok =
+                            sc_is_add1 && op_m.op == OpType::EW_MUL &&
+                            (op_m.in0 == op_a.out || op_m.in1 == op_a.out);
+                        const std::string x_mod_in = mul_ok ? ((op_m.in0 == op_a.out) ? op_m.in1 : op_m.in0) : "";
+                        const bool norm_link_ok = !has_norm || (x_mod_in == ops[i].out);
+                        const bool add_ok =
+                            mul_ok && norm_link_ok && op_d.op == OpType::EW_ADD &&
+                            ((op_d.in0 == op_m.out && op_d.in1 == mb_sh.out_slot) ||
+                             (op_d.in1 == op_m.out && op_d.in0 == mb_sh.out_slot));
+                        bool slice_safe = true;
+                        for (size_t k = i + 1; k <= d_i && slice_safe; ++k) {
+                            if (static_cast<int>(k) == compiled.prefill_last_token_slice_op) slice_safe = false;
+                        }
+                        if (add_ok && slice_safe) {
+                            bool all_dead = true;
+                            if (has_norm && slot_read_after_ir(d_i, ops[i].out)) all_dead = false;
+                            for (const auto& t : mb_sc.temps) if (all_dead && slot_read_after_ir(d_i, t)) all_dead = false;
+                            for (const auto& t : mb_sh.temps) if (all_dead && slot_read_after_ir(d_i, t)) all_dead = false;
+                            if (all_dead && (slot_read_after_ir(d_i, op_a.out) || slot_read_after_ir(d_i, op_m.out))) {
+                                all_dead = false;
+                            }
+                            if (all_dead) {
+                                FusedNormAdaLNPlan na;
+                                na.has_norm        = has_norm;
+                                na.x_slot          = get_slot_id(has_norm ? ops[i].in0 : x_mod_in);
+                                na.mod_slot        = get_slot_id(mb_sc.mod_name);
+                                na.idx_slot        = mb_sc.idx_name.empty() ? -1 : get_slot_id(mb_sc.idx_name);
+                                na.out_slot        = get_slot_id(op_d.out);
+                                na.scale_slice_off = mb_sc.slice_off;
+                                na.scale_slice_len = mb_sc.slice_len;
+                                na.shift_slice_off = mb_sh.slice_off;
+                                na.shift_slice_len = mb_sh.slice_len;
+                                na.scale_off       = (mb_sc.table_row_off >= 0) ? mb_sc.table_row_off
+                                                       : ((mb_sc.slice_len > 0 && mb_sc.slice_off >= 0) ? (mb_sc.slice_off / mb_sc.slice_len) : 0);
+                                na.shift_off       = (mb_sh.table_row_off >= 0) ? mb_sh.table_row_off
+                                                       : ((mb_sh.slice_len > 0 && mb_sh.slice_off >= 0) ? (mb_sh.slice_off / mb_sh.slice_len) : 0);
+                                if (has_norm) {
+                                    na.is_rmsnorm = (ops[i].op == OpType::RMS_NORM);
+                                    na.eps        = (i < compiled.op_shapes.size() && compiled.op_shapes[i].eps > 0.0f)
+                                                        ? compiled.op_shapes[i].eps
+                                                        : ((ops[i].attr.eps > 0.0f) ? ops[i].attr.eps : (na.is_rmsnorm ? cached_rms_eps_ : 1e-6f));
+                                    na.norm_w     = na.is_rmsnorm
+                                                        ? bind_plan_rmsnorm_weight(ops[i].weight, ops[i].attr.add_one_weight)
+                                                        : bind_plan_dense(ops[i].weight, true);
+                                    na.norm_b     = (!na.is_rmsnorm && !ops[i].bias.empty()) ? bind_plan_dense(ops[i].bias, true) : nullptr;
+                                }
+                                na.table_w         = mb_sc.table_weight.empty() ? nullptr : bind_plan_dense(mb_sc.table_weight, true);
+                                na.table_scale_row = slice_table_row(na.table_w, mb_sc.table_rdim, mb_sc.table_row_off);
+                                na.table_shift_row = slice_table_row(na.table_w, mb_sh.table_rdim, mb_sh.table_row_off);
+
+                                CompiledStep st;
+                                st.kind        = StepKind::FusedNormAdaLN;
+                                st.orig_op_idx = i;
+                                st.orig_op_end = d_i + 1;
+                                st.layer_idx   = ops[i].layer_idx;
+                                st.fused_idx   = fused_norm_adalns_.size();
+                                fused_norm_adalns_.push_back(na);
+                                plan_.push_back(st);
+                                i = d_i + 1;
+                                continue;
+                            }
                         }
                     }
                 }
-                CompiledStep st;
-                st.kind        = StepKind::FusedGateResidual;
-                st.orig_op_idx = i;
-                st.layer_idx   = n0.layer_idx;
-                st.fused_idx   = fused_gate_residuals_.size();
-                fused_gate_residuals_.push_back(gr);
-                plan_.push_back(st);
-                i += 2;
-                continue;
+
+                // Pattern B: gate_branch -> EW_MUL(x, g) -> (EW_ADD | RESIDUAL_ADD)(res, gated)
+                {
+                    ModBranchMatch mb_g;
+                    if (try_match_mod_branch(i, mb_g) && mb_g.end_idx + 1 < ops.size()) {
+                        const size_t m_i = mb_g.end_idx;
+                        const size_t r_i = m_i + 1;
+                        const OpNode& op_m = ops[m_i];
+                        const OpNode& op_r = ops[r_i];
+                        const bool mul_ok =
+                            (op_m.op == OpType::EW_MUL) &&
+                            (op_m.in0 == mb_g.out_slot || op_m.in1 == mb_g.out_slot);
+                        const bool res_ok =
+                            mul_ok && is_res_add_op(op_r) &&
+                            (op_r.in0 == op_m.out || op_r.in1 == op_m.out);
+                        bool slice_safe = true;
+                        for (size_t k = i + 1; k <= r_i && slice_safe; ++k) {
+                            if (static_cast<int>(k) == compiled.prefill_last_token_slice_op) slice_safe = false;
+                        }
+                        if (res_ok && slice_safe) {
+                            bool all_dead = true;
+                            for (const auto& t : mb_g.temps) if (all_dead && slot_read_after_ir(r_i, t)) all_dead = false;
+                            if (all_dead && slot_read_after_ir(r_i, op_m.out)) all_dead = false;
+                            if (all_dead) {
+                                const std::string& x_name   = (op_m.in0 == mb_g.out_slot) ? op_m.in1 : op_m.in0;
+                                const std::string& res_name = (op_r.in0 == op_m.out) ? op_r.in1 : op_r.in0;
+                                FusedGateResidualPlan gr;
+                                gr.x_slot         = get_slot_id(x_name);
+                                gr.res_slot       = get_slot_id(res_name);
+                                gr.mod_slot       = get_slot_id(mb_g.mod_name);
+                                gr.idx_slot       = mb_g.idx_name.empty() ? -1 : get_slot_id(mb_g.idx_name);
+                                gr.out_slot       = get_slot_id(op_r.out);
+                                gr.gate_slice_off = mb_g.slice_off;
+                                gr.gate_slice_len = mb_g.slice_len;
+                                gr.gate_off       = (mb_g.table_row_off >= 0) ? mb_g.table_row_off
+                                                      : ((mb_g.slice_len > 0 && mb_g.slice_off >= 0) ? (mb_g.slice_off / mb_g.slice_len) : 0);
+                                gr.table_w        = mb_g.table_weight.empty() ? nullptr : bind_plan_dense(mb_g.table_weight, true);
+                                gr.table_gate_row = slice_table_row(gr.table_w, mb_g.table_rdim, mb_g.table_row_off);
+
+                                CompiledStep st;
+                                st.kind        = StepKind::FusedGateResidual;
+                                st.orig_op_idx = i;
+                                st.orig_op_end = r_i + 1;
+                                st.layer_idx   = ops[i].layer_idx;
+                                st.fused_idx   = fused_gate_residuals_.size();
+                                fused_gate_residuals_.push_back(gr);
+                                plan_.push_back(st);
+                                i = r_i + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Pattern C: Complex Rotation (7-op algebraic DAG: (x0*c - x1*s, x1*c + x0*s) >> concat(-1))
+                if (i + 6 < ops.size() &&
+                    ops[i + 0].op == OpType::EW_MUL &&
+                    ops[i + 1].op == OpType::EW_MUL &&
+                    ops[i + 2].op == OpType::EW_SUB &&
+                    ops[i + 3].op == OpType::EW_MUL &&
+                    ops[i + 4].op == OpType::EW_MUL &&
+                    ops[i + 5].op == OpType::EW_ADD &&
+                    ops[i + 6].op == OpType::CONCAT &&
+                    ops[i + 6].attr.axis == -1 &&
+                    ops[i + 2].in0 == ops[i + 0].out && ops[i + 2].in1 == ops[i + 1].out &&
+                    ops[i + 5].in0 == ops[i + 3].out && ops[i + 5].in1 == ops[i + 4].out &&
+                    ops[i + 6].in0 == ops[i + 2].out && ops[i + 6].in1 == ops[i + 5].out &&
+                    ops[i + 0].in0 == ops[i + 4].in0 && // x0
+                    ops[i + 1].in0 == ops[i + 3].in0 && // x1
+                    ops[i + 0].in1 == ops[i + 3].in1 && // cos
+                    ops[i + 1].in1 == ops[i + 4].in1) { // sin
+                    bool ok = true;
+                    for (size_t k = 1; k <= 6 && ok; ++k) {
+                        if (static_cast<int>(i + k) == compiled.prefill_last_token_slice_op) ok = false;
+                    }
+                    for (size_t k = 0; k < 6 && ok; ++k) {
+                        if (slot_read_after_ir(i + 6, ops[i + k].out)) ok = false;
+                    }
+                    if (ok) {
+                        FusedComplexRotatePlan cr;
+                        cr.x0_slot  = get_slot_id(ops[i + 0].in0);
+                        cr.x1_slot  = get_slot_id(ops[i + 1].in0);
+                        cr.cos_slot = get_slot_id(ops[i + 0].in1);
+                        cr.sin_slot = get_slot_id(ops[i + 1].in1);
+                        cr.out_slot = get_slot_id(ops[i + 6].out);
+                        CompiledStep st;
+                        st.kind        = StepKind::FusedComplexRotate;
+                        st.orig_op_idx = i;
+                        st.orig_op_end = i + 7;
+                        st.layer_idx   = ops[i].layer_idx;
+                        st.fused_idx   = fused_complex_rotates_.size();
+                        fused_complex_rotates_.push_back(cr);
+                        plan_.push_back(st);
+                        i += 7;
+                        continue;
+                    }
+                }
+
+                // Pattern D: 1 or 2 x PAD(pad_rank=3) -> CONV3D (enables T==1 2D slice fast-path & zero-const pad folding)
+                if (ops[i].op == OpType::PAD && ops[i].attr.pad_rank == 3) {
+                    size_t pc = 1;
+                    if (i + 2 < ops.size() &&
+                        ops[i + 1].op == OpType::PAD && ops[i + 1].attr.pad_rank == 3 &&
+                        ops[i + 1].in0 == ops[i].out &&
+                        ops[i + 2].op == OpType::CONV3D && ops[i + 2].in0 == ops[i + 1].out &&
+                        !slot_read_after_ir(i + 2, ops[i].out) &&
+                        !slot_read_after_ir(i + 2, ops[i + 1].out)) {
+                        pc = 2;
+                    } else if (i + 1 < ops.size() &&
+                               ops[i + 1].op == OpType::CONV3D && ops[i + 1].in0 == ops[i].out &&
+                               !slot_read_after_ir(i + 1, ops[i].out)) {
+                        pc = 1;
+                    } else {
+                        pc = 0;
+                    }
+                    if (pc > 0) {
+                        const size_t ci = i + pc;
+                        const mx::array* cw = bind_plan_dense(ops[ci].weight, true);
+                        const mx::array* cb = ops[ci].bias.empty() ? nullptr : bind_plan_dense(ops[ci].bias, true);
+                        if (cw) {
+                            FusedPadConv3DPlan fp;
+                            fp.in_slot     = get_slot_id(ops[i].in0);
+                            fp.out_slot    = get_slot_id(ops[ci].out);
+                            fp.pad_begin   = i;
+                            fp.pad_count   = pc;
+                            fp.conv_op_idx = ci;
+                            fp.dw          = cw;
+                            fp.dbias       = cb;
+                            CompiledStep st;
+                            st.kind        = StepKind::FusedPadConv3D;
+                            st.orig_op_idx = i;
+                            st.orig_op_end = ci + 1;
+                            st.layer_idx   = ops[ci].layer_idx;
+                            st.fused_idx   = fused_pad_conv3ds_.size();
+                            fused_pad_conv3ds_.push_back(fp);
+                            plan_.push_back(st);
+                            i = ci + 1;
+                            continue;
+                        }
+                    }
+                }
             }
 
             // 2d-2. Fused Repeat-Broadcast + EW_MUL (zero-copy 4D broadcast multiply, eliminates CopyType::General kernels)
@@ -21594,7 +21969,7 @@ private:
                         if (cit != cache_banks_.end()) st.cache = &cit->second;
                     } else if (node.op == OpType::RMS_NORM) {
                         st.dw = bind_plan_rmsnorm_weight(node.weight, node.attr.add_one_weight);
-                    } else if (node.op == OpType::ROPE_NEOX || node.op == OpType::SNAKE_BETA) {
+                    } else if (node.op == OpType::ROPE_NEOX) {
                         st.dw = try_lookup_dense_raw(node.weight);
                     } else {
                         st.gw = lookup_gguf(node.weight);
@@ -21603,15 +21978,7 @@ private:
                     }
                 }
                 if (!node.bias.empty()) {
-                    st.dbias = (node.op == OpType::SNAKE_BETA)
-                                   ? try_lookup_dense_raw(node.bias)
-                                   : bind_plan_dense(node.bias, true);
-                }
-                if (!node.aux_weight.empty()) {
-                    st.daux = try_lookup_dense_raw(node.aux_weight);
-                }
-                if (!node.aux_weight2.empty()) {
-                    st.daux2 = try_lookup_dense_raw(node.aux_weight2);
+                    st.dbias = bind_plan_dense(node.bias, true);
                 }
             }
 
@@ -21666,6 +22033,7 @@ private:
         embed_step_idx_      = -1;
         lm_head_step_idx_    = -1;
         lm_head_has_softcap_ = false;
+        lm_head_softcap_val_ = 30.0f;
         final_hc_step_idx_   = -1;
         final_hyper_slot_id_ = -1;
         for (size_t k = 0; k < plan_.size(); ++k) {
@@ -21679,10 +22047,38 @@ private:
         if (lm_head_step_idx_ < 0 && plan_.size() >= 2) {
             const CompiledStep& last = plan_.back();
             const CompiledStep& prev = plan_[plan_.size() - 2];
-            if (last.kind == StepKind::Op && last.op == OpType::LOGIT_SOFTCAP && last.out == logits_slot_id_ &&
-                prev.kind == StepKind::Op && prev.op == OpType::LINEAR && prev.out == last.in0) {
-                lm_head_step_idx_    = static_cast<int>(plan_.size() - 2);
-                lm_head_has_softcap_ = true;
+            if (last.kind == StepKind::FusedElemChain && prev.kind == StepKind::Op && prev.op == OpType::LINEAR) {
+                const auto& cp = elem_chain_plans_[last.fused_idx];
+                if (cp.out_slot == logits_slot_id_ && cp.in_slot == prev.out && (cp.op_end - cp.op_begin) == 3) {
+                    const OpNode& o0 = ops[static_cast<size_t>(cp.op_begin + 0)];
+                    const OpNode& o1 = ops[static_cast<size_t>(cp.op_begin + 1)];
+                    const OpNode& o2 = ops[static_cast<size_t>(cp.op_begin + 2)];
+                    if (o0.op == OpType::SCALE && o1.op == OpType::TANH && o2.op == OpType::SCALE &&
+                        o2.attr.scale > 0.0f && std::fabs(o0.attr.scale * o2.attr.scale - 1.0f) < 1e-3f) {
+                        lm_head_step_idx_    = static_cast<int>(plan_.size() - 2);
+                        lm_head_has_softcap_ = true;
+                        lm_head_softcap_val_ = o2.attr.scale;
+                    }
+                }
+            }
+        }
+        if (lm_head_step_idx_ < 0 && plan_.size() >= 4) {
+            const CompiledStep& s0 = plan_[plan_.size() - 4];
+            const CompiledStep& s1 = plan_[plan_.size() - 3];
+            const CompiledStep& s2 = plan_[plan_.size() - 2];
+            const CompiledStep& s3 = plan_[plan_.size() - 1];
+            if (s0.kind == StepKind::Op && s0.op == OpType::LINEAR &&
+                s1.kind == StepKind::Op && s1.op == OpType::SCALE && s1.in0 == s0.out &&
+                s2.kind == StepKind::Op && s2.op == OpType::TANH  && s2.in0 == s1.out &&
+                s3.kind == StepKind::Op && s3.op == OpType::SCALE && s3.in0 == s2.out &&
+                s3.out == logits_slot_id_) {
+                const float sc0 = ops[s1.orig_op_idx].attr.scale;
+                const float sc1 = ops[s3.orig_op_idx].attr.scale;
+                if (sc1 > 0.0f && std::fabs(sc0 * sc1 - 1.0f) < 1e-3f) {
+                    lm_head_step_idx_    = static_cast<int>(plan_.size() - 4);
+                    lm_head_has_softcap_ = true;
+                    lm_head_softcap_val_ = sc1;
+                }
             }
         }
         if (lm_head_step_idx_ > 0) {
@@ -21920,6 +22316,16 @@ private:
                     case StepKind::FusedGateResidual: {
                         const auto& gr = fused_gate_residuals_[st.fused_idx];
                         r(gr.x_slot); r(gr.res_slot); r(gr.mod_slot); r(gr.idx_slot); w(gr.out_slot);
+                        break;
+                    }
+                    case StepKind::FusedComplexRotate: {
+                        const auto& cr = fused_complex_rotates_[st.fused_idx];
+                        r(cr.x0_slot); r(cr.x1_slot); r(cr.cos_slot); r(cr.sin_slot); w(cr.out_slot);
+                        break;
+                    }
+                    case StepKind::FusedPadConv3D: {
+                        const auto& fp = fused_pad_conv3ds_[st.fused_idx];
+                        r(fp.in_slot); w(fp.out_slot);
                         break;
                     }
                     case StepKind::FusedRepeatBroadcastMul: {
@@ -22898,6 +23304,8 @@ private:
             case StepKind::FusedMoeRouterTopK:     return "FusedMoeRouterTopK";
             case StepKind::FusedNormAdaLN:         return "FusedNormAdaLN";
             case StepKind::FusedGateResidual:      return "FusedGateResidual";
+            case StepKind::FusedComplexRotate:     return "FusedComplexRotate";
+            case StepKind::FusedPadConv3D:         return "FusedPadConv3D";
             case StepKind::FusedRepeatBroadcastMul:return "FusedRepeatBroadcastMul";
             case StepKind::ChunkedFfn:             return "ChunkedFfn";
             case StepKind::Op:                     return op_type_name(op);
@@ -23058,6 +23466,12 @@ private:
                 case StepKind::FusedGateResidual:
                     add_slot(fused_gate_residuals_[st.fused_idx].out_slot);
                     break;
+                case StepKind::FusedComplexRotate:
+                    add_slot(fused_complex_rotates_[st.fused_idx].out_slot);
+                    break;
+                case StepKind::FusedPadConv3D:
+                    add_slot(fused_pad_conv3ds_[st.fused_idx].out_slot);
+                    break;
                 case StepKind::FusedRepeatBroadcastMul:
                     add_slot(fused_repeat_muls_[st.fused_idx].out_slot);
                     break;
@@ -23149,19 +23563,21 @@ private:
             if (st.kind == StepKind::FusedNormAdaLN) {
                 const auto& na = fused_norm_adalns_[st.fused_idx];
                 const mx::array& x = *slots[static_cast<size_t>(na.x_slot)];
-                mx::array normed = mx::array(0.0f);
-                if (na.is_rmsnorm) {
-                    std::optional<mx::array> w_opt;
-                    if (na.norm_w) {
-                        w_opt = (na.norm_w->dtype() == x.dtype()) ? *na.norm_w : mx::astype(*na.norm_w, x.dtype());
+                mx::array normed = x;
+                if (na.has_norm) {
+                    if (na.is_rmsnorm) {
+                        std::optional<mx::array> w_opt;
+                        if (na.norm_w) {
+                            w_opt = (na.norm_w->dtype() == x.dtype()) ? *na.norm_w : mx::astype(*na.norm_w, x.dtype());
+                        }
+                        normed = mx::fast::rms_norm(x, w_opt, na.eps);
+                    } else {
+                        std::optional<mx::array> w_opt;
+                        std::optional<mx::array> b_opt;
+                        if (na.norm_w) w_opt = (na.norm_w->dtype() == x.dtype()) ? *na.norm_w : mx::astype(*na.norm_w, x.dtype());
+                        if (na.norm_b) b_opt = (na.norm_b->dtype() == x.dtype()) ? *na.norm_b : mx::astype(*na.norm_b, x.dtype());
+                        normed = mx::fast::layer_norm(x, w_opt, b_opt, na.eps);
                     }
-                    normed = mx::fast::rms_norm(x, w_opt, na.eps);
-                } else {
-                    std::optional<mx::array> w_opt;
-                    std::optional<mx::array> b_opt;
-                    if (na.norm_w) w_opt = (na.norm_w->dtype() == x.dtype()) ? *na.norm_w : mx::astype(*na.norm_w, x.dtype());
-                    if (na.norm_b) b_opt = (na.norm_b->dtype() == x.dtype()) ? *na.norm_b : mx::astype(*na.norm_b, x.dtype());
-                    normed = mx::fast::layer_norm(x, w_opt, b_opt, na.eps);
                 }
                 const mx::array* mod = (na.mod_slot >= 0 && slots[static_cast<size_t>(na.mod_slot)].has_value())
                                            ? &(*slots[static_cast<size_t>(na.mod_slot)])
@@ -23171,7 +23587,9 @@ private:
                                            : nullptr;
                 slots[static_cast<size_t>(na.out_slot)] =
                     apply_adaln_modulate_mlx(normed, mod, idx, na.table_w, na.scale_off, na.shift_off,
-                                             na.table_scale_row, na.table_shift_row);
+                                             na.table_scale_row, na.table_shift_row,
+                                             na.scale_slice_off, na.scale_slice_len,
+                                             na.shift_slice_off, na.shift_slice_len);
                 return;
             }
 
@@ -23185,10 +23603,75 @@ private:
                 const mx::array* idx = (gr.idx_slot >= 0 && slots[static_cast<size_t>(gr.idx_slot)].has_value())
                                            ? &(*slots[static_cast<size_t>(gr.idx_slot)])
                                            : nullptr;
-                mx::array gated = apply_adaln_modulate_mlx(x, mod, idx, gr.table_w, gr.gate_off, -2,
-                                                           gr.table_gate_row, nullptr);
-                mx::array res_c = (res.dtype() == gated.dtype()) ? res : mx::astype(res, gated.dtype());
-                slots[static_cast<size_t>(gr.out_slot)] = mx::add(res_c, gated);
+                const bool was2d = (x.ndim() == 2);
+                mx::array x3   = was2d ? mx::expand_dims(x, 0) : x;
+                mx::array res3 = (res.ndim() == 2) ? mx::expand_dims(res, 0) : res;
+                if (res3.dtype() != x3.dtype()) res3 = mx::astype(res3, x3.dtype());
+                // Extract gate vector g using table-first add + gather, then compile res + x * g!
+                const int S = x3.shape(1), D = x3.shape(2);
+                std::optional<mx::array> g_opt;
+                bool def_gather = false;
+                int  def_R      = 1;
+                if (mod != nullptr) {
+                    mx::array m3 = (mod->ndim() == 3) ? *mod : mx::expand_dims(*mod, 0);
+                    const int mb = m3.shape(0), R = m3.shape(1), mcols = m3.shape(2);
+                    const int o = std::max(0, gr.gate_off);
+                    const int sc = (gr.gate_slice_off >= 0 && gr.gate_slice_len > 0 && gr.gate_slice_off + gr.gate_slice_len <= mcols)
+                                       ? gr.gate_slice_off : ((mcols >= (o + 1) * D) ? (o * D) : 0);
+                    const int wc = (gr.gate_slice_off >= 0 && gr.gate_slice_len > 0 && gr.gate_slice_off + gr.gate_slice_len <= mcols)
+                                       ? gr.gate_slice_len : std::min(D, std::max(1, mcols - sc));
+                    mx::array sl = (sc == 0 && wc == mcols) ? m3 : mx::slice(m3, {0, 0, sc}, {mb, R, sc + wc});
+                    if (sl.dtype() != x3.dtype()) sl = mx::astype(sl, x3.dtype());
+                    if (R > 1 && (idx != nullptr || R != S)) {
+                        if (idx != nullptr) { def_gather = true; def_R = R; }
+                        else { sl = mx::slice(sl, {0, 0, 0}, {mb, 1, wc}); }
+                    }
+                    g_opt = std::move(sl);
+                }
+                if (gr.table_gate_row != nullptr && gr.table_gate_row->shape(-1) == D) {
+                    mx::array tr = (gr.table_gate_row->dtype() == x3.dtype()) ? *gr.table_gate_row : mx::astype(*gr.table_gate_row, x3.dtype());
+                    g_opt = g_opt.has_value() ? mx::add(*g_opt, tr) : std::move(tr);
+                } else if (gr.table_w != nullptr) {
+                    mx::array tw2 = mx::reshape(*gr.table_w, {-1, D});
+                    const int r = std::clamp(std::max(0, gr.gate_off), 0, std::max(0, tw2.shape(0) - 1));
+                    mx::array tr = mx::reshape(mx::slice(tw2, {r, 0}, {r + 1, D}), {1, 1, D});
+                    if (tr.dtype() != x3.dtype()) tr = mx::astype(tr, x3.dtype());
+                    g_opt = g_opt.has_value() ? mx::add(*g_opt, tr) : std::move(tr);
+                }
+                mx::array g = g_opt.has_value() ? *g_opt : mx::zeros({1, 1, D}, x3.dtype());
+                if (def_gather && idx != nullptr) {
+                    const int idx_n = static_cast<int>(idx->size());
+                    mx::array idx_i = mx::clip(
+                        mx::astype(mx::round(mx::reshape(*idx, {idx_n})), mx::int32),
+                        mx::array(0, mx::int32), mx::array(std::max(0, def_R - 1), mx::int32));
+                    g = mx::take(g, idx_i, 1);
+                }
+                mx::array y3 = compiled_gate_add_({res3, x3, g})[0];
+                slots[static_cast<size_t>(gr.out_slot)] = was2d ? mx::squeeze(y3, 0) : std::move(y3);
+                return;
+            }
+
+            if (st.kind == StepKind::FusedComplexRotate) {
+                const auto& cr = fused_complex_rotates_[st.fused_idx];
+                const mx::array& x0 = *slots[static_cast<size_t>(cr.x0_slot)];
+                const mx::array& x1 = *slots[static_cast<size_t>(cr.x1_slot)];
+                const mx::array& c0 = *slots[static_cast<size_t>(cr.cos_slot)];
+                const mx::array& s0 = *slots[static_cast<size_t>(cr.sin_slot)];
+                mx::array c = (c0.dtype() == x0.dtype()) ? c0 : mx::astype(c0, x0.dtype());
+                mx::array s = (s0.dtype() == x0.dtype()) ? s0 : mx::astype(s0, x0.dtype());
+                slots[static_cast<size_t>(cr.out_slot)] = compiled_split_rope_({x0, x1, c, s})[0];
+                return;
+            }
+
+            if (st.kind == StepKind::FusedPadConv3D) {
+                const auto& fp = fused_pad_conv3ds_[st.fused_idx];
+                const Grid3D* ig = (slot_grids && fp.in_slot >= 0 && (*slot_grids)[static_cast<size_t>(fp.in_slot)].valid())
+                                       ? &(*slot_grids)[static_cast<size_t>(fp.in_slot)]
+                                       : nullptr;
+                Grid3D og{};
+                slots[static_cast<size_t>(fp.out_slot)] =
+                    apply_pad_conv3d_fused_mlx(*slots[static_cast<size_t>(fp.in_slot)], *fp.dw, fp.dbias, compiled.ir.ops, fp, ig, &og);
+                if (slot_grids && fp.out_slot >= 0 && og.valid()) (*slot_grids)[static_cast<size_t>(fp.out_slot)] = og;
                 return;
             }
 
@@ -23678,20 +24161,6 @@ private:
                     if (st.out3 >= 0) slots[static_cast<size_t>(st.out3)] = std::move(parts[2]);
                     break;
                 }
-                case OpType::SPATIAL_MERGE: {
-                    const mx::array& x = *slots[static_cast<size_t>(st.in0)];
-                    const int d = x.shape(-1);
-                    const int l = x.shape(1);
-                    slots[static_cast<size_t>(st.out)] = mx::reshape(x, {1, std::max(1, l / 4), d * 4});
-                    break;
-                }
-                case OpType::LOGIT_SOFTCAP: {
-                    const mx::array& x = *slots[static_cast<size_t>(st.in0)];
-                    const float cap = (sh.softcap > 0.0f) ? sh.softcap : 30.0f;
-                    mx::array ca = mx::array(cap, x.dtype());
-                    slots[static_cast<size_t>(st.out)] = mx::multiply(ca, mx::tanh(mx::divide(x, ca)));
-                    break;
-                }
                 case OpType::EW_MUL:
                 case OpType::EW_ADD:
                 case OpType::EW_SUB:
@@ -23744,7 +24213,19 @@ private:
                     break;
                 }
                 case OpType::REPEAT: {
-                    slots[static_cast<size_t>(st.out)] = apply_repeat_mlx(*slots[static_cast<size_t>(st.in0)], orig);
+                    const Grid3D* ig = (slot_grids && st.in0 >= 0 && (*slot_grids)[static_cast<size_t>(st.in0)].valid())
+                                           ? &(*slot_grids)[static_cast<size_t>(st.in0)]
+                                           : nullptr;
+                    if (!ig && slot_grids && orig.attr.nd_rank > 0) {
+                        const mx::array& xin = *slots[static_cast<size_t>(st.in0)];
+                        const int per_b = (xin.ndim() >= 2) ? xin.shape(xin.ndim() - 2) : 0;
+                        for (const auto& g : *slot_grids) {
+                            if (g.valid() && g.t * g.h * g.w == per_b) { ig = &g; break; }
+                        }
+                    }
+                    Grid3D og{};
+                    slots[static_cast<size_t>(st.out)] = apply_repeat_mlx(*slots[static_cast<size_t>(st.in0)], orig, ig, &og);
+                    if (slot_grids && st.out >= 0 && og.valid()) (*slot_grids)[static_cast<size_t>(st.out)] = og;
                     break;
                 }
                 case OpType::WHERE: {
@@ -23809,7 +24290,8 @@ private:
                     break;
                 }
                 case OpType::CONV1D: {
-                    slots[static_cast<size_t>(st.out)] = apply_conv1d_mlx(*slots[static_cast<size_t>(st.in0)], *st.dw, st.dbias, orig);
+                    const mx::array& w = st.dw ? *st.dw : *slots[static_cast<size_t>(st.in1)];
+                    slots[static_cast<size_t>(st.out)] = apply_conv1d_mlx(*slots[static_cast<size_t>(st.in0)], w, st.dbias, orig);
                     break;
                 }
                 case OpType::CROSS_ATTENTION: {
@@ -23872,6 +24354,20 @@ private:
                 }
                 case OpType::TRANSPOSE: {
                     const mx::array& x = *slots[static_cast<size_t>(st.in0)];
+                    if (orig.attr.nd_rank > 0) {
+                        const int nd = x.ndim();
+                        std::vector<int> perm(static_cast<size_t>(std::min(8, orig.attr.nd_rank)));
+                        for (size_t pi = 0; pi < perm.size(); ++pi) {
+                            int ax = orig.attr.nd_dims[pi];
+                            if (ax < 0) ax += nd;
+                            perm[pi] = ax;
+                        }
+                        slots[static_cast<size_t>(st.out)] = mx::transpose(x, perm);
+                        if (slot_grids && st.in0 >= 0 && st.out >= 0 && (*slot_grids)[static_cast<size_t>(st.in0)].valid()) {
+                            (*slot_grids)[static_cast<size_t>(st.out)] = (*slot_grids)[static_cast<size_t>(st.in0)];
+                        }
+                        break;
+                    }
                     if (orig.attr.groups > 1 && x.ndim() >= 1 && x.shape(-1) >= orig.attr.groups &&
                         (x.shape(-1) % orig.attr.groups) == 0) {
                         const int g = orig.attr.groups;
@@ -24018,45 +24514,22 @@ private:
                     if (slot_grids && st.out >= 0 && og.valid()) (*slot_grids)[static_cast<size_t>(st.out)] = og;
                     break;
                 }
-                case OpType::DEPTH_TO_SPACE_3D: {
-                    const mx::array& xin = *slots[static_cast<size_t>(st.in0)];
-                    const int per_b = xin.shape(xin.ndim() - 2);
+                case OpType::CONV_TRANSPOSE_1D: {
+                    const mx::array& w = st.dw ? *st.dw : *slots[static_cast<size_t>(st.in1)];
+                    slots[static_cast<size_t>(st.out)] = apply_conv_transpose1d_mlx(*slots[static_cast<size_t>(st.in0)], w, st.dbias, orig);
+                    break;
+                }
+                case OpType::PAD: {
                     const Grid3D* ig = (slot_grids && st.in0 >= 0 && (*slot_grids)[static_cast<size_t>(st.in0)].valid())
                                            ? &(*slot_grids)[static_cast<size_t>(st.in0)]
                                            : nullptr;
-                    if (!ig && slot_grids) {
-                        for (const auto& g : *slot_grids) {
-                            if (g.valid() && g.t * g.h * g.w == per_b) {
-                                ig = &g;
-                                break;
-                            }
-                        }
-                    }
                     Grid3D og{};
-                    slots[static_cast<size_t>(st.out)] = apply_depth_to_space_3d_mlx(xin, orig, ig, &og);
+                    slots[static_cast<size_t>(st.out)] = apply_pad_mlx(*slots[static_cast<size_t>(st.in0)], orig, ig, &og);
                     if (slot_grids && st.out >= 0 && og.valid()) (*slot_grids)[static_cast<size_t>(st.out)] = og;
                     break;
                 }
-                case OpType::CONV_TRANSPOSE_1D: {
-                    slots[static_cast<size_t>(st.out)] = apply_conv_transpose1d_mlx(*slots[static_cast<size_t>(st.in0)], *st.dw, st.dbias, orig);
-                    break;
-                }
-                case OpType::SNAKE_BETA: {
-                    slots[static_cast<size_t>(st.out)] = apply_snake_beta_mlx(*slots[static_cast<size_t>(st.in0)], *st.dw, *st.dbias, st.daux, st.daux2);
-                    break;
-                }
-                case OpType::APPLY_ROPE: {
-                    slots[static_cast<size_t>(st.out)] = apply_rope_mlx(*slots[static_cast<size_t>(st.in0)], *slots[static_cast<size_t>(st.in1)], *slots[static_cast<size_t>(st.in2)], orig);
-                    break;
-                }
-                case OpType::ADALN_MODULATE: {
-                    const mx::array* mod = (st.in1 >= 0 && slots[static_cast<size_t>(st.in1)].has_value())
-                                               ? &(*slots[static_cast<size_t>(st.in1)])
-                                               : nullptr;
-                    const mx::array* idx = (st.in2 >= 0 && slots[static_cast<size_t>(st.in2)].has_value())
-                                               ? &(*slots[static_cast<size_t>(st.in2)])
-                                               : nullptr;
-                    slots[static_cast<size_t>(st.out)] = apply_adaln_modulate_mlx(*slots[static_cast<size_t>(st.in0)], mod, idx, st.dw, orig.attr.mod_scale_off, orig.attr.mod_shift_off);
+                case OpType::GATHER: {
+                    slots[static_cast<size_t>(st.out)] = apply_gather_mlx(*slots[static_cast<size_t>(st.in0)], *slots[static_cast<size_t>(st.in1)], orig);
                     break;
                 }
             }
@@ -24078,7 +24551,9 @@ private:
                     return false;
                 };
                 if (st.kind == StepKind::Op) {
-                    if (st.op != OpType::CONV3D && st.op != OpType::CONV2D && st.op != OpType::DEPTH_TO_SPACE_3D) {
+                    const OpNode& orig_g = compiled.ir.ops[st.orig_op_idx];
+                    if (st.op != OpType::CONV3D && st.op != OpType::CONV2D &&
+                        st.op != OpType::PAD && !(st.op == OpType::REPEAT && orig_g.attr.nd_rank > 0)) {
                         if (!propagate_grid(st.in0, st.out)) (void)propagate_grid(st.in1, st.out);
                         if (st.out2 >= 0 && !propagate_grid(st.in0, st.out2)) (void)propagate_grid(st.in1, st.out2);
                         if (st.out3 >= 0 && !propagate_grid(st.in0, st.out3)) (void)propagate_grid(st.in1, st.out3);
@@ -24105,6 +24580,11 @@ private:
                 } else if (st.kind == StepKind::FusedGateResidual) {
                     const auto& gr = fused_gate_residuals_[st.fused_idx];
                     if (!propagate_grid(gr.res_slot, gr.out_slot)) (void)propagate_grid(gr.x_slot, gr.out_slot);
+                } else if (st.kind == StepKind::FusedComplexRotate) {
+                    const auto& cr = fused_complex_rotates_[st.fused_idx];
+                    (void)propagate_grid(cr.x0_slot, cr.out_slot);
+                } else if (st.kind == StepKind::FusedPadConv3D) {
+                    // Grid3D already updated by apply_pad_conv3d_fused_mlx
                 } else if (st.kind == StepKind::FusedRepeatBroadcastMul) {
                     const auto& rm = fused_repeat_muls_[st.fused_idx];
                     (void)propagate_grid(rm.full_slot, rm.out_slot);
@@ -24639,7 +25119,8 @@ private:
             const size_t lm_idx = static_cast<size_t>(lm_head_step_idx_);
             const CompiledStep& lm_st = plan_[lm_idx];
             if (lm_st.kind == StepKind::Op && lm_st.gw != nullptr &&
-                (lm_idx + 1 == plan_.size() || (lm_head_has_softcap_ && lm_idx + 2 == plan_.size()))) {
+                (lm_idx + 1 == plan_.size() ||
+                 (lm_head_has_softcap_ && (lm_idx + 2 == plan_.size() || lm_idx + 4 == plan_.size())))) {
                 int n_tokens = token_ids.shape(0);
                 std::vector<std::optional<mx::array>> slots(num_slots_);
                 slots[static_cast<size_t>(tokens_slot_id_)] = token_ids;
@@ -25379,16 +25860,16 @@ private:
                 continue;
             }
 
-            // 9. Optional final LOGIT_SOFTCAP
-            if (st.kind == StepKind::Op && st.op == OpType::LOGIT_SOFTCAP &&
-                sidx + 1 == plan_.size() && lm_head_has_softcap_) {
-                const OpShapeInfo& sh = compiled.op_shapes[st.orig_op_idx];
+            // 9. Optional final structurally fused logit softcap: SCALE(1/cap) -> TANH -> SCALE(cap)
+            if (lm_head_has_softcap_ &&
+                ((st.kind == StepKind::FusedElemChain && sidx + 1 == plan_.size()) ||
+                 (st.kind == StepKind::Op && st.op == OpType::SCALE && sidx + 3 == plan_.size()))) {
                 FdCompiledOp fop;
                 fop.kind    = FdOpKind::LogitSoftcap;
                 fop.N       = static_cast<uint32_t>(std::max(1, max_lm_n));
-                fop.softcap = (sh.softcap > 0.0f) ? sh.softcap : 30.0f;
+                fop.softcap = (lm_head_softcap_val_ > 0.0f) ? lm_head_softcap_val_ : 30.0f;
                 state->ops.push_back(fop);
-                ++sidx;
+                sidx = plan_.size();
                 continue;
             }
 
@@ -25912,6 +26393,8 @@ private:
         router_topk_plans_.clear();
         fused_norm_adalns_.clear();
         fused_gate_residuals_.clear();
+        fused_complex_rotates_.clear();
+        fused_pad_conv3ds_.clear();
         fused_repeat_muls_.clear();
         chunked_ffns_.clear();
         hc_plans_.clear();
@@ -25933,6 +26416,7 @@ private:
         embed_step_idx_      = -1;
         lm_head_step_idx_    = -1;
         lm_head_has_softcap_ = false;
+        lm_head_softcap_val_ = 30.0f;
         final_hc_step_idx_   = -1;
         final_hyper_slot_id_ = -1;
         can_pipe_l0_         = false;
@@ -26032,6 +26516,8 @@ private:
     std::vector<FusedRouterTopKPlan>                   router_topk_plans_;
     std::vector<FusedNormAdaLNPlan>                    fused_norm_adalns_;
     std::vector<FusedGateResidualPlan>                 fused_gate_residuals_;
+    std::vector<FusedComplexRotatePlan>                fused_complex_rotates_;
+    std::vector<FusedPadConv3DPlan>                    fused_pad_conv3ds_;
     std::vector<FusedRepeatMulPlan>                    fused_repeat_muls_;
     std::vector<ChunkedFfnPlan>                        chunked_ffns_;
     std::vector<HcPreMixPlan>                          hc_plans_;
@@ -26065,6 +26551,7 @@ private:
     int                                                embed_step_idx_      = -1;
     int                                                lm_head_step_idx_    = -1;
     bool                                               lm_head_has_softcap_ = false;
+    float                                              lm_head_softcap_val_ = 30.0f;
     int                                                final_hc_step_idx_   = -1;
     int                                                final_hyper_slot_id_ = -1;
     bool                                               can_pipe_l0_         = false;
@@ -26107,6 +26594,8 @@ private:
     CompiledFn compiled_mul_sigmoid_;
     CompiledFn compiled_gelu_tanh_;
     CompiledFn compiled_split_rope_;
+    CompiledFn compiled_adaln_affine_;
+    CompiledFn compiled_gate_add_;
 
     mx::array                       eps_arr_       = mx::array({1e-6f}, {1}, mx::float32);
     mx::array                       rope_inv_freq_ = mx::array({1.0f}, {1}, mx::float32);

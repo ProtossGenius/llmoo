@@ -610,14 +610,12 @@ inline nlohmann::json to_json_op_attr(const OpAttr& a) {
         {"pad_h", a.pad_h},
         {"pad_w", a.pad_w},
         {"pad_mode", a.pad_mode},
-        {"up_t", a.up_t},
-        {"up_h", a.up_h},
-        {"up_w", a.up_w},
-        {"drop_t", a.drop_t},
-        {"mod_scale_off", a.mod_scale_off},
-        {"mod_shift_off", a.mod_shift_off},
         {"gelu_tanh", a.gelu_tanh},
         {"cast_dtype", a.cast_dtype},
+        {"nd_rank", a.nd_rank},
+        {"nd_dims", std::vector<int32_t>(a.nd_dims, a.nd_dims + 8)},
+        {"pad_rank", a.pad_rank},
+        {"pad_pairs", std::vector<int32_t>(a.pad_pairs, a.pad_pairs + 8)},
     };
 }
 
@@ -686,14 +684,18 @@ inline OpAttr from_json_op_attr(const nlohmann::json& j) {
     a.pad_h             = j.value("pad_h", 0);
     a.pad_w             = j.value("pad_w", 0);
     a.pad_mode          = j.value("pad_mode", 0);
-    a.up_t              = j.value("up_t", 1);
-    a.up_h              = j.value("up_h", 1);
-    a.up_w              = j.value("up_w", 1);
-    a.drop_t            = j.value("drop_t", 0);
-    a.mod_scale_off     = j.value("mod_scale_off", -1);
-    a.mod_shift_off     = j.value("mod_shift_off", -1);
     a.gelu_tanh         = j.value("gelu_tanh", false);
     a.cast_dtype        = j.value("cast_dtype", -1);
+    a.nd_rank           = j.value("nd_rank", 0);
+    if (j.contains("nd_dims") && j["nd_dims"].is_array()) {
+        const auto& arr = j["nd_dims"];
+        for (size_t i = 0; i < 8u && i < arr.size(); ++i) a.nd_dims[i] = arr[i].get<int32_t>();
+    }
+    a.pad_rank          = j.value("pad_rank", 0);
+    if (j.contains("pad_pairs") && j["pad_pairs"].is_array()) {
+        const auto& arr = j["pad_pairs"];
+        for (size_t i = 0; i < 8u && i < arr.size(); ++i) a.pad_pairs[i] = arr[i].get<int32_t>();
+    }
     return a;
 }
 
@@ -854,8 +856,6 @@ inline nlohmann::json to_json_compiled_ir(const CompiledIR& c) {
             {"cache_refs", n.cache_refs},
             {"extra_outs", n.extra_outs},
             {"attr", to_json_op_attr(n.attr)},
-            {"aux_weight", n.aux_weight},
-            {"aux_weight2", n.aux_weight2},
         });
     }
 
@@ -995,8 +995,6 @@ inline CompiledIR from_json_compiled_ir(const nlohmann::json& j) {
                 n.cache_refs = nj.value("cache_refs", std::vector<std::string>{});
                 n.extra_outs = nj.value("extra_outs", std::vector<std::string>{});
                 if (nj.find("attr") != nj.end()) n.attr = from_json_op_attr(nj["attr"]);
-                n.aux_weight  = nj.value("aux_weight", std::string{});
-                n.aux_weight2 = nj.value("aux_weight2", std::string{});
                 c.ir.ops.push_back(std::move(n));
             }
         }
@@ -1301,8 +1299,6 @@ inline uint64_t hash_compiled_ir(const CompiledIR& c) noexcept {
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.moe_capacity_drop ? 1 : 0));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.moe_grouped_gemm ? 1 : 0));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.moe_fuse_gate_up ? 1 : 0));
-        fnv1a_mix_str(h, op.aux_weight);
-        fnv1a_mix_str(h, op.aux_weight2);
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.kernel_t));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.stride_t));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.stride_h));
@@ -1311,14 +1307,16 @@ inline uint64_t hash_compiled_ir(const CompiledIR& c) noexcept {
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.pad_h));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.pad_w));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.pad_mode));
-        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.up_t));
-        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.up_h));
-        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.up_w));
-        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.drop_t));
-        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.mod_scale_off));
-        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.mod_shift_off));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.gelu_tanh ? 1 : 0));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.cast_dtype + 2));
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.nd_rank));
+        for (int ni = 0; ni < std::min(8, std::max(0, op.attr.nd_rank)); ++ni) {
+            fnv1a_mix_u64(h, static_cast<uint64_t>(static_cast<uint32_t>(op.attr.nd_dims[ni])));
+        }
+        fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.pad_rank));
+        for (int pi = 0; pi < std::min(8, std::max(0, op.attr.pad_rank * 2)); ++pi) {
+            fnv1a_mix_u64(h, static_cast<uint64_t>(static_cast<uint32_t>(op.attr.pad_pairs[pi])));
+        }
     }
     for (const auto& sh : c.op_shapes) {
         fnv1a_mix_u64(h, static_cast<uint64_t>(sh.in0_dim));

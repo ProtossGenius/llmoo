@@ -2,6 +2,8 @@
 
 @arch("ltx2_5_connector", "ltx2_5_video_connector", "ltx2_5_audio_connector")
 
+import "blocks/apply_rope.oom" as rope_apply;
+
 fn arch(cfg: Config) -> Arch {
     let is_audio = cfg.bool("is_audio", false);
     let n_layer  = cfg.int("n_layer", 8);
@@ -63,9 +65,9 @@ fn forward(
             let b = a.a_blocks[l];
             let h = x >> rmsnorm(eps=1e-6);
             let q = h >> linear(b.q_w, b.q_b) >> rmsnorm(b.q_norm, eps=1e-6)
-                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
+                      >> rope_apply(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
             let k = h >> linear(b.k_w, b.k_b) >> rmsnorm(b.k_norm, eps=1e-6)
-                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
+                      >> rope_apply(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
             let v = h >> linear(b.v_w, b.v_b);
             let attn = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim);
             let gated = exists(b.gate_w)
@@ -81,9 +83,9 @@ fn forward(
             let b = a.v_blocks[l];
             let h = x >> rmsnorm(eps=1e-6);
             let q = h >> linear(b.q_w, b.q_b) >> rmsnorm(b.q_norm, eps=1e-6)
-                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
+                      >> rope_apply(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
             let k = h >> linear(b.k_w, b.k_b) >> rmsnorm(b.k_norm, eps=1e-6)
-                      >> apply_rope(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
+                      >> rope_apply(rope_cos, rope_sin, head_dim=a.head_dim, n_head=a.n_head);
             let v = h >> linear(b.v_w, b.v_b);
             let attn = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim);
             let gated = exists(b.gate_w)

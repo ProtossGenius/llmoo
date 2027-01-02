@@ -297,6 +297,7 @@ if(LLMOO_BUILD_TESTS)
     llmoo_add_gtest(test_ir_custom_blocks tests/test_ir_custom_blocks.cpp llmoo::llmoo)
     target_compile_definitions(test_ir_custom_blocks PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     llmoo_add_gtest(test_oom_dsl     tests/test_oom_dsl.cpp     llmoo::llmoo)
+    target_compile_definitions(test_oom_dsl PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     llmoo_add_gtest(test_oom_train_and_diags tests/test_oom_train_and_diags.cpp llmoo::llmoo)
     llmoo_add_gtest(test_oom_lsp     tests/test_oom_lsp.cpp     nlohmann_json::nlohmann_json)
     target_compile_definitions(test_oom_lsp PRIVATE OOM_LSP_BIN_PATH="$<TARGET_FILE:oom-lsp>")
@@ -343,6 +344,10 @@ if(LLMOO_BUILD_TESTS)
             LLMOO_CODEC_CUSTOM_TEST_PATH="$<TARGET_FILE:llmoo_codec_custom_test>"
         )
         add_dependencies(test_oom_executable_pipeline llmoo_codec_custom_test)
+        llmoo_add_gtest(test_oom_op_composition_calibration tests/test_oom_op_composition_calibration.cpp llmoo::llmoo)
+        target_compile_definitions(test_oom_op_composition_calibration PRIVATE
+            LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
         llmoo_add_gtest(test_cpu_thread_pool tests/test_cpu_thread_pool.cpp llmoo::llmoo)
         llmoo_add_gtest(test_aot_dp_and_heterogeneous tests/test_aot_dp_and_heterogeneous.cpp llmoo::llmoo)
         target_compile_definitions(test_aot_dp_and_heterogeneous PRIVATE

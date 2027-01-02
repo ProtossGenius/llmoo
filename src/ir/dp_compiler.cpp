@@ -124,18 +124,6 @@ void collect_op_weights(const OpNode&               node,
             out_weights.push_back(b);
         }
     }
-    if (!node.aux_weight.empty()) {
-        const std::string a1 = canonical_weight_name(node.aux_weight, shapes);
-        if (!a1.empty() && (shapes.empty() || shapes.count(a1))) {
-            out_weights.push_back(a1);
-        }
-    }
-    if (!node.aux_weight2.empty()) {
-        const std::string a2 = canonical_weight_name(node.aux_weight2, shapes);
-        if (!a2.empty() && (shapes.empty() || shapes.count(a2))) {
-            out_weights.push_back(a2);
-        }
-    }
 }
 
 void collect_op_caches(const OpNode& node, std::vector<std::string>& out_caches) {
@@ -689,7 +677,6 @@ CompiledPhasePlan solve_phase_hyperedge_dp(bool                       is_prefill
     auto is_router_score_op = [&](const OpNode& op) -> bool {
         if (is_elem_chain_op(op)) return true;
         if (op.op == OpType::SOFTMAX && (op.attr.axis == -1 || op.attr.axis == 1) && !op.in0.empty()) return true;
-        if (op.op == OpType::LOGIT_SOFTCAP && !op.in0.empty()) return true;
         return false;
     };
 
@@ -1678,9 +1665,11 @@ std::vector<BottleneckDiagnostic> analyze_roofline_bottlenecks(
 
         for (size_t i = 0; i < dec_ops.size(); ++i) {
             const auto& op = dec_ops[i];
-            if (op.op == OpType::LOGIT_SOFTCAP) {
+            if (i + 2 < dec_ops.size() &&
+                op.op == OpType::SCALE && dec_ops[i + 1].op == OpType::TANH && dec_ops[i + 2].op == OpType::SCALE &&
+                dec_ops[i + 2].out == "logits") {
                 has_logit_softcap = true;
-                n_vocab = std::max(n_vocab, dec_shapes[i].out_dim);
+                n_vocab = std::max(n_vocab, dec_shapes[i + 2].out_dim);
             } else if (op.op == OpType::LINEAR && (op.out == "logits" || op.weight == "output.weight")) {
                 n_vocab = std::max(n_vocab, dec_shapes[i].out_dim);
             } else if (op.op == OpType::RMS_NORM || op.op == OpType::LAYER_NORM) {

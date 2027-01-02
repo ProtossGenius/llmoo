@@ -1,0 +1,34 @@
+// Pure .oom 3D Depth-to-Space (PixelShuffle / Unpatchify).
+// Composed strictly from orthogonal primitives: N-D RESHAPE + N-D PERMUTE + SLICE.
+// Automatically reads & updates live 3D spatiotemporal Grid3D (T, H, W).
+//
+// Modes:
+//   - "crd" (default):  channel layout (C_out, up_t, up_h, up_w)
+//   - "ltx_unpatchify": channel layout (C_out, up_t, up_w, up_h)
+//   - "spatial_first":  channel layout (up_t, up_h, up_w, C_out)
+
+fn arch(cfg: Config) -> Arch {
+    let c_out  = cfg.int("c_out", 128);
+    let up_t   = cfg.int("up_t", 1);
+    let up_h   = cfg.int("up_h", 2);
+    let up_w   = cfg.int("up_w", 2);
+    let drop_t = cfg.int("drop_t", 0);
+    let mode   = cfg.str("mode", "crd");
+}
+
+fn forward(a: Arch, x: f32[.., _]) -> f32[.., a.c_out] {
+    let mut y8: f32[..] = x;
+    if a.mode == "ltx_unpatchify" {
+        y8 = x >> reshape([grid_b(), grid_t(), grid_h(), grid_w(), a.c_out, a.up_t, a.up_w, a.up_h])
+               >> permute([0, 1, 5, 2, 7, 3, 6, 4]);
+    } else if a.mode == "spatial_first" {
+        y8 = x >> reshape([grid_b(), grid_t(), grid_h(), grid_w(), a.up_t, a.up_h, a.up_w, a.c_out])
+               >> permute([0, 1, 4, 2, 5, 3, 6, 7]);
+    } else {
+        y8 = x >> reshape([grid_b(), grid_t(), grid_h(), grid_w(), a.c_out, a.up_t, a.up_h, a.up_w])
+               >> permute([0, 1, 5, 2, 6, 3, 7, 4]);
+    }
+    let y5  = y8 >> reshape([grid_b(), grid_t(a.up_t), grid_h(a.up_h), grid_w(a.up_w), a.c_out]);
+    let y5c = (a.drop_t > 0) ? (y5 >> slice(a.drop_t, 0, axis=1)) : y5;
+    return y5c >> reshape([-1, a.c_out]);
+}

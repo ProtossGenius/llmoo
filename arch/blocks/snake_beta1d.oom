@@ -1,0 +1,45 @@
+// Pure .oom Anti-Aliased BigVGAN SnakeBeta 1D Activation.
+// Composed strictly from orthogonal primitives: PAD + CONV_TRANSPOSE_1D + SLICE + pointwise math + CONV1D.
+// Supports both anti-aliased mode (with 12-tap Kaiser upsample/downsample filters) and plain SnakeBeta.
+//
+// Usage:
+//   import "blocks/snake_beta1d.oom" as snake_beta1d;
+//   // Inside `fn arch` or `layer`: block act0: snake_beta1d("activations.0.");
+//   // Inside `fn forward`:         let y = x >> b.act0(channels=512);
+
+fn arch(cfg: Config) -> Arch {
+    let channels   = cfg.int("channels", 512);
+    let filt_len   = cfg.int("filt_len", 12);
+    let anti_alias = cfg.bool("anti_alias", true);
+
+    weight alpha("act.alpha"):                     f32[_];
+    weight beta("act.beta"):                       f32[_];
+    weight up_filt("upsample.filter"):             f32[filt_len, 1, 1] optional;
+    weight down_filt("downsample.lowpass.filter"): f32[filt_len, 1, 1] optional;
+}
+
+fn forward(a: Arch, x: f32[.., _]) -> f32[.., _] {
+    let x32    = x >> cast("f32");
+    let has_aa = a.anti_alias && exists(a.up_filt) && exists(a.down_filt);
+    let pad_u  = a.filt_len / 2 - 1;
+    let trim   = a.filt_len + a.filt_len / 4;
+
+    let u = has_aa
+        ? (x32 >> pad(pad_u, pad_u, mode="replicate")
+               >> conv_transpose1d(a.up_filt, stride=2, groups=a.channels)
+               >> scale(2.0)
+               >> slice(trim, -trim, axis=-2))
+        : x32;
+
+    let a_exp = weight_tensor(a.alpha) >> reshape([1, a.channels]) >> exp();
+    let b_den = (weight_tensor(a.beta) >> reshape([1, a.channels]) >> exp()) + 1e-9;
+    let s     = (u * a_exp) >> sin();
+    let act   = u + (s * s) / b_den;
+
+    let pd_l = a.filt_len / 2 - 1;
+    let pd_r = a.filt_len / 2;
+    return has_aa
+        ? (act >> pad(pd_l, pd_r, mode="replicate")
+               >> conv1d(a.down_filt, stride=2, groups=a.channels))
+        : act;
+}

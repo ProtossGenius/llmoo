@@ -417,8 +417,8 @@ TEST(IrPassTest, VisionAndGemma4IrAndGeGluFusion) {
     caps.allow_op(llmoo::OpType::GQA_ATTENTION);
     caps.allow_op(llmoo::OpType::BIDIR_ATTENTION);
     caps.allow_op(llmoo::OpType::SLICE_QKV);
-    caps.allow_op(llmoo::OpType::SPATIAL_MERGE);
-    caps.allow_op(llmoo::OpType::LOGIT_SOFTCAP);
+    caps.allow_op(llmoo::OpType::REPEAT);
+    caps.allow_op(llmoo::OpType::TANH);
     caps.allow_op(llmoo::OpType::SWIGLU);
     caps.allow_op(llmoo::OpType::GEGLU);
     caps.allow_op(llmoo::OpType::GELU);
@@ -477,8 +477,8 @@ TEST(IrPassTest, VisionAndGemma4IrAndGeGluFusion) {
         if (st.kind == llmoo::FusedStepKind::FusedGateUpGeGLU) ++n_geglu;
     }
     for (const auto& op : g4_compiled.ir.ops) {
-        if (op.op == llmoo::OpType::CACHE_RING)    ++n_ring;
-        if (op.op == llmoo::OpType::LOGIT_SOFTCAP) ++n_softcap;
+        if (op.op == llmoo::OpType::CACHE_RING) ++n_ring;
+        if (op.op == llmoo::OpType::TANH)       ++n_softcap;
     }
     EXPECT_EQ(n_geglu, g_n_layer);
     EXPECT_GT(n_ring, 0);
@@ -539,7 +539,7 @@ TEST(IrPassTest, IrV2SsaLivenessAndValidation) {
         llmoo::Slot y = x >> llmoo::rmsnorm("norm.weight") >> llmoo::linear("proj.weight");
         x = x >> llmoo::ew_add(y);
     }
-    x >> llmoo::linear("head.weight") >> llmoo::logit_softcap(30.0f) >> g.logits;
+    x >> llmoo::linear("head.weight") >> llmoo::scale(1.0f / 30.0f) >> llmoo::tanh() >> llmoo::scale(30.0f) >> g.logits;
 
     llmoo::TensorShapeMap shapes;
     shapes["tok.weight"]  = {{64, 128}};

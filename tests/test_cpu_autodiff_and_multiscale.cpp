@@ -715,7 +715,7 @@ fn forward(a: Arch, x: f32[L, a.d]) -> f32[L, 4] {
     let att = qr >> bidir_attention(kr, v, n_head=1, head_dim=a.d);
     let g = att >> linear(a.wg);
     let u = att >> linear(a.wu);
-    let h = (u >> geglu(g) >> logit_softcap(10.0)) + ((att >> add_scalar(1.35)) >> abs());
+    let h = (u >> geglu(g) >> scale(0.1) >> tanh() >> scale(10.0)) + ((att >> add_scalar(1.35)) >> abs());
     return h >> linear(a.wo);
 }
 )oom";
@@ -1015,7 +1015,7 @@ fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] {
 TEST(CpuAutodiffAndMultiscaleTest, Test4StaticE061AndNoCustomMoeBlock) {
     using namespace llmoo::oom;
 
-    // 4a. Verify `arch/blocks/custom_moe.oom` does NOT exist, and exactly 8 differentiable blocks exist
+    // 4a. Verify `arch/blocks/custom_moe.oom` does NOT exist, and all 12 reusable blocks exist
     const fs::path blocks_dir = fs::path(source_root()) / "arch" / "blocks";
     EXPECT_FALSE(fs::exists(blocks_dir / "custom_moe.oom"))
         << "Non-differentiable arch/blocks/custom_moe.oom must be removed!";
@@ -1024,7 +1024,7 @@ TEST(CpuAutodiffAndMultiscaleTest, Test4StaticE061AndNoCustomMoeBlock) {
     for (const auto& ent : fs::directory_iterator(blocks_dir)) {
         if (ent.is_regular_file() && ent.path().extension() == ".oom") ++block_count;
     }
-    EXPECT_EQ(block_count, 8);
+    EXPECT_EQ(block_count, 12);
 
     auto has_e061 = [](const std::string& src, const std::string& base_dir = "") -> int {
         OomModule mod;
