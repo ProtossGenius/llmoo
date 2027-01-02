@@ -152,6 +152,7 @@ add_library(llmoo STATIC
     src/model/tokenizer.cpp
     src/model/model.cpp
     src/model/compiled_runner.cpp
+    src/model/oom_pipeline_runner.cpp
     src/model/video_pipeline.cpp
     src/model/ltx25_pipeline.cpp
     src/model/minimax_h3_pipeline.cpp
@@ -169,7 +170,7 @@ add_library(llmoo STATIC
     "${LLMOO_EMBEDDED_OOM_CPP}"
     ${LLMOO_CORE_BACKEND_SOURCES}
 )
-set_source_files_properties(src/opt/stress_workload.cpp PROPERTIES
+set_source_files_properties(src/opt/stress_workload.cpp src/media/codec_registry.cpp PROPERTIES
     COMPILE_DEFINITIONS "LLMOO_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC AND NOT EMSCRIPTEN)
@@ -336,6 +337,12 @@ if(LLMOO_BUILD_TESTS)
             LLMOO_CODEC_CUSTOM_TEST_PATH="$<TARGET_FILE:llmoo_codec_custom_test>"
         )
         add_dependencies(test_codec_plugins llmoo_codec_custom_test)
+        llmoo_add_gtest(test_oom_executable_pipeline tests/test_oom_executable_pipeline.cpp llmoo::llmoo)
+        target_compile_definitions(test_oom_executable_pipeline PRIVATE
+            LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+            LLMOO_CODEC_CUSTOM_TEST_PATH="$<TARGET_FILE:llmoo_codec_custom_test>"
+        )
+        add_dependencies(test_oom_executable_pipeline llmoo_codec_custom_test)
         llmoo_add_gtest(test_cpu_thread_pool tests/test_cpu_thread_pool.cpp llmoo::llmoo)
         llmoo_add_gtest(test_aot_dp_and_heterogeneous tests/test_aot_dp_and_heterogeneous.cpp llmoo::llmoo)
         target_compile_definitions(test_aot_dp_and_heterogeneous PRIVATE

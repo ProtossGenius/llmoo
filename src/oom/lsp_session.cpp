@@ -210,7 +210,7 @@ bool cursor_inside_init_call(const std::string& prefix) {
 }
 
 struct StringPathContext {
-    enum class Kind : uint8_t { None, UseModel, ImportOom };
+    enum class Kind : uint8_t { None, UseModel, ImportOom, ImportCpp };
     Kind        kind = Kind::None;
     size_t      quote_col = 0; // column of opening `"`
     std::string typed;         // text between opening `"` and cursor
@@ -249,6 +249,18 @@ StringPathContext detect_string_path_context(const std::string& prefix) {
                 ctx.typed     = prefix.substr(open_q + 1);
                 return ctx;
             }
+        }
+    }
+
+    // Check `importcpp`
+    if (before.size() >= 9 && before.compare(before.size() - 9, 9, "importcpp") == 0) {
+        if (before.size() == 9 ||
+            (!std::isalnum(static_cast<unsigned char>(before[before.size() - 10])) &&
+             before[before.size() - 10] != '_')) {
+            ctx.kind      = StringPathContext::Kind::ImportCpp;
+            ctx.quote_col = open_q;
+            ctx.typed     = prefix.substr(open_q + 1);
+            return ctx;
         }
     }
 
@@ -563,6 +575,9 @@ int symbol_kind_to_lsp(SymbolInfo::Kind k) {
         case K::Layer:    return 5;  // SymbolKind::Class
         case K::Block:    return 2;  // SymbolKind::Module
         case K::LoopVar:  return 13; // SymbolKind::Variable
+        case K::Weights:  return 23; // SymbolKind::Struct
+        case K::Module:   return 2;  // SymbolKind::Module
+        case K::CppCodec: return 12; // SymbolKind::Function
     }
     return 13;
 }
@@ -586,6 +601,9 @@ int completion_kind_for_symbol(const SymbolInfo& sym) {
         case K::Layer:    return 7;  // Class
         case K::Block:    return 9;  // Module
         case K::LoopVar:  return 6;  // Variable
+        case K::Weights:  return 22; // Struct
+        case K::Module:   return 9;  // Module
+        case K::CppCodec: return 3;  // Function
     }
     return 6;
 }
@@ -2145,8 +2163,36 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             prefix = ln.substr(0, std::min(static_cast<size_t>(std::max(0, col)), ln.size()));
         }
 
-        // 0a. Path completion inside `@use("...")` or `import "..."`
+        // 0a. Path completion inside `@use("...")`, `import "..."`, or `importcpp "..."`
         const StringPathContext path_ctx = detect_string_path_context(prefix);
+        if (path_ctx.kind == StringPathContext::Kind::ImportCpp) {
+            const int edit_start_col = static_cast<int>(path_ctx.quote_col + 1);
+            static const std::vector<std::pair<std::string, std::string>> kBuiltinCodecs = {
+                {"tokenizer",   "Built-in C++ Tokenizer (HF tokenizer.json / vocab+merges / GGUF / embedded U8)"},
+                {"video_muxer", "Built-in C++ Video/Audio MP4 Muxer (RGB F32 + optional PCM -> MP4 bytes)"},
+                {"image_codec", "Built-in C++ PNG Image Encoder/Decoder"},
+                {"audio_codec", "Built-in C++ WAV PCM16 & Log-Mel Audio Codec"},
+            };
+            for (const auto& [cid, desc] : kBuiltinCodecs) {
+                if (starts_with_icase(cid, path_ctx.typed)) {
+                    items.push_back({
+                        {"label",      cid},
+                        {"kind",       9}, // Module
+                        {"detail",     desc},
+                        {"insertText", cid},
+                        {"textEdit", {
+                            {"range", {
+                                {"start", {{"line", line}, {"character", edit_start_col}}},
+                                {"end",   {{"line", line}, {"character", col}}},
+                            }},
+                            {"newText", cid},
+                        }},
+                        {"labelDetails", {{"description", "C++ Codec"}}},
+                    });
+                }
+            }
+            return make_resp(items);
+        }
         if (path_ctx.kind != StringPathContext::Kind::None) {
             namespace fs = std::filesystem;
             const bool is_use = (path_ctx.kind == StringPathContext::Kind::UseModel);
@@ -2773,6 +2819,30 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                     {"insertTextFormat", 2},
                     {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Helper Fn"}}},
                     {"data",             {{"oomTypeLabel", "Helper Fn"}}},
+                });
+            }
+            for (const auto& op : doc.tc.pipeline_module_docs) {
+                items.push_back({
+                    {"label",            op.name},
+                    {"kind",             9},
+                    {"detail",           op.signature},
+                    {"documentation",    op.summary},
+                    {"insertText",       op.snippet},
+                    {"insertTextFormat", 2},
+                    {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Sub-OOM Module"}}},
+                    {"data",             {{"oomTypeLabel", "Sub-OOM Module"}}},
+                });
+            }
+            for (const auto& op : doc.tc.cpp_codec_docs) {
+                items.push_back({
+                    {"label",            op.name},
+                    {"kind",             3},
+                    {"detail",           op.signature},
+                    {"documentation",    op.summary},
+                    {"insertText",       op.snippet},
+                    {"insertTextFormat", 2},
+                    {"labelDetails",     {{"detail", " " + op.signature}, {"description", "C++ Codec"}}},
+                    {"data",             {{"oomTypeLabel", "C++ Codec"}}},
                 });
             }
             return make_resp(items);

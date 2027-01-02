@@ -9,6 +9,7 @@
 #include "llmoo/model/compiled_runner.hpp"
 #include "llmoo/model/ltx25_pipeline.hpp"
 #include "llmoo/model/minimax_h3_pipeline.hpp"
+#include "llmoo/model/oom_pipeline_runner.hpp"
 #include "llmoo/model/video_pipeline.hpp"
 #include "llmoo/opt/hot_optimizer.hpp"
 #include "llmoo/opt/mcp_opt_server.hpp"
@@ -1630,6 +1631,7 @@ int cmd_run(int argc, char* argv[], int start_idx) {
     std::string prompt_file;
     std::string system_prompt;
     std::string server_url;
+    std::string output_path;
     std::vector<std::string> slave_overrides;
     int         max_tokens     = 512;
     int         max_ctx        = 4096;
@@ -1672,6 +1674,8 @@ int cmd_run(int argc, char* argv[], int start_idx) {
                 prompt_flag = argv[++i];
             } else if ((std::strcmp(a, "-f") == 0 || std::strcmp(a, "--file") == 0) && i + 1 < argc) {
                 prompt_file = argv[++i];
+            } else if ((std::strcmp(a, "-o") == 0 || std::strcmp(a, "--output") == 0) && i + 1 < argc) {
+                output_path = expand_tilde(argv[++i]);
             } else if ((std::strcmp(a, "-n") == 0 || std::strcmp(a, "--max-tokens") == 0) && i + 1 < argc) {
                 max_tokens = std::max(1, std::atoi(argv[++i]));
             } else if ((std::strcmp(a, "-c") == 0 || std::strcmp(a, "--ctx") == 0) && i + 1 < argc) {
@@ -1935,13 +1939,63 @@ int cmd_run(int argc, char* argv[], int start_idx) {
     }
 
     if (!oom_path.empty()) {
-        if (apply_use && !apply_oom_use_on_disk(oom_path)) return 1;
-        if (model_path.empty()) {
-            const std::string oom_src = read_file_text(oom_path);
-            if (oom_src.empty()) {
-                std::fprintf(stderr, "[llmoo] Failed to read .oom script: %s\n", oom_path.c_str());
+        const std::string oom_src = read_file_text(oom_path);
+        if (oom_src.empty()) {
+            std::fprintf(stderr, "[llmoo] Failed to read .oom script: %s\n", oom_path.c_str());
+            return 1;
+        }
+        llmoo::oom::OomModule parsed_oom;
+        std::vector<llmoo::oom::Diagnostic> parse_diags;
+        if (llmoo::oom::parse_oom(oom_src, parsed_oom, parse_diags) && parsed_oom.is_executable()) {
+            llmoo::OomPipelineRunner runner;
+            std::string perr;
+            const std::string bundle_root = model_path.empty()
+                                                ? std::filesystem::path(oom_path).parent_path().string()
+                                                : model_path;
+            if (!runner.init_from_file(oom_path, bundle_root, preferred_backend, {}, &perr)) {
+                std::fprintf(stderr, "[llmoo] Executable pipeline init failed:\n%s\n", perr.c_str());
                 return 1;
             }
+            std::string prompt_text = prompt_flag;
+            if (prompt_text.empty() && !prompt_file.empty()) {
+                prompt_text = read_file_text(prompt_file);
+            }
+            if (prompt_text.empty() && prompt_pos_start < positionals.size()) {
+                for (size_t pi = prompt_pos_start; pi < positionals.size(); ++pi) {
+                    if (!prompt_text.empty()) prompt_text.push_back(' ');
+                    prompt_text += positionals[pi];
+                }
+            }
+            llmoo::PipelineRequest preq;
+            preq.params["prompt"]     = prompt_text;
+            preq.params["max_tokens"] = max_tokens;
+            preq.params["seed"]       = static_cast<int64_t>(seed);
+            if (!output_path.empty()) preq.params["out_path"] = output_path;
+
+            llmoo::PipelineResponse presp;
+            if (!runner.run(preq, presp, &perr)) {
+                std::fprintf(stderr, "[llmoo] Executable pipeline run failed: %s\n", perr.c_str());
+                return 1;
+            }
+            if (!output_path.empty()) {
+                const std::vector<uint8_t>* blob = nullptr;
+                if (!presp.video_mp4.empty())      blob = &presp.video_mp4;
+                else if (!presp.image_png.empty()) blob = &presp.image_png;
+                else if (!presp.audio_wav.empty()) blob = &presp.audio_wav;
+                if (blob) {
+                    std::ofstream ofs(output_path, std::ios::binary | std::ios::trunc);
+                    ofs.write(reinterpret_cast<const char*>(blob->data()),
+                              static_cast<std::streamsize>(blob->size()));
+                    std::fprintf(stderr, "[llmoo] Wrote %zu bytes to %s\n", blob->size(), output_path.c_str());
+                }
+            }
+            if (!presp.text.empty()) {
+                std::printf("%s\n", presp.text.c_str());
+            }
+            return 0;
+        }
+        if (apply_use && !apply_oom_use_on_disk(oom_path)) return 1;
+        if (model_path.empty()) {
             model_path = resolve_use_model_from_oom(oom_path, oom_src);
             if (model_path.empty()) {
                 std::fprintf(stderr,

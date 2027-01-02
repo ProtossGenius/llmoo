@@ -1888,6 +1888,10 @@ private:
                 }
                 return r;
             }
+            case Expr::Kind::DictLit: {
+                err = "Dict literals are only supported in executable pipeline .oom files";
+                return {};
+            }
             case Expr::Kind::Ident: {
                 if (auto* v = lookup_var(e->str_val)) return *v;
                 err = "Undefined variable '" + e->str_val + "'";
@@ -4573,6 +4577,15 @@ std::string canonical_ast_expr(const ExprPtr& e) {
                 s += canonical_ast_expr(e->elements[i]);
             }
             s += ")";
+            return s;
+        }
+        case Expr::Kind::DictLit: {
+            std::string s = "{";
+            for (size_t i = 0; i < e->dict_entries.size(); ++i) {
+                if (i > 0) s += ",";
+                s += "\"" + e->dict_entries[i].first + "\":" + canonical_ast_expr(e->dict_entries[i].second);
+            }
+            s += "}";
             return s;
         }
     }

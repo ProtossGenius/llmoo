@@ -54,6 +54,7 @@ struct Expr {
         Pipe,       // lhs >> rhs_call
         ListLit,    // [a, b, ...]
         TupleLit,   // (a, b, ...)
+        DictLit,    // { "k": v, ... }
     };
 
     Kind                    kind = Kind::IntLit;
@@ -68,6 +69,8 @@ struct Expr {
     ExprPtr                 cond;
     std::vector<NamedArg>   args;
     std::vector<ExprPtr>    elements;
+    std::vector<std::pair<std::string, ExprPtr>> dict_entries;
+    std::vector<SourceSpan>                      dict_key_spans;
 };
 
 struct WeightDecl {
@@ -137,6 +140,7 @@ struct Stmt {
         TupleLet,    // let (a, b, ...) = expr;
         Assign,      // name = expr;
         For,         // for var in start..end { body }
+        While,       // while cond { body }
         If,          // if cond { then } else { else }
         Return,      // return expr;
         ExprStmt,    // expr; (e.g. side-effect op)
@@ -295,6 +299,70 @@ struct ImportDecl {
     SourceSpan                  span;
 };
 
+struct ImportCppDecl {
+    std::string spec;
+    SourceSpan  spec_span;
+    std::string alias;
+    SourceSpan  alias_span;
+    bool        has_explicit_alias = false;
+    SourceSpan  span;
+};
+
+struct ServiceDirective {
+    bool                  present = false;
+    std::string           kind;     // e.g. "video" | "llm" | "image" | "tts" | "asr" | "embedding"
+    SourceSpan            kind_span;
+    std::string           endpoint; // e.g. "/v1/videos/generations"
+    std::vector<NamedArg> args;
+    SourceSpan            span;
+};
+
+struct BundleDirective {
+    bool                     present = false;
+    std::vector<std::string> match_globs;
+    std::vector<SourceSpan>  match_spans;
+    SourceSpan               span;
+};
+
+struct WeightsBindDecl {
+    std::string           name;
+    SourceSpan            name_span;
+    ExprPtr               path_expr;
+    std::vector<NamedArg> args; // optional, residency, lora, lora_strength, cfg_key, tokenizer
+    SourceSpan            span;
+};
+
+struct ModuleInstDecl {
+    std::string           name;
+    SourceSpan            name_span;
+    std::string           import_alias;
+    SourceSpan            alias_span;
+    std::vector<NamedArg> args; // weights=<handle>, config key=value overrides
+    SourceSpan            span;
+};
+
+struct MainParam {
+    std::string                   name;
+    SourceSpan                    name_span;
+    std::string                   type_name; // "Request" | "State" | "Config" | "int" | "float" | "bool" | "string" | "bytes" | "dict" | "tensor"
+    SourceSpan                    type_span;
+    std::optional<TensorTypeNode> tensor_type;
+    ExprPtr                       default_expr;
+    SourceSpan                    span;
+};
+
+struct MainFn {
+    bool                          present = false;
+    SourceSpan                    name_span;
+    SourceSpan                    span;
+    std::vector<MainParam>        params;
+    bool                          has_return_type = false;
+    std::string                   return_type_name;
+    SourceSpan                    return_type_span;
+    std::optional<TensorTypeNode> return_tensor_type;
+    std::vector<StmtPtr>          body;
+};
+
 struct ConfigDirective {
     std::string              key;
     SourceSpan               key_span;
@@ -306,6 +374,10 @@ struct ConfigDirective {
 struct OomModule {
     std::vector<std::string>     arch_names;
     SourceSpan                   arch_attr_span;
+    std::vector<std::string>     pipeline_names;
+    SourceSpan                   pipeline_attr_span;
+    ServiceDirective             service_decl;
+    BundleDirective              bundle_decl;
     std::vector<ConfigDirective> config_directives;
     std::vector<std::string>     llm_end_flags;
     std::string                  encoder_plugin;
@@ -319,11 +391,29 @@ struct OomModule {
     SourceSpan                   use_attr_span;
     SourceSpan                   use_path_span;
     std::vector<ImportDecl>      imports;
+    std::vector<ImportCppDecl>   cpp_imports;
+    std::vector<WeightsBindDecl> weights_decls;
+    std::vector<ModuleInstDecl>  module_decls;
     ArchFn                       arch_fn;
     ForwardFn                    forward_fn;
     TrainFn                      train_fn;
+    MainFn                       main_fn;
     std::vector<HelperFn>        helper_fns;
     std::vector<OptimizeFn>      optimize_fns;
+
+    bool is_executable() const noexcept {
+        return main_fn.present || !pipeline_names.empty() ||
+               service_decl.present || bundle_decl.present;
+    }
+
+    bool has_pipeline_decls() const noexcept {
+        return is_executable() || !cpp_imports.empty() ||
+               !weights_decls.empty() || !module_decls.empty();
+    }
+
+    bool has_graph_decls() const noexcept {
+        return arch_fn.present || forward_fn.present || train_fn.present;
+    }
 };
 
 // Returns the directories from $LLMOO_ARCH (colon-separated on POSIX)

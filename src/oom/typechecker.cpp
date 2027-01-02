@@ -61,6 +61,14 @@ std::string OomType::to_string() const {
         case Kind::MoeSchedule:     return "MoeSchedule";
         case Kind::ServingSchedule: return "ServingSchedule";
         case Kind::ComputeSchedule: return "ComputeSchedule";
+        case Kind::Request:         return "Request";
+        case Kind::State:           return "State";
+        case Kind::Response:        return "Response";
+        case Kind::Bytes:           return "bytes";
+        case Kind::Dict:            return "dict";
+        case Kind::WeightsHandle:   return ref_name.empty() ? "Weights" : ("Weights<" + ref_name + ">");
+        case Kind::ModuleHandle:    return ref_name.empty() ? "Module" : ("Module<" + ref_name + ">");
+        case Kind::CppCodecHandle:  return ref_name.empty() ? "CppCodec" : ("CppCodec<" + ref_name + ">");
     }
     return "unknown";
 }
@@ -106,6 +114,14 @@ std::string OomType::human_type_label() const {
         case Kind::MoeSchedule:     return "MoeSchedule";
         case Kind::ServingSchedule: return "ServingSchedule";
         case Kind::ComputeSchedule: return "ComputeSchedule";
+        case Kind::Request:         return "Request";
+        case Kind::State:           return "State";
+        case Kind::Response:        return "Response";
+        case Kind::Bytes:           return "Bytes";
+        case Kind::Dict:            return "Dict";
+        case Kind::WeightsHandle:   return "Weights";
+        case Kind::ModuleHandle:    return "Sub-OOM Module";
+        case Kind::CppCodecHandle:  return "C++ Codec";
     }
     return "unknown";
 }
@@ -1002,6 +1018,75 @@ public:
           inherited_scalars_(std::move(inherited_scalars)) {}
 
     TypeCheckResult run() {
+        // Strict separation between Normal .oom (computation graph) and Executable .oom (pipeline orchestrator):
+        // - Normal .oom forbids `importcpp`, `weights`, `module`, `@pipeline`, `@service`, `@bundle`, `fn main` (E063).
+        // - Executable .oom forbids `fn arch`, `fn forward`, `fn train`, raw `weight`/`cache`/`layer`/`block` (E064).
+        const bool is_exec = mod_.is_executable();
+        const bool has_pipe_decls = mod_.has_pipeline_decls();
+        const bool has_graph = mod_.has_graph_decls();
+
+        if (has_graph && !mod_.cpp_imports.empty()) {
+            for (const auto& ci : mod_.cpp_imports) {
+                error(ci.span,
+                      "'importcpp' is only allowed in an executable pipeline .oom (with 'fn main'), not in a computation-graph .oom",
+                      "E063",
+                      "importcpp forbidden in normal .oom",
+                      "move `importcpp \"" + ci.spec + "\";` into an executable .oom file that imports this .oom and orchestrates dataflow in `fn main`");
+            }
+        }
+        if (has_graph && !is_exec && (!mod_.weights_decls.empty() || !mod_.module_decls.empty())) {
+            for (const auto& wd : mod_.weights_decls) {
+                error(wd.span,
+                      "'weights' binding is only allowed in an executable pipeline .oom (with 'fn main'), not in a computation-graph .oom",
+                      "E063",
+                      "weights binding forbidden in normal .oom",
+                      "move checkpoint bindings into an executable pipeline .oom");
+            }
+            for (const auto& md : mod_.module_decls) {
+                error(md.span,
+                      "'module' instantiation is only allowed in an executable pipeline .oom (with 'fn main'), not in a computation-graph .oom",
+                      "E063",
+                      "module instantiation forbidden in normal .oom",
+                      "move `module` bindings into an executable pipeline .oom");
+            }
+        }
+        if (is_exec && has_graph) {
+            if (mod_.arch_fn.present) {
+                error(mod_.arch_fn.name_span,
+                      "Executable .oom must only import sub-.oom modules and C++ codecs and orchestrate dataflow in 'fn main'; 'fn arch' is not allowed here",
+                      "E064",
+                      "fn arch forbidden in executable .oom",
+                      "move `fn arch` and `fn forward` into a separate normal .oom file and import it with `import \"...\"`");
+            }
+            if (mod_.forward_fn.present) {
+                error(mod_.forward_fn.name_span,
+                      "Executable .oom must only import sub-.oom modules and C++ codecs and orchestrate dataflow in 'fn main'; 'fn forward' is not allowed here",
+                      "E064",
+                      "fn forward forbidden in executable .oom",
+                      "move `fn forward` into a separate normal .oom file and invoke it via `module` inside `fn main`");
+            }
+            if (mod_.train_fn.present) {
+                error(mod_.train_fn.name_span,
+                      "Executable .oom must only orchestrate inference/dataflow in 'fn main'; 'fn train' belongs in a normal .oom",
+                      "E064",
+                      "fn train forbidden in executable .oom",
+                      "keep `fn train` in the normal model .oom file");
+            }
+        }
+
+        if (is_exec || (has_pipe_decls && !has_graph)) {
+            res_.is_executable = true;
+            check_executable_module();
+            res_.ok = true;
+            for (const auto& d : res_.diagnostics) {
+                if (d.severity == Diagnostic::Severity::Error) {
+                    res_.ok = false;
+                    break;
+                }
+            }
+            return std::move(res_);
+        }
+
         if (!mod_.arch_fn.present) {
             error({0, 0, 0, 0},
                   "Missing required 'fn arch(cfg: Config) -> Arch' definition",
@@ -1484,8 +1569,11 @@ private:
                 continue;
             }
 
-            if (sub_res.forward_tensor_params.empty() ||
-                sub_res.forward_return_type.kind != OomType::Kind::Tensor) {
+            const bool valid_ret =
+                (sub_res.forward_return_type.kind == OomType::Kind::Tensor) ||
+                (sub_res.forward_return_type.kind == OomType::Kind::Tuple &&
+                 !sub_res.forward_return_type.tuple_elems.empty());
+            if (sub_res.forward_tensor_params.empty() || !valid_ret) {
                 error(imp.path_span,
                       "Imported .oom file '" + imp.path +
                       "' must declare 'fn forward' with at least one tensor input and return tensor type",
@@ -3583,6 +3671,10 @@ private:
                     tup.tuple_elems.push_back(check_expr(el));
                 }
                 return tup;
+            }
+            case Expr::Kind::DictLit: {
+                for (const auto& [k, v] : e->dict_entries) (void)check_expr(v);
+                return OomType::scalar(OomType::Kind::Dict);
             }
             case Expr::Kind::Ident: {
                 if (auto* vb = lookup_var(e->str_val)) {
@@ -7530,6 +7622,508 @@ private:
         }
 
         res_.arch_highlights = std::move(nodes);
+    }
+
+    // ========================================================================
+    // Executable Pipeline .oom Typechecking (import + importcpp + weights + module + fn main)
+    // ========================================================================
+    void check_executable_module() {
+        if (!mod_.main_fn.present) {
+            error({0, 0, 0, 0},
+                  "Missing required 'fn main(...)' definition in executable .oom",
+                  "E025",
+                  "no 'fn main' found in executable pipeline",
+                  "define `fn main(req: Request, state: State) -> Response { ... }`");
+        }
+
+        // 1. Validate sub-.oom imports (must be valid normal .oom modules)
+        check_imports();
+        for (const auto& imp : mod_.imports) {
+            auto it = imported_ops_.find(imp.alias);
+            if (it != imported_ops_.end() && it->second.sub_mod.is_executable()) {
+                error(imp.path_span,
+                      "Cannot import executable .oom '" + imp.path + "' as a neural sub-module",
+                      "E023",
+                      "imported file is an executable pipeline, not a normal computation-graph .oom",
+                      "import normal .oom model modules (with `fn arch` + `fn forward`)");
+            }
+        }
+
+        // 2. Validate `importcpp` declarations
+        std::unordered_map<std::string, size_t> cpp_codec_syms;
+        for (const auto& ci : mod_.cpp_imports) {
+            if (ci.spec.empty()) {
+                error(ci.spec_span, "Empty C++ codec spec in 'importcpp'", "E013",
+                      "empty codec specifier", "specify a codec ID (e.g. \"tokenizer\", \"video_muxer\") or plugin path");
+                continue;
+            }
+            if (ci.alias.empty() || !is_valid_oom_ident(ci.alias)) continue;
+            if (imported_ops_.count(ci.alias) || cpp_codec_syms.count(ci.alias)) {
+                error(ci.alias_span,
+                      "Duplicate alias '" + ci.alias + "' in 'importcpp'",
+                      "E022",
+                      "alias already declared above",
+                      "use a distinct alias with `as <unique_alias>`");
+                continue;
+            }
+            OomType cty = OomType::scalar(OomType::Kind::CppCodecHandle);
+            cty.ref_name = ci.spec;
+            SymbolInfo sym;
+            sym.name      = ci.alias;
+            sym.container = "pipeline";
+            sym.kind      = SymbolInfo::Kind::CppCodec;
+            sym.type      = cty;
+            sym.detail    = "importcpp \"" + ci.spec + "\"";
+            sym.def_span  = ci.alias_span;
+            const size_t sidx = res_.symbols.size();
+            res_.symbols.push_back(std::move(sym));
+            cpp_codec_syms[ci.alias] = sidx;
+
+            BuiltinOpDoc doc;
+            doc.name      = ci.alias;
+            doc.signature = "in >> " + ci.alias + "(...) -> Tensor|bytes|string";
+            doc.summary   = "C++ codec operator imported via `importcpp \"" + ci.spec + "\"`";
+            doc.snippet   = ci.alias + "(${1})";
+            res_.cpp_codec_docs.push_back(std::move(doc));
+
+            res_.hovers.push_back({ci.span,
+                "```oom\nimportcpp \"" + escape_hover_str(ci.spec) + "\" as " + ci.alias + ";\n```\n"
+                "**C++ Codec Operator** (`llmoo_codec_plugin_v1`)\n\n"
+                "Callable in `fn main` as `x >> " + ci.alias + "(...)` or `" + ci.alias + "(...)`."});
+        }
+
+        // 3. Validate `weights` bindings
+        std::unordered_map<std::string, size_t> weights_syms;
+        for (const auto& wd : mod_.weights_decls) {
+            if (wd.name.empty()) continue;
+            if (weights_syms.count(wd.name) || cpp_codec_syms.count(wd.name)) {
+                error(wd.name_span,
+                      "Duplicate weights handle '" + wd.name + "'",
+                      "E022",
+                      "identifier already declared above",
+                      "choose a unique name for this `weights` declaration");
+                continue;
+            }
+            for (const auto& arg : wd.args) {
+                if (arg.name == "residency" && arg.value && arg.value->kind == Expr::Kind::StringLit) {
+                    const std::string& rv = arg.value->str_val;
+                    if (rv != "resident" && rv != "on_demand") {
+                        error(arg.value->span,
+                              "Invalid residency mode '" + rv + "' (expected \"resident\" or \"on_demand\")",
+                              "E033",
+                              "unknown residency policy",
+                              "use `residency=\"resident\"` or `residency=\"on_demand\"`");
+                    }
+                }
+            }
+            OomType wty = OomType::scalar(OomType::Kind::WeightsHandle);
+            wty.ref_name = wd.name;
+            SymbolInfo sym;
+            sym.name      = wd.name;
+            sym.container = "pipeline";
+            sym.kind      = SymbolInfo::Kind::Weights;
+            sym.type      = wty;
+            sym.detail    = "weights " + wd.name;
+            sym.def_span  = wd.name_span;
+            const size_t sidx = res_.symbols.size();
+            res_.symbols.push_back(std::move(sym));
+            weights_syms[wd.name] = sidx;
+            res_.hovers.push_back({wd.name_span,
+                "```oom\nweights " + wd.name + "(...)\n```\n"
+                "**Multi-file Checkpoint Handle**\n\n"
+                "Methods: `.exists()`, `.path()`, `.tensor(\"key\")`, `.meta_float(\"k\", def)`, `.meta_int(\"k\", def)`."});
+        }
+
+        // 4. Validate `module` instantiations
+        std::unordered_map<std::string, size_t> module_syms;
+        std::unordered_map<std::string, std::string> module_to_import;
+        for (const auto& md : mod_.module_decls) {
+            if (md.name.empty()) continue;
+            if (module_syms.count(md.name) || weights_syms.count(md.name) || cpp_codec_syms.count(md.name)) {
+                error(md.name_span,
+                      "Duplicate module identifier '" + md.name + "'",
+                      "E022",
+                      "identifier already declared above",
+                      "choose a unique name for this `module` declaration");
+                continue;
+            }
+            auto iit = imported_ops_.find(md.import_alias);
+            if (iit == imported_ops_.end()) {
+                error(md.alias_span,
+                      "Unknown imported .oom alias '" + md.import_alias + "' in 'module " + md.name + "'",
+                      "E026",
+                      "alias not imported",
+                      "add `import \"<path.oom>\" as " + md.import_alias + ";` at the top of this file");
+                continue;
+            }
+            res_.import_links.push_back({md.alias_span, iit->second.target_path, iit->second.path, iit->second.forward_name_span});
+
+            bool has_weights_arg = false;
+            for (const auto& arg : md.args) {
+                if (arg.name == "weights" && arg.value) {
+                    has_weights_arg = true;
+                    if (arg.value->kind == Expr::Kind::Ident) {
+                        auto wit = weights_syms.find(arg.value->str_val);
+                        if (wit == weights_syms.end()) {
+                            error(arg.value->span,
+                                  "Undeclared weights handle '" + arg.value->str_val + "' in 'module " + md.name + "'",
+                                  "E026",
+                                  "unknown weights handle",
+                                  "declare `weights " + arg.value->str_val + "(\"...\");` above this `module`");
+                        } else {
+                            res_.references.push_back({arg.value->span, wit->second, false});
+                        }
+                    }
+                }
+            }
+            if (iit->second.has_weights_or_caches && !has_weights_arg) {
+                error(md.span,
+                      "Stateful sub-module '" + md.import_alias + "' requires `weights=<handle>` binding in 'module " + md.name + "'",
+                      "E035",
+                      "missing weights binding",
+                      "pass `weights=<ckpt_handle>` when instantiating `" + md.import_alias + "`");
+            }
+
+            OomType mty = OomType::scalar(OomType::Kind::ModuleHandle);
+            mty.ref_name = md.import_alias;
+            SymbolInfo sym;
+            sym.name      = md.name;
+            sym.container = "pipeline";
+            sym.kind      = SymbolInfo::Kind::Module;
+            sym.type      = mty;
+            sym.detail    = "module " + md.name + " = " + md.import_alias;
+            sym.def_span  = md.name_span;
+            const size_t sidx = res_.symbols.size();
+            res_.symbols.push_back(std::move(sym));
+            module_syms[md.name]      = sidx;
+            module_to_import[md.name] = md.import_alias;
+
+            BuiltinOpDoc doc;
+            doc.name      = md.name;
+            doc.signature = iit->second.doc.signature;
+            doc.summary   = "Instantiated sub-.oom module (`" + md.import_alias + "` from \"" + iit->second.path + "\")";
+            doc.snippet   = md.name + "(${1})";
+            res_.pipeline_module_docs.push_back(std::move(doc));
+
+            res_.hovers.push_back({md.name_span,
+                "```oom\nmodule " + md.name + " = " + md.import_alias + "(...)\n```\n"
+                "**Sub-.oom Module Instance**\n\n`" + iit->second.doc.signature + "`"});
+        }
+
+        // 5. Typecheck helper functions and `fn main` in executable pipeline scope
+        std::unordered_map<std::string, const HelperFn*> exec_helpers;
+        for (const auto& hf : mod_.helper_fns) {
+            exec_helpers[hf.name] = &hf;
+        }
+
+        auto parse_exec_type = [&](const std::string& tname, const std::optional<TensorTypeNode>& tt) -> OomType {
+            if (tt.has_value()) {
+                return OomType::tensor(tt->dtype, {SymDim::ellipsis()});
+            }
+            if (tname == "Request")  return OomType::scalar(OomType::Kind::Request);
+            if (tname == "State")    return OomType::scalar(OomType::Kind::State);
+            if (tname == "Response") return OomType::scalar(OomType::Kind::Response);
+            if (tname == "Config")   return OomType::scalar(OomType::Kind::Config);
+            if (tname == "int")      return OomType::scalar(OomType::Kind::Int);
+            if (tname == "float")    return OomType::scalar(OomType::Kind::Float);
+            if (tname == "bool")     return OomType::scalar(OomType::Kind::Bool);
+            if (tname == "string")   return OomType::scalar(OomType::Kind::String);
+            if (tname == "bytes")    return OomType::scalar(OomType::Kind::Bytes);
+            if (tname == "dict")     return OomType::scalar(OomType::Kind::Dict);
+            if (tname == "tensor")   return OomType::tensor(DType::F32, {SymDim::ellipsis()});
+            return OomType::scalar(OomType::Kind::Unknown);
+        };
+
+        auto check_exec_expr = [&](auto&& self, const ExprPtr& e) -> OomType {
+            if (!e) return OomType::scalar(OomType::Kind::Unknown);
+            switch (e->kind) {
+                case Expr::Kind::IntLit:    return OomType::scalar(OomType::Kind::Int);
+                case Expr::Kind::FloatLit:  return OomType::scalar(OomType::Kind::Float);
+                case Expr::Kind::BoolLit:   return OomType::scalar(OomType::Kind::Bool);
+                case Expr::Kind::StringLit: return OomType::scalar(OomType::Kind::String);
+                case Expr::Kind::DictLit: {
+                    for (const auto& [k, v] : e->dict_entries) (void)self(self, v);
+                    return OomType::scalar(OomType::Kind::Dict);
+                }
+                case Expr::Kind::ListLit: {
+                    OomType elem = OomType::scalar(OomType::Kind::Unknown);
+                    for (const auto& el : e->elements) elem = self(self, el);
+                    if (elem.kind == OomType::Kind::Int)    return OomType::scalar(OomType::Kind::IntList);
+                    if (elem.kind == OomType::Kind::Float)  return OomType::scalar(OomType::Kind::FloatList);
+                    if (elem.kind == OomType::Kind::String) return OomType::scalar(OomType::Kind::StrList);
+                    return OomType::scalar(OomType::Kind::Unknown);
+                }
+                case Expr::Kind::TupleLit: {
+                    OomType t;
+                    t.kind = OomType::Kind::Tuple;
+                    for (const auto& el : e->elements) t.tuple_elems.push_back(self(self, el));
+                    return t;
+                }
+                case Expr::Kind::Ident: {
+                    if (auto* b = lookup_var(e->str_val)) {
+                        add_ref(e->span, b->symbol_idx, false);
+                        return b->type;
+                    }
+                    if (auto wit = weights_syms.find(e->str_val); wit != weights_syms.end()) {
+                        add_ref(e->span, wit->second, false);
+                        return res_.symbols[wit->second].type;
+                    }
+                    if (auto mit = module_syms.find(e->str_val); mit != module_syms.end()) {
+                        add_ref(e->span, mit->second, false);
+                        return res_.symbols[mit->second].type;
+                    }
+                    if (auto cit = cpp_codec_syms.find(e->str_val); cit != cpp_codec_syms.end()) {
+                        add_ref(e->span, cit->second, false);
+                        return res_.symbols[cit->second].type;
+                    }
+                    if (imported_ops_.count(e->str_val) || exec_helpers.count(e->str_val)) {
+                        return OomType::scalar(OomType::Kind::Unknown);
+                    }
+                    error(e->span, "Undeclared identifier '" + e->str_val + "'", "E026",
+                          "unknown identifier", "declare this variable or import/module before using it");
+                    return OomType::scalar(OomType::Kind::Error);
+                }
+                case Expr::Kind::Member: {
+                    OomType base = self(self, e->lhs);
+                    (void)base;
+                    return OomType::scalar(OomType::Kind::Unknown);
+                }
+                case Expr::Kind::Index: {
+                    (void)self(self, e->lhs);
+                    (void)self(self, e->rhs);
+                    return OomType::scalar(OomType::Kind::Unknown);
+                }
+                case Expr::Kind::Unary: {
+                    return self(self, e->lhs);
+                }
+                case Expr::Kind::Binary: {
+                    OomType lt = self(self, e->lhs);
+                    OomType rt = self(self, e->rhs);
+                    if (e->op == TokenKind::EqEq || e->op == TokenKind::BangEq ||
+                        e->op == TokenKind::Lt || e->op == TokenKind::LtEq ||
+                        e->op == TokenKind::Gt || e->op == TokenKind::GtEq ||
+                        e->op == TokenKind::AmpAmp || e->op == TokenKind::BarBar) {
+                        return OomType::scalar(OomType::Kind::Bool);
+                    }
+                    if (lt.kind == OomType::Kind::Tensor || rt.kind == OomType::Kind::Tensor) {
+                        return (lt.kind == OomType::Kind::Tensor) ? lt : rt;
+                    }
+                    if (lt.kind == OomType::Kind::Float || rt.kind == OomType::Kind::Float) {
+                        return OomType::scalar(OomType::Kind::Float);
+                    }
+                    return lt;
+                }
+                case Expr::Kind::Ternary: {
+                    (void)self(self, e->cond);
+                    OomType tt = self(self, e->lhs);
+                    OomType ft = self(self, e->rhs);
+                    return (tt.kind != OomType::Kind::Unknown) ? tt : ft;
+                }
+                case Expr::Kind::Call: {
+                    for (const auto& a : e->args) (void)self(self, a.value);
+                    const std::string& callee = e->str_val;
+                    if (!callee.empty()) {
+                        if (auto mit = module_syms.find(callee); mit != module_syms.end()) {
+                            res_.references.push_back({e->lhs ? e->lhs->span : e->span, mit->second, false});
+                            auto iit = imported_ops_.find(module_to_import[callee]);
+                            return (iit != imported_ops_.end()) ? iit->second.return_type
+                                                                : OomType::tensor(DType::F32, {SymDim::ellipsis()});
+                        }
+                        if (auto cit = cpp_codec_syms.find(callee); cit != cpp_codec_syms.end()) {
+                            res_.references.push_back({e->lhs ? e->lhs->span : e->span, cit->second, false});
+                            return OomType::scalar(OomType::Kind::Unknown);
+                        }
+                        if (callee == "response") return OomType::scalar(OomType::Kind::Response);
+                        if (callee == "zeros" || callee == "ones" || callee == "full" ||
+                            callee == "randn" || callee == "arange" || callee == "tensor") {
+                            return OomType::tensor(DType::F32, {SymDim::ellipsis()});
+                        }
+                        if (callee == "unload") return OomType::scalar(OomType::Kind::Bool);
+                        if (callee == "int" || callee == "len" || callee == "round") return OomType::scalar(OomType::Kind::Int);
+                        if (callee == "float" || callee == "sqrt" || callee == "sin" || callee == "cos" ||
+                            callee == "exp" || callee == "log" || callee == "pow" || callee == "abs" ||
+                            callee == "min" || callee == "max" || callee == "clamp") {
+                            return OomType::scalar(OomType::Kind::Float);
+                        }
+                        if (auto hit = exec_helpers.find(callee); hit != exec_helpers.end()) {
+                            return parse_exec_type(hit->second->return_type.dtype_text,
+                                                   hit->second->return_type.dims.empty()
+                                                       ? std::nullopt
+                                                       : std::optional<TensorTypeNode>(hit->second->return_type));
+                        }
+                        if (auto iit = imported_ops_.find(callee); iit != imported_ops_.end()) {
+                            return iit->second.return_type;
+                        }
+                    } else if (e->lhs && e->lhs->kind == Expr::Kind::Member) {
+                        (void)self(self, e->lhs->lhs);
+                        const std::string& m = e->lhs->str_val;
+                        if (m == "int" || m == "meta_int" || m == "shape" || m == "numel" || m == "len") return OomType::scalar(OomType::Kind::Int);
+                        if (m == "float" || m == "meta_float") return OomType::scalar(OomType::Kind::Float);
+                        if (m == "bool" || m == "has" || m == "exists" || m == "contains") return OomType::scalar(OomType::Kind::Bool);
+                        if (m == "str" || m == "path" || m == "trim") return OomType::scalar(OomType::Kind::String);
+                        if (m == "tensor") return OomType::tensor(DType::F32, {SymDim::ellipsis()});
+                        if (m == "bytes")  return OomType::scalar(OomType::Kind::Bytes);
+                        return OomType::scalar(OomType::Kind::Unknown);
+                    }
+                    return OomType::scalar(OomType::Kind::Unknown);
+                }
+                case Expr::Kind::Pipe: {
+                    OomType lt = self(self, e->lhs);
+                    if (e->rhs && e->rhs->kind == Expr::Kind::Call) {
+                        for (const auto& a : e->rhs->args) (void)self(self, a.value);
+                        const std::string& op = e->rhs->str_val;
+                        if (auto mit = module_syms.find(op); mit != module_syms.end()) {
+                            res_.references.push_back({e->rhs->lhs ? e->rhs->lhs->span : e->rhs->span, mit->second, false});
+                            auto iit = imported_ops_.find(module_to_import[op]);
+                            return (iit != imported_ops_.end()) ? iit->second.return_type
+                                                                : OomType::tensor(DType::F32, {SymDim::ellipsis()});
+                        }
+                        if (auto cit = cpp_codec_syms.find(op); cit != cpp_codec_syms.end()) {
+                            res_.references.push_back({e->rhs->lhs ? e->rhs->lhs->span : e->rhs->span, cit->second, false});
+                            return OomType::scalar(OomType::Kind::Unknown);
+                        }
+                        if (auto iit = imported_ops_.find(op); iit != imported_ops_.end()) {
+                            res_.import_links.push_back({e->rhs->lhs ? e->rhs->lhs->span : e->rhs->span,
+                                                         iit->second.target_path, iit->second.path,
+                                                         iit->second.forward_name_span});
+                            return iit->second.return_type;
+                        }
+                        if (auto hit = exec_helpers.find(op); hit != exec_helpers.end()) {
+                            return parse_exec_type(hit->second->return_type.dtype_text,
+                                                   hit->second->return_type.dims.empty()
+                                                       ? std::nullopt
+                                                       : std::optional<TensorTypeNode>(hit->second->return_type));
+                        }
+                        return lt.kind == OomType::Kind::Tensor ? lt : OomType::tensor(DType::F32, {SymDim::ellipsis()});
+                    }
+                    return self(self, e->rhs);
+                }
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        };
+
+        auto check_exec_stmts = [&](auto&& self_stmts, const std::vector<StmtPtr>& stmts, const std::string& container) -> void {
+            for (const auto& st : stmts) {
+                if (!st) continue;
+                switch (st->kind) {
+                    case Stmt::Kind::Let: {
+                        OomType ty = check_exec_expr(check_exec_expr, st->expr);
+                        if (st->type_ann.has_value()) {
+                            ty = OomType::tensor(st->type_ann->dtype, {SymDim::ellipsis()});
+                        } else if (!st->scalar_type_ann.empty()) {
+                            ty = parse_exec_type(st->scalar_type_ann, std::nullopt);
+                        }
+                        const size_t sidx = add_symbol(SymbolInfo{st->name, container, SymbolInfo::Kind::Variable, ty, "", st->name_span});
+                        define_var(st->name, VarBinding{ty, st->is_mut, sidx});
+                        break;
+                    }
+                    case Stmt::Kind::TupleLet: {
+                        OomType ty = check_exec_expr(check_exec_expr, st->expr);
+                        for (size_t i = 0; i < st->tuple_names.size(); ++i) {
+                            OomType et = (ty.kind == OomType::Kind::Tuple && i < ty.tuple_elems.size())
+                                             ? ty.tuple_elems[i]
+                                             : OomType::tensor(DType::F32, {SymDim::ellipsis()});
+                            const size_t sidx = add_symbol(SymbolInfo{st->tuple_names[i], container, SymbolInfo::Kind::Variable,
+                                                                      et, "", st->tuple_spans[i]});
+                            define_var(st->tuple_names[i], VarBinding{et, false, sidx});
+                        }
+                        break;
+                    }
+                    case Stmt::Kind::Assign: {
+                        OomType val_ty = check_exec_expr(check_exec_expr, st->expr);
+                        (void)val_ty;
+                        auto* b = lookup_var(st->name);
+                        if (!b) {
+                            error(st->name_span, "Assignment to undeclared variable '" + st->name + "'", "E026",
+                                  "undeclared variable", "declare `let mut " + st->name + " = ...;` first");
+                        } else {
+                            add_ref(st->name_span, b->symbol_idx, false);
+                            if (!b->is_mut) {
+                                error(st->name_span, "Cannot reassign immutable variable '" + st->name + "'", "E027",
+                                      "immutable binding", "declare `let mut " + st->name + " = ...;`");
+                            }
+                        }
+                        break;
+                    }
+                    case Stmt::Kind::For: {
+                        (void)check_exec_expr(check_exec_expr, st->range_start);
+                        (void)check_exec_expr(check_exec_expr, st->range_end);
+                        push_scope();
+                        const size_t lidx = add_symbol(SymbolInfo{st->name, container, SymbolInfo::Kind::LoopVar,
+                                                                  OomType::scalar(OomType::Kind::Int), "loop index", st->name_span});
+                        define_var(st->name, VarBinding{OomType::scalar(OomType::Kind::Int), false, lidx});
+                        self_stmts(self_stmts, st->body, container);
+                        pop_scope();
+                        break;
+                    }
+                    case Stmt::Kind::While: {
+                        (void)check_exec_expr(check_exec_expr, st->expr);
+                        push_scope();
+                        self_stmts(self_stmts, st->body, container);
+                        pop_scope();
+                        break;
+                    }
+                    case Stmt::Kind::If: {
+                        (void)check_exec_expr(check_exec_expr, st->expr);
+                        push_scope();
+                        self_stmts(self_stmts, st->body, container);
+                        pop_scope();
+                        if (!st->else_body.empty()) {
+                            push_scope();
+                            self_stmts(self_stmts, st->else_body, container);
+                            pop_scope();
+                        }
+                        break;
+                    }
+                    case Stmt::Kind::Return: {
+                        (void)check_exec_expr(check_exec_expr, st->expr);
+                        break;
+                    }
+                    case Stmt::Kind::ExprStmt: {
+                        (void)check_exec_expr(check_exec_expr, st->expr);
+                        break;
+                    }
+                    case Stmt::Kind::Weight:
+                    case Stmt::Kind::Prefix:
+                    case Stmt::Kind::Cache:
+                    case Stmt::Kind::Layer:
+                    case Stmt::Kind::Block: {
+                        error(st->span,
+                              "Neural graph declaration is forbidden inside executable .oom; move into an imported sub-.oom",
+                              "E064",
+                              "graph declaration forbidden in executable .oom",
+                              "declare weights/caches/layers inside a normal .oom file");
+                        break;
+                    }
+                }
+            }
+        };
+
+        for (const auto& hf : mod_.helper_fns) {
+            push_scope();
+            for (const auto& p : hf.params) {
+                OomType pt = parse_exec_type(p.type_name, p.tensor_type);
+                const size_t pidx = add_symbol(SymbolInfo{p.name, hf.name, SymbolInfo::Kind::Param, pt, "", p.name_span});
+                define_var(p.name, VarBinding{pt, false, pidx});
+            }
+            check_exec_stmts(check_exec_stmts, hf.body, hf.name);
+            pop_scope();
+        }
+
+        if (mod_.main_fn.present) {
+            add_symbol(SymbolInfo{"main", "pipeline", SymbolInfo::Kind::Function,
+                                  parse_exec_type(mod_.main_fn.return_type_name, mod_.main_fn.return_tensor_type),
+                                  "executable pipeline entrypoint", mod_.main_fn.name_span});
+            push_scope();
+            for (const auto& p : mod_.main_fn.params) {
+                if (p.default_expr) (void)check_exec_expr(check_exec_expr, p.default_expr);
+                OomType pt = parse_exec_type(p.type_name, p.tensor_type);
+                const size_t pidx = add_symbol(SymbolInfo{p.name, "main", SymbolInfo::Kind::Param, pt, "", p.name_span});
+                define_var(p.name, VarBinding{pt, false, pidx});
+            }
+            check_exec_stmts(check_exec_stmts, mod_.main_fn.body, "main");
+            pop_scope();
+        }
     }
 
     const OomModule&                                                         mod_;

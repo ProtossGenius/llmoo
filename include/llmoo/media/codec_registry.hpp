@@ -186,6 +186,21 @@ bool codec_host_run_ltx_vae_gpu(const LtxVaeGpuGraph& graph,
                                 int                   c_lat,
                                 float*                out_rgb_f32);
 
+// Resolve a C++ codec imported via `importcpp "<spec>";` in an executable .oom file.
+// Supports built-in generic codecs ("tokenizer", "video_muxer", "image_codec", "audio_codec"),
+// dynamic .dylib/.so/.dll plugins, and on-demand JIT-compiled .cpp/.c source codecs.
+bool resolve_importcpp_codec(const std::string& spec,
+                             const std::string& base_dir,
+                             CodecPluginInfo&   out_info,
+                             std::string*       out_err = nullptr);
+
+// Built-in generic model-agnostic C++ codec plugins (callable via `importcpp`)
+constexpr int32_t kCodecDTypeBytes = 100; // Raw binary/UTF-8 byte buffer (disjoint from llmoo::DType)
+const llmoo_codec_plugin_v1* builtin_generic_tokenizer_codec_plugin();
+const llmoo_codec_plugin_v1* builtin_generic_video_muxer_codec_plugin();
+const llmoo_codec_plugin_v1* builtin_generic_image_codec_plugin();
+const llmoo_codec_plugin_v1* builtin_generic_audio_codec_plugin();
+
 // Built-in static plugin vtable getters (implemented in video_pipeline.cpp & outetts_pipeline.cpp)
 const llmoo_codec_plugin_v1* builtin_ltx_t5_encoder_codec_plugin();
 const llmoo_codec_plugin_v1* builtin_ltx_vae_decoder_codec_plugin();

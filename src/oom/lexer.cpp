@@ -33,8 +33,10 @@ const char* token_kind_name(TokenKind k) noexcept {
         case TokenKind::KwFrozen:   return "'frozen'";
         case TokenKind::KwTrue:     return "'true'";
         case TokenKind::KwFalse:    return "'false'";
-        case TokenKind::KwImport:   return "'import'";
-        case TokenKind::KwAs:       return "'as'";
+        case TokenKind::KwImport:    return "'import'";
+        case TokenKind::KwImportCpp: return "'importcpp'";
+        case TokenKind::KwWhile:     return "'while'";
+        case TokenKind::KwAs:        return "'as'";
         case TokenKind::KwMapping:  return "'mapping'";
         case TokenKind::At:         return "'@'";
         case TokenKind::Pipe:       return "'>>'";
@@ -93,8 +95,10 @@ const std::unordered_map<std::string, TokenKind>& oom_keywords() {
         {"frozen",   TokenKind::KwFrozen},
         {"true",     TokenKind::KwTrue},
         {"false",    TokenKind::KwFalse},
-        {"import",   TokenKind::KwImport},
-        {"as",       TokenKind::KwAs},
+        {"import",    TokenKind::KwImport},
+        {"importcpp", TokenKind::KwImportCpp},
+        {"while",     TokenKind::KwWhile},
+        {"as",        TokenKind::KwAs},
         {"mapping",  TokenKind::KwMapping},
     };
     return kKeywords;

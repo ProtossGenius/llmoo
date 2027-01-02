@@ -21,6 +21,16 @@ class ArchRegistry;
 // Generated at build time from `arch/*.oom` by `cmake/embed_oom.py`
 void register_builtin_oom_archs(ArchRegistry& reg);
 
+struct PipelineEntry {
+    std::string              rel_path;
+    std::string              source;
+    std::string              base_dir;
+    std::vector<std::string> names;
+    std::string              service_kind;
+    std::string              endpoint;
+    std::vector<std::string> bundle_globs;
+};
+
 class ArchRegistry {
 public:
     using BuilderFn           = std::function<ModelIR(const ModelConfig& cfg)>;
@@ -33,6 +43,44 @@ public:
             return r;
         }();
         return reg;
+    }
+
+    void register_oom_pipeline(std::string              rel_path,
+                               std::string              oom_source,
+                               std::vector<std::string> names,
+                               std::string              service_kind  = "",
+                               std::string              endpoint      = "",
+                               std::vector<std::string> bundle_globs  = {},
+                               std::string              base_dir      = "") {
+        PipelineEntry e;
+        e.rel_path     = std::move(rel_path);
+        e.source       = std::move(oom_source);
+        e.base_dir     = std::move(base_dir);
+        e.names        = std::move(names);
+        e.service_kind = std::move(service_kind);
+        e.endpoint     = std::move(endpoint);
+        e.bundle_globs = std::move(bundle_globs);
+        for (auto& existing : pipelines_) {
+            if (!e.rel_path.empty() && existing.rel_path == e.rel_path) {
+                existing = std::move(e);
+                return;
+            }
+        }
+        pipelines_.push_back(std::move(e));
+    }
+
+    const PipelineEntry* find_pipeline(const std::string& name) const {
+        for (const auto& p : pipelines_) {
+            for (const auto& n : p.names) {
+                if (n == name) return &p;
+            }
+            if (p.rel_path == name) return &p;
+        }
+        return nullptr;
+    }
+
+    const std::vector<PipelineEntry>& list_pipelines() const noexcept {
+        return pipelines_;
     }
 
     void register_oom_arch(std::string arch_name, std::string oom_source, std::string base_dir = "") {
@@ -168,6 +216,7 @@ public:
 private:
     std::unordered_map<std::string, std::string>         oom_sources_;
     std::unordered_map<std::string, std::string>         oom_base_dirs_;
+    std::vector<PipelineEntry>                           pipelines_;
     std::unordered_map<std::string, BuilderFn>           builders_;
     std::unordered_map<std::string, DataDrivenBuilderFn> data_driven_builders_;
 };

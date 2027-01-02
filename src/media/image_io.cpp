@@ -168,7 +168,57 @@ bool inspect_or_decode_image(const std::string& bytes, ImageInfo& out) {
         out.width    = static_cast<int>(rd_be32(p + 16));
         out.height   = static_cast<int>(rd_be32(p + 20));
         out.channels = (p[25] == 6) ? 4 : 3;
-        return out.width > 0 && out.height > 0;
+        if (out.width <= 0 || out.height <= 0) return false;
+
+        // Collect IDAT chunks and decode uncompressed zlib stored blocks when present
+        std::vector<uint8_t> zbuf;
+        size_t off = 8;
+        while (off + 12 <= bytes.size()) {
+            const uint32_t clen = rd_be32(p + off);
+            const uint8_t* ctype = p + off + 4;
+            if (off + 12 + clen > bytes.size()) break;
+            if (std::memcmp(ctype, "IDAT", 4) == 0) {
+                zbuf.insert(zbuf.end(), p + off + 8, p + off + 8 + clen);
+            } else if (std::memcmp(ctype, "IEND", 4) == 0) {
+                break;
+            }
+            off += 12 + clen;
+        }
+        if (zbuf.size() >= 6 && (zbuf[0] & 0x0F) == 8) {
+            std::vector<uint8_t> raw;
+            size_t zp = 2;
+            bool stored_ok = true;
+            while (zp + 5 <= zbuf.size()) {
+                const uint8_t hdr = zbuf[zp++];
+                const uint8_t btype = (hdr >> 1) & 0x03;
+                if (btype != 0) { stored_ok = false; break; }
+                const uint16_t len  = static_cast<uint16_t>(zbuf[zp]) | (static_cast<uint16_t>(zbuf[zp + 1]) << 8);
+                const uint16_t nlen = static_cast<uint16_t>(zbuf[zp + 2]) | (static_cast<uint16_t>(zbuf[zp + 3]) << 8);
+                zp += 4;
+                if (static_cast<uint16_t>(~len) != nlen || zp + len > zbuf.size()) { stored_ok = false; break; }
+                raw.insert(raw.end(), zbuf.begin() + static_cast<std::ptrdiff_t>(zp),
+                           zbuf.begin() + static_cast<std::ptrdiff_t>(zp + len));
+                zp += len;
+                if (hdr & 0x01) break;
+            }
+            const size_t stride = 1 + static_cast<size_t>(out.width) * static_cast<size_t>(out.channels);
+            if (stored_ok && raw.size() >= static_cast<size_t>(out.height) * stride) {
+                out.rgb.resize(static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 3u);
+                for (int y = 0; y < out.height; ++y) {
+                    const uint8_t* row = raw.data() + static_cast<size_t>(y) * stride;
+                    if (row[0] != 0) { out.rgb.clear(); break; } // only filter=0 in zero-dep fast path
+                    const uint8_t* px = row + 1;
+                    for (int x = 0; x < out.width; ++x) {
+                        const size_t dst = (static_cast<size_t>(y) * out.width + x) * 3u;
+                        const size_t src = static_cast<size_t>(x) * static_cast<size_t>(out.channels);
+                        out.rgb[dst + 0] = px[src + 0];
+                        out.rgb[dst + 1] = px[src + 1];
+                        out.rgb[dst + 2] = px[src + 2];
+                    }
+                }
+            }
+        }
+        return true;
     }
     // JPEG SOF0/SOF2 minimal dimension check
     if (p[0] == 0xFF && p[1] == 0xD8) {

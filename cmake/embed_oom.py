@@ -14,6 +14,30 @@ def parse_explicit_arch_names(src: str) -> list[str]:
     return []
 
 
+def parse_pipeline_meta(src: str) -> tuple[bool, list[str], str, str, list[str]]:
+    pm = re.search(r'@pipeline\s*\(([^)]*)\)', src)
+    has_main = re.search(r'\bfn\s+main\s*\(', src) is not None
+    if not pm and not has_main:
+        return (False, [], "", "", [])
+    names = re.findall(r'"([^"]+)"', pm.group(1)) if pm else []
+    service_kind = ""
+    endpoint = ""
+    sm = re.search(r'@service\s*\(([^)]*)\)', src)
+    if sm:
+        sbody = sm.group(1)
+        km = re.search(r'^\s*"([^"]+)"', sbody)
+        if km:
+            service_kind = km.group(1)
+        em = re.search(r'endpoint\s*=\s*"([^"]+)"', sbody)
+        if em:
+            endpoint = em.group(1)
+    globs: list[str] = []
+    bm = re.search(r'@bundle\s*\(([^)]*)\)', src)
+    if bm:
+        globs = re.findall(r'"([^"]+)"', bm.group(1))
+    return (True, names, service_kind, endpoint, globs)
+
+
 def main() -> int:
     args = sys.argv[1:]
     arch_root = None
@@ -40,6 +64,7 @@ def main() -> int:
 
     virtual_files: list[tuple[str, str]] = []
     registrations: list[tuple[str, str]] = []
+    pipelines: list[tuple[str, str, list[str], str, str, list[str]]] = []
     for idx, path in enumerate(oom_files):
         with open(path, "r", encoding="utf-8") as f:
             src = f.read()
@@ -56,6 +81,13 @@ def main() -> int:
 
         virtual_files.append((rel_path, var_name))
 
+        is_pipe, pipe_names, svc_kind, svc_ep, bglobs = parse_pipeline_meta(src)
+        if is_pipe:
+            if not pipe_names:
+                pipe_names = [os.path.splitext(os.path.basename(path))[0]]
+            pipelines.append((rel_path, var_name, pipe_names, svc_kind, svc_ep, bglobs))
+            continue
+
         arch_names = parse_explicit_arch_names(src)
         if not arch_names and "/" not in rel_path:
             arch_names = [os.path.splitext(os.path.basename(path))[0]]
@@ -69,6 +101,12 @@ def main() -> int:
         lines.append(f'    oom::register_virtual_oom_file("{rel_path}", {var_name});')
     for arch_name, var_name in registrations:
         lines.append(f'    reg.register_oom_arch("{arch_name}", {var_name});')
+    for rel_path, var_name, pipe_names, svc_kind, svc_ep, bglobs in pipelines:
+        names_init = "{" + ", ".join(f'"{n}"' for n in pipe_names) + "}"
+        globs_init = "{" + ", ".join(f'"{g}"' for g in bglobs) + "}"
+        lines.append(
+            f'    reg.register_oom_pipeline("{rel_path}", {var_name}, {names_init}, "{svc_kind}", "{svc_ep}", {globs_init});'
+        )
     lines.append("}")
     lines.append("")
     lines.append("} // namespace llmoo")

@@ -56,6 +56,14 @@ struct OomType {
         MoeSchedule,
         ServingSchedule,
         ComputeSchedule,
+        Request,
+        State,
+        Response,
+        Bytes,
+        Dict,
+        WeightsHandle,
+        ModuleHandle,
+        CppCodecHandle,
     };
 
     Kind                 kind = Kind::Unknown;
@@ -90,6 +98,9 @@ struct SymbolInfo {
         Layer,
         Block,
         LoopVar,
+        Weights,
+        Module,
+        CppCodec,
     };
     std::string name;
     std::string container; // "arch", "forward", or layer name
@@ -170,6 +181,9 @@ struct TypeCheckResult {
     OomType                                                         forward_return_type;
     bool                                                            has_train_fn          = false;
     bool                                                            has_weights_or_caches = false;
+    bool                                                            is_executable         = false;
+    std::vector<BuiltinOpDoc>                                       cpp_codec_docs;
+    std::vector<BuiltinOpDoc>                                       pipeline_module_docs;
     std::unordered_map<std::string, OomType>                        cfg_keys;
 };
 

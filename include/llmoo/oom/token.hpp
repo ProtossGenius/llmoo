@@ -51,6 +51,8 @@ enum class TokenKind : uint8_t {
     KwTrue,
     KwFalse,
     KwImport,
+    KwImportCpp,
+    KwWhile,
     KwAs,
     KwMapping,
     // Symbols & Operators

@@ -1,14 +1,23 @@
 #include "llmoo/media/codec_registry.hpp"
 #include "llmoo/backend/cpu_thread_pool.hpp"
+#include "llmoo/io/model_io.hpp"
+#include "llmoo/media/audio_dsp.hpp"
+#include "llmoo/media/image_io.hpp"
+#include "llmoo/model/tokenizer.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1318,6 +1327,10 @@ void ensure_builtins_locked(CodecRegistryState& st) {
     if (st.builtins_registered) return;
     st.builtins_registered = true;
     const llmoo_codec_plugin_v1* builtins[] = {
+        builtin_generic_tokenizer_codec_plugin(),
+        builtin_generic_video_muxer_codec_plugin(),
+        builtin_generic_image_codec_plugin(),
+        builtin_generic_audio_codec_plugin(),
         builtin_ltx_t5_encoder_codec_plugin(),
         builtin_ltx_vae_decoder_codec_plugin(),
         builtin_wan_t5_encoder_codec_plugin(),
@@ -1897,6 +1910,778 @@ bool codec_host_run_ltx_vae_gpu(const LtxVaeGpuGraph& graph,
     (void)graph; (void)z_unnorm; (void)t_lat; (void)h_lat; (void)w_lat; (void)c_lat; (void)out_rgb_f32;
     return false;
 #endif
+}
+
+// ============================================================================
+// Built-in Generic Model-Agnostic C++ Codec Operators (for `importcpp`)
+// ============================================================================
+namespace {
+
+void emit_c_err(llmoo_c_bytes_sink_fn sink, void* ctx, const std::string& msg) {
+    if (sink) sink(ctx, msg.data(), msg.size());
+}
+
+uint64_t fnv1a_64_bytes(const void* data, size_t n, uint64_t seed = 14695981039346656037ULL) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h = seed;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string hex_u64(uint64_t v) {
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+    return std::string(buf);
+}
+
+// Extract embedded U8 "tokenizer_json" blob from a single-file safetensors header if present
+bool extract_safetensors_embedded_tokenizer(const std::string& st_path,
+                                            std::string&       out_tok_json_path,
+                                            int32_t&           out_bos_id) {
+    namespace fs = std::filesystem;
+    std::ifstream ifs(st_path, std::ios::binary);
+    if (!ifs) return false;
+    uint64_t hdr_len = 0;
+    ifs.read(reinterpret_cast<char*>(&hdr_len), 8);
+    if (!ifs || hdr_len == 0 || hdr_len > (128ULL << 20)) return false;
+    std::string raw(static_cast<size_t>(hdr_len), '\0');
+    ifs.read(raw.data(), static_cast<std::streamsize>(hdr_len));
+    if (!ifs) return false;
+    auto hdr = nlohmann::json::parse(raw, nullptr, false);
+    if (!hdr.is_object()) return false;
+
+    // Inspect optional nested bos_token_id metadata generically (any config JSON string in __metadata__)
+    if (hdr.contains("__metadata__") && hdr["__metadata__"].is_object()) {
+        for (auto it = hdr["__metadata__"].begin(); it != hdr["__metadata__"].end(); ++it) {
+            if (!it.value().is_string()) continue;
+            auto j = nlohmann::json::parse(it.value().get<std::string>(), nullptr, false);
+            if (!j.is_object()) continue;
+            if (j.contains("text_config") && j["text_config"].is_object() &&
+                j["text_config"].contains("bos_token_id") && j["text_config"]["bos_token_id"].is_number_integer()) {
+                out_bos_id = j["text_config"]["bos_token_id"].get<int32_t>();
+            } else if (j.contains("bos_token_id") && j["bos_token_id"].is_number_integer()) {
+                out_bos_id = j["bos_token_id"].get<int32_t>();
+            }
+        }
+    }
+
+    if (!hdr.contains("tokenizer_json") || !hdr["tokenizer_json"].is_object() ||
+        !hdr["tokenizer_json"].contains("data_offsets")) {
+        return false;
+    }
+    const auto& offs = hdr["tokenizer_json"]["data_offsets"];
+    if (!offs.is_array() || offs.size() != 2u) return false;
+    const uint64_t beg = offs[0].get<uint64_t>();
+    const uint64_t end = offs[1].get<uint64_t>();
+    if (end <= beg) return false;
+    const size_t nbytes = static_cast<size_t>(end - beg);
+
+    std::error_code ec;
+    const fs::path cache_dir = fs::temp_directory_path(ec) / "llmoo_tok_cache";
+    fs::create_directories(cache_dir, ec);
+    const std::string tag = hex_u64(fnv1a_64_bytes(st_path.data(), st_path.size()));
+    const fs::path tok_file = cache_dir / ("tok_" + tag + "_" + std::to_string(nbytes) + ".json");
+    if (!fs::exists(tok_file, ec) || fs::file_size(tok_file, ec) != nbytes) {
+        ifs.seekg(static_cast<std::streamoff>(8ULL + hdr_len + beg), std::ios::beg);
+        std::string buf(nbytes, '\0');
+        ifs.read(buf.data(), static_cast<std::streamsize>(nbytes));
+        if (!ifs) return false;
+        std::ofstream ofs(tok_file, std::ios::binary | std::ios::trunc);
+        ofs.write(buf.data(), static_cast<std::streamsize>(nbytes));
+        if (!ofs) return false;
+    }
+    out_tok_json_path = tok_file.string();
+    return true;
+}
+
+// ---------- 1. Generic Tokenizer Codec (`importcpp "tokenizer";`) ----------
+struct GenericTokenizerHandle {
+    std::mutex mu;
+    struct CachedTok {
+        ByteBpeTokenizer tok;
+        int32_t          bos_id = -1;
+    };
+    std::unordered_map<std::string, CachedTok> cache;
+
+    bool get_or_load(const std::string& path, CachedTok*& out_ct, std::string& out_err) {
+        namespace fs = std::filesystem;
+        auto it = cache.find(path);
+        if (it != cache.end()) {
+            out_ct = &it->second;
+            return true;
+        }
+        CachedTok ct;
+        bool ok = false;
+        std::error_code ec;
+        if (!path.empty() && fs::exists(path, ec)) {
+            if (fs::is_regular_file(path, ec)) {
+                const std::string ext = to_lower_ascii(fs::path(path).extension().string());
+                if (ext == ".json") {
+                    ok = ct.tok.load_hf_tokenizer_json(path);
+                } else if (ext == ".safetensors") {
+                    std::string extracted;
+                    if (extract_safetensors_embedded_tokenizer(path, extracted, ct.bos_id)) {
+                        ok = ct.tok.load_hf_tokenizer_json(extracted);
+                    }
+                    if (!ok) {
+                        const std::string parent = fs::path(path).parent_path().string();
+                        ok = ct.tok.load_hf_tokenizer_json(parent) ||
+                             ct.tok.load_hf_vocab_merges(parent) ||
+                             ct.tok.load_tiktoken(parent);
+                    }
+                } else {
+                    io::ParsedModel meta;
+                    if (io::inspect_model_metadata_file(path, meta, nullptr) && !meta.vocab.tokens.empty()) {
+                        ct.tok.init(meta.vocab);
+                        ct.bos_id = meta.vocab.bos_id;
+                        ok = true;
+                    } else {
+                        const std::string parent = fs::path(path).parent_path().string();
+                        ok = ct.tok.load_hf_tokenizer_json(parent) ||
+                             ct.tok.load_hf_vocab_merges(parent) ||
+                             ct.tok.load_tiktoken(parent);
+                    }
+                }
+            } else if (fs::is_directory(path, ec)) {
+                ok = ct.tok.load_hf_tokenizer_json(path) ||
+                     ct.tok.load_hf_vocab_merges(path) ||
+                     ct.tok.load_tiktoken(path);
+            }
+        }
+        if (!ok) {
+            out_err = "Generic tokenizer codec failed to load vocabulary from '" + path + "'";
+            return false;
+        }
+        auto [ins_it, _] = cache.emplace(path, std::move(ct));
+        out_ct = &ins_it->second;
+        return true;
+    }
+};
+
+llmoo_codec_handle_t* gen_tok_create(const char*, size_t, const llmoo_codec_host_api_v1*) {
+    return reinterpret_cast<llmoo_codec_handle_t*>(new GenericTokenizerHandle());
+}
+void gen_tok_destroy(llmoo_codec_handle_t* h) {
+    delete reinterpret_cast<GenericTokenizerHandle*>(h);
+}
+int32_t gen_tok_process(llmoo_codec_handle_t*          h,
+                        const llmoo_c_tensor_view_t*   inputs,
+                        size_t                         n_inputs,
+                        const char*                    params_json,
+                        size_t                         params_len,
+                        const llmoo_codec_host_api_v1*,
+                        llmoo_codec_tensor_sink_fn     out_sink,
+                        void*                          out_ctx,
+                        llmoo_c_bytes_sink_fn          err_sink,
+                        void*                          err_ctx) {
+    auto* th = reinterpret_cast<GenericTokenizerHandle*>(h);
+    if (!th || !out_sink) return 0;
+    nlohmann::json params = nlohmann::json::object();
+    if (params_json && params_len > 0) {
+        auto parsed = nlohmann::json::parse(params_json, params_json + params_len, nullptr, false);
+        if (parsed.is_object()) params = std::move(parsed);
+    }
+
+    const std::string mode       = params.value("mode", "encode");
+    const std::string model_path = params.value("model_path",
+                                                params.value("tokenizer_path",
+                                                             params.value("weights", "")));
+    std::lock_guard<std::mutex> lk(th->mu);
+    GenericTokenizerHandle::CachedTok* ct = nullptr;
+    std::string err;
+    if (!th->get_or_load(model_path, ct, err)) {
+        emit_c_err(err_sink, err_ctx, err);
+        return 0;
+    }
+
+    if (mode == "decode") {
+        std::vector<int32_t> ids;
+        if (n_inputs > 0 && inputs && inputs[0].data && inputs[0].byte_size > 0) {
+            if (inputs[0].dtype == static_cast<int32_t>(DType::I32)) {
+                const size_t n = inputs[0].byte_size / sizeof(int32_t);
+                ids.resize(n);
+                std::memcpy(ids.data(), inputs[0].data, n * sizeof(int32_t));
+            } else {
+                const size_t n = inputs[0].byte_size / sizeof(float);
+                const auto* fp = reinterpret_cast<const float*>(inputs[0].data);
+                ids.resize(n);
+                for (size_t i = 0; i < n; ++i) ids[i] = static_cast<int32_t>(std::lround(fp[i]));
+            }
+        }
+        std::string text;
+        for (int32_t id : ids) {
+            const String piece = ct->tok.decode_token(id);
+            text.append(piece.c_str(), piece.size());
+        }
+        const int64_t dims[1] = {static_cast<int64_t>(text.size())};
+        return out_sink(out_ctx, "text", dims, 1, kCodecDTypeBytes, text.data(), text.size());
+    }
+
+    // mode == "encode"
+    std::string text = params.value("text", "");
+    if (text.empty() && n_inputs > 0 && inputs && inputs[0].data && inputs[0].byte_size > 0) {
+        text.assign(reinterpret_cast<const char*>(inputs[0].data), inputs[0].byte_size);
+    }
+    if (params.value("strip", false)) {
+        text = trim_ascii(text);
+    }
+    const bool add_bos     = params.value("add_bos", false);
+    const int  explicit_bos = params.value("bos_id", -1);
+    const int  max_len     = params.value("max_len", 0);
+    const int  fallback_id = params.value("fallback_id", -1);
+
+    std::vector<int32_t> ids = ct->tok.encode(String(text), /*add_bos=*/false);
+    if (add_bos) {
+        const int32_t bos = (explicit_bos >= 0) ? static_cast<int32_t>(explicit_bos) : ct->bos_id;
+        if (bos >= 0 && (ids.empty() || ids[0] != bos)) {
+            ids.insert(ids.begin(), bos);
+        }
+    }
+    if (ids.empty() && fallback_id >= 0) {
+        ids.push_back(static_cast<int32_t>(fallback_id));
+    }
+    if (max_len > 0 && static_cast<int>(ids.size()) > max_len) {
+        ids.resize(static_cast<size_t>(max_len));
+    }
+    const int64_t dims[2] = {1, static_cast<int64_t>(ids.size())};
+    return out_sink(out_ctx, "tokens", dims, 2, static_cast<int32_t>(DType::I32),
+                    ids.data(), ids.size() * sizeof(int32_t));
+}
+
+// ---------- 2. Generic Video Muxer Codec (`importcpp "video_muxer";`) ----------
+struct GenericStatelessCodecHandle { int dummy = 0; };
+
+llmoo_codec_handle_t* gen_stateless_create(const char*, size_t, const llmoo_codec_host_api_v1*) {
+    return reinterpret_cast<llmoo_codec_handle_t*>(new GenericStatelessCodecHandle());
+}
+void gen_stateless_destroy(llmoo_codec_handle_t* h) {
+    delete reinterpret_cast<GenericStatelessCodecHandle*>(h);
+}
+
+std::vector<uint8_t> encode_wav_pcm16_interleaved(const float* pcm, int channels, size_t n_samples, int sample_rate) {
+    const uint16_t num_ch      = static_cast<uint16_t>(std::clamp(channels, 1, 2));
+    const uint16_t bits        = 16;
+    const uint32_t data_bytes  = static_cast<uint32_t>(n_samples * num_ch * 2);
+    const uint32_t riff_size   = 36 + data_bytes;
+    const uint32_t fmt_size    = 16;
+    const uint16_t audio_fmt   = 1;
+    const uint32_t sr32        = static_cast<uint32_t>(std::max(8000, sample_rate));
+    const uint32_t byte_rate   = sr32 * num_ch * 2;
+    const uint16_t block_align = num_ch * 2;
+
+    std::vector<uint8_t> out(44u + data_bytes);
+    auto wr = [&](size_t off, const void* src, size_t sz) { std::memcpy(out.data() + off, src, sz); };
+    wr(0,  "RIFF", 4);
+    wr(4,  &riff_size, 4);
+    wr(8,  "WAVEfmt ", 8);
+    wr(16, &fmt_size, 4);
+    wr(20, &audio_fmt, 2);
+    wr(22, &num_ch, 2);
+    wr(24, &sr32, 4);
+    wr(28, &byte_rate, 4);
+    wr(32, &block_align, 2);
+    wr(34, &bits, 2);
+    wr(36, "data", 4);
+    wr(40, &data_bytes, 4);
+
+    auto* dst = reinterpret_cast<int16_t*>(out.data() + 44u);
+    if (num_ch == 1) {
+        for (size_t i = 0; i < n_samples; ++i) {
+            const float v = std::isfinite(pcm[i]) ? std::clamp(pcm[i], -1.0f, 1.0f) : 0.0f;
+            dst[i] = static_cast<int16_t>(std::lround(v * 32767.0f));
+        }
+    } else {
+        const float* ch0 = pcm;
+        const float* ch1 = pcm + n_samples;
+        for (size_t i = 0; i < n_samples; ++i) {
+            const float v0 = std::isfinite(ch0[i]) ? std::clamp(ch0[i], -1.0f, 1.0f) : 0.0f;
+            const float v1 = std::isfinite(ch1[i]) ? std::clamp(ch1[i], -1.0f, 1.0f) : 0.0f;
+            dst[i * 2 + 0] = static_cast<int16_t>(std::lround(v0 * 32767.0f));
+            dst[i * 2 + 1] = static_cast<int16_t>(std::lround(v1 * 32767.0f));
+        }
+    }
+    return out;
+}
+
+int32_t gen_video_muxer_process(llmoo_codec_handle_t*,
+                                const llmoo_c_tensor_view_t*   inputs,
+                                size_t                         n_inputs,
+                                const char*                    params_json,
+                                size_t                         params_len,
+                                const llmoo_codec_host_api_v1*,
+                                llmoo_codec_tensor_sink_fn     out_sink,
+                                void*                          out_ctx,
+                                llmoo_c_bytes_sink_fn          err_sink,
+                                void*                          err_ctx) {
+    if (!out_sink || !inputs || n_inputs == 0 || !inputs[0].data) {
+        emit_c_err(err_sink, err_ctx, "video_muxer requires RGB float32 tensor as input 0");
+        return 0;
+    }
+    nlohmann::json params = nlohmann::json::object();
+    if (params_json && params_len > 0) {
+        auto parsed = nlohmann::json::parse(params_json, params_json + params_len, nullptr, false);
+        if (parsed.is_object()) params = std::move(parsed);
+    }
+
+    const auto& rgb_v = inputs[0];
+    int F = params.value("frames", 0);
+    int H = params.value("height", 0);
+    int W = params.value("width",  0);
+    if (rgb_v.n_dims == 4) {
+        if (F <= 0) F = static_cast<int>(rgb_v.dims[0]);
+        if (H <= 0) H = static_cast<int>(rgb_v.dims[1]);
+        if (W <= 0) W = static_cast<int>(rgb_v.dims[2]);
+    } else if (rgb_v.n_dims == 3) {
+        if (F <= 0) F = 1;
+        if (H <= 0) H = static_cast<int>(rgb_v.dims[0]);
+        if (W <= 0) W = static_cast<int>(rgb_v.dims[1]);
+    }
+    const size_t total_f32 = rgb_v.byte_size / sizeof(float);
+    if (F <= 0 || H <= 0 || W <= 0 || total_f32 < static_cast<size_t>(F) * H * W * 3u) {
+        emit_c_err(err_sink, err_ctx, "video_muxer: invalid RGB frame dimensions");
+        return 0;
+    }
+    const float fps         = params.value("fps", 24.0f);
+    const int   crf         = params.value("crf", 18);
+    const int   sample_rate = params.value("sample_rate", 32000);
+    const std::string out_path = params.value("out_path", "");
+
+#if defined(__EMSCRIPTEN__)
+    emit_c_err(err_sink, err_ctx, "video_muxer ffmpeg pipe is unavailable in WASM");
+    return 0;
+#else
+    namespace fs = std::filesystem;
+    static std::atomic<uint64_t> s_seq{1};
+    std::error_code ec;
+    const fs::path tdir = fs::temp_directory_path(ec) / "llmoo_muxer_tmp";
+    fs::create_directories(tdir, ec);
+    const uint64_t seq = s_seq.fetch_add(1);
+    const std::string tmp_mp4 = (tdir / ("mux_" + std::to_string(seq) + ".mp4")).string();
+    std::string tmp_wav;
+
+    if (n_inputs >= 2 && inputs[1].data && inputs[1].byte_size >= sizeof(float)) {
+        const auto& av = inputs[1];
+        int ch = 1;
+        size_t ns = av.byte_size / sizeof(float);
+        if (av.n_dims >= 2 && av.dims[0] == 2) {
+            ch = 2;
+            ns = static_cast<size_t>(av.dims[1]);
+        }
+        if (ns > 0) {
+            auto wav_bytes = encode_wav_pcm16_interleaved(
+                reinterpret_cast<const float*>(av.data), ch, ns, sample_rate);
+            tmp_wav = (tdir / ("mux_" + std::to_string(seq) + ".wav")).string();
+            std::ofstream wfs(tmp_wav, std::ios::binary | std::ios::trunc);
+            wfs.write(reinterpret_cast<const char*>(wav_bytes.data()),
+                      static_cast<std::streamsize>(wav_bytes.size()));
+        }
+    }
+
+    std::ostringstream cmd;
+    cmd << "ffmpeg -y -v error -f rawvideo -pix_fmt rgb24 -s " << W << "x" << H
+        << " -r " << fps << " -i - ";
+    if (!tmp_wav.empty()) cmd << "-i '" << tmp_wav << "' ";
+    cmd << "-c:v libx264 -preset veryfast -crf " << crf << " -pix_fmt yuv420p ";
+    if (!tmp_wav.empty()) cmd << "-c:a aac -b:a 192k -shortest ";
+    cmd << "-movflags +faststart '" << tmp_mp4 << "'";
+
+    FILE* pipe = ::popen(cmd.str().c_str(), "w");
+    if (!pipe) {
+        if (!tmp_wav.empty()) fs::remove(tmp_wav, ec);
+        emit_c_err(err_sink, err_ctx, "video_muxer: failed to spawn ffmpeg");
+        return 0;
+    }
+
+    const float* rgb = reinterpret_cast<const float*>(rgb_v.data);
+    const size_t frame_elems = static_cast<size_t>(H) * static_cast<size_t>(W) * 3u;
+    std::vector<uint8_t> u8(frame_elems);
+    for (int f = 0; f < F; ++f) {
+        const float* src = rgb + static_cast<size_t>(f) * frame_elems;
+        for (size_t i = 0; i < frame_elems; ++i) {
+            const float v = std::clamp(src[i] * 255.0f, 0.0f, 255.0f);
+            u8[i] = static_cast<uint8_t>(std::lround(v));
+        }
+        if (std::fwrite(u8.data(), 1, frame_elems, pipe) != frame_elems) {
+            ::pclose(pipe);
+            fs::remove(tmp_mp4, ec);
+            if (!tmp_wav.empty()) fs::remove(tmp_wav, ec);
+            emit_c_err(err_sink, err_ctx, "video_muxer: ffmpeg write failed");
+            return 0;
+        }
+    }
+    const int rc = ::pclose(pipe);
+    if (!tmp_wav.empty()) fs::remove(tmp_wav, ec);
+    if (rc != 0) {
+        fs::remove(tmp_mp4, ec);
+        emit_c_err(err_sink, err_ctx, "video_muxer: ffmpeg exited with status " + std::to_string(rc));
+        return 0;
+    }
+
+    std::ifstream ifs(tmp_mp4, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        fs::remove(tmp_mp4, ec);
+        emit_c_err(err_sink, err_ctx, "video_muxer: failed to read muxed mp4");
+        return 0;
+    }
+    const auto sz = ifs.tellg();
+    std::vector<uint8_t> mp4_bytes(static_cast<size_t>(std::max<std::streamoff>(0, sz)));
+    ifs.seekg(0, std::ios::beg);
+    if (!mp4_bytes.empty()) ifs.read(reinterpret_cast<char*>(mp4_bytes.data()), sz);
+    ifs.close();
+
+    if (!out_path.empty()) {
+        if (fs::path(out_path).has_parent_path()) fs::create_directories(fs::path(out_path).parent_path(), ec);
+        fs::copy_file(tmp_mp4, out_path, fs::copy_options::overwrite_existing, ec);
+    }
+    fs::remove(tmp_mp4, ec);
+
+    const int64_t dims[1] = {static_cast<int64_t>(mp4_bytes.size())};
+    return out_sink(out_ctx, "mp4", dims, 1, kCodecDTypeBytes, mp4_bytes.data(), mp4_bytes.size());
+#endif
+}
+
+// ---------- 3. Generic Image Codec (`importcpp "image_codec";`) ----------
+int32_t gen_image_codec_process(llmoo_codec_handle_t*,
+                                const llmoo_c_tensor_view_t*   inputs,
+                                size_t                         n_inputs,
+                                const char*                    params_json,
+                                size_t                         params_len,
+                                const llmoo_codec_host_api_v1*,
+                                llmoo_codec_tensor_sink_fn     out_sink,
+                                void*                          out_ctx,
+                                llmoo_c_bytes_sink_fn          err_sink,
+                                void*                          err_ctx) {
+    if (!out_sink || !inputs || n_inputs == 0 || !inputs[0].data) {
+        emit_c_err(err_sink, err_ctx, "image_codec requires input tensor or bytes");
+        return 0;
+    }
+    nlohmann::json params = nlohmann::json::object();
+    if (params_json && params_len > 0) {
+        auto parsed = nlohmann::json::parse(params_json, params_json + params_len, nullptr, false);
+        if (parsed.is_object()) params = std::move(parsed);
+    }
+    const std::string mode = params.value("mode", "encode");
+    if (mode == "decode" || mode == "decode_png") {
+        std::string raw(reinterpret_cast<const char*>(inputs[0].data), inputs[0].byte_size);
+        media::ImageInfo info;
+        if (!media::inspect_or_decode_image(raw, info) || info.width <= 0 || info.height <= 0) {
+            emit_c_err(err_sink, err_ctx, "image_codec: failed to decode image bytes");
+            return 0;
+        }
+        const size_t n = static_cast<size_t>(info.height) * static_cast<size_t>(info.width) * 3u;
+        std::vector<float> rgb(n, 0.0f);
+        for (size_t i = 0; i < std::min(n, info.rgb.size()); ++i) {
+            rgb[i] = static_cast<float>(info.rgb[i]) / 255.0f;
+        }
+        const int64_t dims[3] = {info.height, info.width, 3};
+        return out_sink(out_ctx, "rgb", dims, 3, static_cast<int32_t>(DType::F32),
+                        rgb.data(), rgb.size() * sizeof(float));
+    }
+
+    // mode == "encode" / "encode_png"
+    const auto& v = inputs[0];
+    int F = 1, H = params.value("height", 0), W = params.value("width", 0);
+    if (v.n_dims == 4) {
+        F = static_cast<int>(v.dims[0]);
+        if (H <= 0) H = static_cast<int>(v.dims[1]);
+        if (W <= 0) W = static_cast<int>(v.dims[2]);
+    } else if (v.n_dims == 3) {
+        if (H <= 0) H = static_cast<int>(v.dims[0]);
+        if (W <= 0) W = static_cast<int>(v.dims[1]);
+    }
+    const size_t frame_elems = static_cast<size_t>(std::max(1, H)) * static_cast<size_t>(std::max(1, W)) * 3u;
+    const size_t total_f32 = v.byte_size / sizeof(float);
+    if (H <= 0 || W <= 0 || total_f32 < frame_elems) {
+        emit_c_err(err_sink, err_ctx, "image_codec: invalid RGB dimensions for PNG encoding");
+        return 0;
+    }
+    const int avail_f = std::max(1, static_cast<int>(total_f32 / frame_elems));
+    int frame_idx = params.value("frame_idx", -1);
+    if (frame_idx < 0) frame_idx = avail_f + frame_idx;
+    frame_idx = std::clamp(frame_idx, 0, avail_f - 1);
+
+    const float* fp = reinterpret_cast<const float*>(v.data) + static_cast<size_t>(frame_idx) * frame_elems;
+    std::vector<uint8_t> u8(frame_elems);
+    for (size_t i = 0; i < frame_elems; ++i) {
+        u8[i] = static_cast<uint8_t>(std::lround(std::clamp(fp[i] * 255.0f, 0.0f, 255.0f)));
+    }
+    std::string png = media::encode_rgb_png(u8, W, H);
+    const int64_t dims[1] = {static_cast<int64_t>(png.size())};
+    return out_sink(out_ctx, "png", dims, 1, kCodecDTypeBytes, png.data(), png.size());
+}
+
+// ---------- 4. Generic Audio Codec (`importcpp "audio_codec";`) ----------
+int32_t gen_audio_codec_process(llmoo_codec_handle_t*,
+                                const llmoo_c_tensor_view_t*   inputs,
+                                size_t                         n_inputs,
+                                const char*                    params_json,
+                                size_t                         params_len,
+                                const llmoo_codec_host_api_v1*,
+                                llmoo_codec_tensor_sink_fn     out_sink,
+                                void*                          out_ctx,
+                                llmoo_c_bytes_sink_fn          err_sink,
+                                void*                          err_ctx) {
+    if (!out_sink || !inputs || n_inputs == 0 || !inputs[0].data) {
+        emit_c_err(err_sink, err_ctx, "audio_codec requires input tensor or WAV bytes");
+        return 0;
+    }
+    nlohmann::json params = nlohmann::json::object();
+    if (params_json && params_len > 0) {
+        auto parsed = nlohmann::json::parse(params_json, params_json + params_len, nullptr, false);
+        if (parsed.is_object()) params = std::move(parsed);
+    }
+    const std::string mode = params.value("mode", "encode_wav");
+    if (mode == "decode_wav") {
+        const int target_sr = params.value("sample_rate", 16000);
+        std::string raw(reinterpret_cast<const char*>(inputs[0].data), inputs[0].byte_size);
+        media::WavAudio wav;
+        if (!media::read_wav_bytes(raw, wav, target_sr)) {
+            emit_c_err(err_sink, err_ctx, "audio_codec: failed to decode WAV bytes");
+            return 0;
+        }
+        const int64_t dims[2] = {1, static_cast<int64_t>(wav.samples.size())};
+        return out_sink(out_ctx, "pcm", dims, 2, static_cast<int32_t>(DType::F32),
+                        wav.samples.data(), wav.samples.size() * sizeof(float));
+    }
+    if (mode == "log_mel") {
+        const int sr = params.value("sample_rate", 16000);
+        const size_t n = inputs[0].byte_size / sizeof(float);
+        std::vector<float> pcm(n);
+        if (n > 0) std::memcpy(pcm.data(), inputs[0].data, n * sizeof(float));
+        int n_frames = 0;
+        std::vector<float> mel = media::compute_log_mel_80(pcm, n_frames, sr);
+        const int64_t dims[3] = {1, n_frames, 80};
+        return out_sink(out_ctx, "mel", dims, 3, static_cast<int32_t>(DType::F32),
+                        mel.data(), mel.size() * sizeof(float));
+    }
+
+    // mode == "encode_wav"
+    const int sr = params.value("sample_rate", 32000);
+    int ch = params.value("channels", 0);
+    size_t ns = inputs[0].byte_size / sizeof(float);
+    if (ch <= 0) {
+        if (inputs[0].n_dims >= 2 && inputs[0].dims[0] == 2) {
+            ch = 2;
+            ns = static_cast<size_t>(inputs[0].dims[1]);
+        } else {
+            ch = 1;
+        }
+    } else if (ch == 2) {
+        ns /= 2u;
+    }
+    auto wav_bytes = encode_wav_pcm16_interleaved(
+        reinterpret_cast<const float*>(inputs[0].data), ch, ns, sr);
+    const int64_t dims[1] = {static_cast<int64_t>(wav_bytes.size())};
+    return out_sink(out_ctx, "wav", dims, 1, kCodecDTypeBytes, wav_bytes.data(), wav_bytes.size());
+}
+
+bool is_cpp_source_ext(const std::string& p) {
+    return ends_with_ci(p, ".cpp") || ends_with_ci(p, ".cc") || ends_with_ci(p, ".cxx") || ends_with_ci(p, ".c");
+}
+
+bool compile_cpp_codec_source_to_dso(const std::string& src_path,
+                                     std::string&       out_dso_path,
+                                     std::string*       out_err) {
+#if defined(__EMSCRIPTEN__) || defined(_WIN32)
+    (void)src_path; (void)out_dso_path;
+    if (out_err) *out_err = "On-demand .cpp codec compilation is unsupported on this platform";
+    return false;
+#else
+    namespace fs = std::filesystem;
+    std::ifstream ifs(src_path, std::ios::binary);
+    if (!ifs) {
+        if (out_err) *out_err = "Cannot open C++ codec source file: " + src_path;
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string src_text = oss.str();
+
+    std::string inc_dir;
+#ifdef LLMOO_SOURCE_DIR
+    inc_dir = std::string(LLMOO_SOURCE_DIR) + "/include";
+#endif
+    if (inc_dir.empty() || !fs::is_directory(inc_dir)) {
+        std::error_code ec;
+        if (fs::is_directory("include/llmoo", ec)) inc_dir = fs::weakly_canonical("include", ec).string();
+    }
+
+    const uint64_t h = fnv1a_64_bytes(src_text.data(), src_text.size(),
+                                      fnv1a_64_bytes(inc_dir.data(), inc_dir.size()));
+    std::error_code ec;
+    const fs::path cache_dir = fs::path(expand_tilde("~/.llmoo/codec_cache"));
+    fs::create_directories(cache_dir, ec);
+#if defined(__APPLE__)
+    const char* ext = ".dylib";
+#else
+    const char* ext = ".so";
+#endif
+    const fs::path dso_path = cache_dir / ("codec_" + hex_u64(h) + ext);
+    if (fs::is_regular_file(dso_path, ec) && fs::file_size(dso_path, ec) > 0) {
+        out_dso_path = dso_path.string();
+        return true;
+    }
+
+    const fs::path tmp_dso = cache_dir / ("codec_" + hex_u64(h) + ".tmp" + ext);
+    const bool is_c = ends_with_ci(src_path, ".c");
+    std::ostringstream cmd;
+    cmd << (is_c ? "cc -std=c99 " : "c++ -std=c++20 ")
+        << "-O3 -shared -fPIC ";
+    if (!inc_dir.empty()) cmd << "-I'" << inc_dir << "' ";
+    cmd << "'" << src_path << "' -o '" << tmp_dso.string() << "' 2>&1";
+
+    FILE* p = ::popen(cmd.str().c_str(), "r");
+    if (!p) {
+        if (out_err) *out_err = "Failed to invoke compiler for C++ codec: " + src_path;
+        return false;
+    }
+    std::string build_log;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), p)) build_log += buf;
+    const int rc = ::pclose(p);
+    if (rc != 0) {
+        fs::remove(tmp_dso, ec);
+        if (out_err) *out_err = "Failed to compile C++ codec '" + src_path + "':\n" + build_log;
+        return false;
+    }
+    fs::rename(tmp_dso, dso_path, ec);
+    if (ec) {
+        out_dso_path = tmp_dso.string();
+    } else {
+        out_dso_path = dso_path.string();
+    }
+    return true;
+#endif
+}
+
+} // namespace
+
+const llmoo_codec_plugin_v1* builtin_generic_tokenizer_codec_plugin() {
+    static const llmoo_codec_plugin_v1 kPlugin = {
+        LLMOO_CODEC_PLUGIN_ABI_VERSION,
+        sizeof(llmoo_codec_plugin_v1),
+        "tokenizer",
+        "Generic Multi-Format Tokenizer (HF/GGUF/Tiktoken/Safetensors)",
+        LLMOO_CODEC_ROLE_BOTH,
+        LLMOO_CODEC_MODALITY_TEXT_COND,
+        "",
+        10,
+        &gen_tok_create,
+        &gen_tok_destroy,
+        nullptr,
+        &gen_tok_process,
+    };
+    return &kPlugin;
+}
+
+const llmoo_codec_plugin_v1* builtin_generic_video_muxer_codec_plugin() {
+    static const llmoo_codec_plugin_v1 kPlugin = {
+        LLMOO_CODEC_PLUGIN_ABI_VERSION,
+        sizeof(llmoo_codec_plugin_v1),
+        "video_muxer",
+        "Generic Video+Audio MP4 Muxer",
+        LLMOO_CODEC_ROLE_DECODER,
+        LLMOO_CODEC_MODALITY_VIDEO_LATENT_VAE,
+        "",
+        10,
+        &gen_stateless_create,
+        &gen_stateless_destroy,
+        nullptr,
+        &gen_video_muxer_process,
+    };
+    return &kPlugin;
+}
+
+const llmoo_codec_plugin_v1* builtin_generic_image_codec_plugin() {
+    static const llmoo_codec_plugin_v1 kPlugin = {
+        LLMOO_CODEC_PLUGIN_ABI_VERSION,
+        sizeof(llmoo_codec_plugin_v1),
+        "image_codec",
+        "Generic PNG Image Encoder/Decoder",
+        LLMOO_CODEC_ROLE_BOTH,
+        LLMOO_CODEC_MODALITY_IMAGE_LATENT_VAE,
+        "",
+        10,
+        &gen_stateless_create,
+        &gen_stateless_destroy,
+        nullptr,
+        &gen_image_codec_process,
+    };
+    return &kPlugin;
+}
+
+const llmoo_codec_plugin_v1* builtin_generic_audio_codec_plugin() {
+    static const llmoo_codec_plugin_v1 kPlugin = {
+        LLMOO_CODEC_PLUGIN_ABI_VERSION,
+        sizeof(llmoo_codec_plugin_v1),
+        "audio_codec",
+        "Generic WAV PCM16 & Log-Mel Audio Codec",
+        LLMOO_CODEC_ROLE_BOTH,
+        LLMOO_CODEC_MODALITY_AUDIO_VOCODER,
+        "",
+        10,
+        &gen_stateless_create,
+        &gen_stateless_destroy,
+        nullptr,
+        &gen_audio_codec_process,
+    };
+    return &kPlugin;
+}
+
+bool resolve_importcpp_codec(const std::string& spec_raw,
+                             const std::string& base_dir,
+                             CodecPluginInfo&   out_info,
+                             std::string*       out_err) {
+    namespace fs = std::filesystem;
+    const std::string spec = trim_ascii(spec_raw);
+    if (spec.empty()) {
+        if (out_err) *out_err = "Empty importcpp codec specification";
+        return false;
+    }
+
+    // 1. Canonical built-in generic aliases
+    const std::string low = to_lower_ascii(spec);
+    std::string canonical_id = low;
+    if (low == "text_tokenizer" || low == "bpe_tokenizer" || low == "hf_tokenizer") canonical_id = "tokenizer";
+    else if (low == "mp4_muxer" || low == "mp4_encoder" || low == "mp4_codec")    canonical_id = "video_muxer";
+    else if (low == "png_codec" || low == "png_encoder")                           canonical_id = "image_codec";
+    else if (low == "wav_codec" || low == "audio_dsp")                             canonical_id = "audio_codec";
+
+    // 2. Check for .cpp / .c source file path (JIT-compiled & cached via C99 ABI v1)
+    if (is_cpp_source_ext(spec)) {
+        std::error_code ec;
+        fs::path cand(expand_tilde(spec));
+        if (!cand.is_absolute() && !base_dir.empty()) {
+            fs::path rel = (fs::path(base_dir) / cand).lexically_normal();
+            if (fs::is_regular_file(rel, ec)) cand = rel;
+        }
+        if (!fs::is_regular_file(cand, ec)) {
+            if (out_err) *out_err = "Cannot find C++ codec source '" + spec + "'";
+            return false;
+        }
+        std::string dso_path;
+        if (!compile_cpp_codec_source_to_dso(cand.string(), dso_path, out_err)) {
+            return false;
+        }
+        return load_codec_plugin_from_path(dso_path, &out_info, out_err);
+    }
+
+    // 3. Check for explicit .dylib/.so/.dll path relative to base_dir or CWD
+    if (looks_like_library_path(spec)) {
+        std::error_code ec;
+        fs::path cand(expand_tilde(spec));
+        if (!cand.is_absolute() && !base_dir.empty()) {
+            fs::path rel = (fs::path(base_dir) / cand).lexically_normal();
+            if (fs::is_regular_file(rel, ec)) cand = rel;
+        }
+        return load_codec_plugin_from_path(cand.string(), &out_info, out_err);
+    }
+
+    // 4. Resolve by registered plugin ID (dynamic plugins take priority over static built-ins)
+    return resolve_codec_for_arch("*", 0, 0, canonical_id, out_info, out_err);
 }
 
 } // namespace llmoo
