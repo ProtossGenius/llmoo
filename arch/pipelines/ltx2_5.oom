@@ -1,0 +1,575 @@
+#!/usr/bin/env llmoo
+
+@pipeline("ltx-2.5", "ltx2_5")
+@service("video", endpoint="/v1/videos/generations", width=768, height=448, frames=49, fps=24)
+@bundle(match=[
+    "diffusion_models/*ltx-2.5*.safetensors",
+    "diffusion_models/*ltx2_5*.safetensors",
+    "diffusion_models/*ltx2*.safetensors",
+    "*ltx-2.5*.safetensors"
+])
+
+import "../ltx2_5_text_encoder.oom" as ltx_te;
+import "../ltx2_5_connector.oom" as ltx_conn;
+import "../ltx2_5_video.oom" as ltx_dit;
+import "../ltx2_5_upsampler.oom" as ltx_up;
+import "../ltx2_5_vae.oom" as ltx_vae;
+
+importcpp "tokenizer" as tok;
+importcpp "image_codec" as img_codec;
+importcpp "video_muxer" as muxer;
+
+weights te_w("text_encoders/*gemma*.safetensors|text_encoders/*.safetensors", residency="resident", optional=true);
+weights dit_w("diffusion_models/*ltx-2.5*.safetensors|diffusion_models/*ltx2_5*.safetensors|diffusion_models/*ltx2*.safetensors|*ltx-2.5*.safetensors", residency="resident");
+weights up_w("latent_upscale_models/*.safetensors", residency="resident", optional=true);
+weights vae_w("vae/*video*.safetensors|vae/*vae*.safetensors|vae/*.safetensors", residency="resident", optional=true);
+
+module text_encoder = ltx_te(
+    weights=te_w,
+    slice_last_token=false,
+    n_embd=3840,
+    n_layer=48,
+    n_vocab=262144,
+    n_ff=15360,
+    n_head=16,
+    swa_kv=8,
+    swa_hd=256,
+    glo_kv=1,
+    glo_hd=512,
+    head_dim=256,
+    n_head_kv=8
+);
+module video_conn = ltx_conn(weights=dit_w, is_audio=false);
+module audio_conn = ltx_conn(weights=dit_w, is_audio=true);
+module dit        = ltx_dit(weights=dit_w);
+module upsampler  = ltx_up(weights=up_w);
+module video_vae  = ltx_vae(weights=vae_w);
+
+fn audio_latent_frames(duration_sec: float) -> int {
+    let audio_fps = 16000.0 / (160.0 * 4.0);
+    return max(1, round(duration_sec * audio_fps));
+}
+
+fn make_sinusoidal_256(t_vals: tensor) -> tensor {
+    let m = t_vals.shape(0);
+    let scale = -log(10000.0) / 128.0;
+    let freq = exp(arange(0, 128) * scale);
+    let ang = reshape(t_vals, [m, 1]) * reshape(freq, [1, 128]);
+    return concat(cos(ang), sin(ang), axis=1);
+}
+
+fn connector_1d_rope(seq_len: int, inner_dim: int) -> (f32[..], f32[..]) {
+    let half = inner_dim / 2;
+    let frac = arange(0, half) / float(max(1, half - 1));
+    let freq = pow(10000.0, frac) * 1.5707963267948966;
+    let s = reshape((arange(0, seq_len) / 4096.0) * 2.0 - 1.0, [seq_len, 1]);
+    let ang = s * reshape(freq, [1, half]);
+    return (cos(ang), sin(ang));
+}
+
+fn encode_prompt_cached(raw_prompt: string) -> (f32[..], f32[..]) {
+    let trimmed = raw_prompt.trim();
+    let ckey = "ltx_prompt:" + trimmed;
+    if cache_has(ckey) {
+        let cached = cache_get(ckey);
+        return (cached["v"], cached["a"]);
+    }
+
+    let bos_id = te_w.meta_int("text_config.bos_token_id", te_w.meta_int("bos_token_id", 2));
+    let ids = tok(trimmed, weights=te_w, strip=true, add_bos=true, bos_id=bos_id, max_len=1024);
+    let n_valid = ids.shape(1);
+
+    // Gemma4 Global Proportional RoPE (head_dim=512, partial_rotary_factor=0.25 -> 64 active angles)
+    let inv64 = pow(1000000.0, (-2.0 * arange(0, 64)) / 512.0);
+    let inv256 = concat(inv64, zeros([192]), axis=0);
+    let ang = reshape(arange(0, n_valid), [n_valid, 1]) * reshape(inv256, [1, 256]);
+    let glo_k_cos = cos(ang);
+    let glo_k_sin = sin(ang);
+    let glo_q_cos = reshape(repeat(reshape(glo_k_cos, [n_valid, 1, 256]), 16, axis=1), [n_valid, 4096]);
+    let glo_q_sin = reshape(repeat(reshape(glo_k_sin, [n_valid, 1, 256]), 16, axis=1), [n_valid, 4096]);
+
+    let (v_raw, a_raw) = text_encoder(ids, glo_q_cos, glo_q_sin, glo_k_cos, glo_k_sin);
+    let v_bf = round_bf16(v_raw);
+    let a_bf = round_bf16(a_raw);
+
+    let v_reg = dit_w.tensor("video_embeddings_connector.learnable_registers", zeros([128, 4096]));
+    let a_reg = dit_w.tensor("audio_embeddings_connector.learnable_registers", zeros([128, 2048]));
+    let mut v_pad = v_bf;
+    let mut a_pad = a_bf;
+    if n_valid < 1024 {
+        let v_rep = repeat(reshape(v_reg, [128, 4096]), 8, axis=0);
+        let a_rep = repeat(reshape(a_reg, [128, 2048]), 8, axis=0);
+        v_pad = concat(v_bf, slice(v_rep, n_valid, 1024 - n_valid, axis=0), axis=0);
+        a_pad = concat(a_bf, slice(a_rep, n_valid, 1024 - n_valid, axis=0), axis=0);
+    }
+
+    let (v_rc, v_rs) = connector_1d_rope(1024, 4096);
+    let (a_rc, a_rs) = connector_1d_rope(1024, 2048);
+    let v_ctx = video_conn(v_pad, v_rc, v_rs);
+    let a_ctx = audio_conn(a_pad, a_rc, a_rs);
+
+    cache_put(ckey, {"v": v_ctx, "a": a_ctx});
+    return (v_ctx, a_ctx);
+}
+
+fn compute_video_rope(T: int, H: int, W: int, fps: float) -> (f32[..], f32[..], f32[..], f32[..]) {
+    let L = T * H * W;
+    let half_pi = 1.5707963267948966;
+
+    // 1. Video 3D Split RoPE: inner_dim=4096, 682 freqs * 3 axes + 2 pad = 2048
+    let it = arange(0, T);
+    let t_start = clamp(it * 8.0 - 7.0, 0.0, 1000000.0) / fps;
+    let t_end = clamp((it + 1.0) * 8.0 - 7.0, 0.0, 1000000.0) / fps;
+    let s_t = ((0.5 * (t_start + t_end)) / 20.0) * 2.0 - 1.0;
+
+    let ih = arange(0, H);
+    let s_h = (((ih + 0.5) * 32.0) / 2048.0) * 2.0 - 1.0;
+
+    let iw = arange(0, W);
+    let s_w = (((iw + 0.5) * 32.0) / 2048.0) * 2.0 - 1.0;
+
+    let z3 = zeros([T, H, W, 1]);
+    let st_grid = reshape(s_t, [T, 1, 1, 1]) + z3;
+    let sh_grid = reshape(s_h, [1, H, 1, 1]) + z3;
+    let sw_grid = reshape(s_w, [1, 1, W, 1]) + z3;
+    let coords = reshape(concat(st_grid, sh_grid, sw_grid, axis=3), [L, 1, 3]);
+
+    let freq3 = reshape(pow(10000.0, arange(0, 682) / 681.0) * half_pi, [1, 682, 1]);
+    let ang3 = reshape(coords * freq3, [L, 2046]);
+    let v_cos = concat(ones([L, 2]), cos(ang3), axis=1);
+    let v_sin = concat(zeros([L, 2]), sin(ang3), axis=1);
+
+    // 2. Video Cross-Modal 1D Temporal RoPE: inner_dim=2048 -> 1024 freqs
+    let freq1 = reshape(pow(10000.0, arange(0, 1024) / 1023.0) * half_pi, [1, 1024]);
+    let ang_t = reshape(s_t, [T, 1]) * freq1;
+    let tc = repeat(repeat(reshape(cos(ang_t), [T, 1, 1, 1024]), H, axis=1), W, axis=2);
+    let ts = repeat(repeat(reshape(sin(ang_t), [T, 1, 1, 1024]), H, axis=1), W, axis=2);
+    let v_xcos = reshape(tc, [L, 1024]);
+    let v_xsin = reshape(ts, [L, 1024]);
+
+    return (v_cos, v_sin, v_xcos, v_xsin);
+}
+
+fn compute_audio_rope(T_aud: int) -> (f32[..], f32[..]) {
+    let half_pi = 1.5707963267948966;
+    let idx = arange(0, T_aud);
+    let t0 = clamp(idx * 4.0 - 3.0, 0.0, 1000000.0) * (160.0 / 16000.0);
+    let t1 = clamp((idx + 1.0) * 4.0 - 3.0, 0.0, 1000000.0) * (160.0 / 16000.0);
+    let s_t = ((0.5 * (t0 + t1)) / 20.0) * 2.0 - 1.0;
+
+    let freq = reshape(pow(10000.0, arange(0, 1024) / 1023.0) * half_pi, [1, 1024]);
+    let ang = reshape(s_t, [T_aud, 1]) * freq;
+    return (cos(ang), sin(ang));
+}
+
+fn euler_update_plain(sample: tensor, vel: tensor, clean: tensor, mask: tensor,
+                      sigma: float, sigma_next: float) -> tensor {
+    let dt = sigma_next - sigma;
+    let sf = round_bf16(sample);
+    let vf = round_bf16(vel);
+    let cf = round_bf16(clean);
+    let x0 = round_bf16(sf - vf * (mask * sigma));
+    let x0_post = x0 * mask + cf * (1.0 - mask);
+    let v_eff = (sf - x0_post) / sigma;
+    return round_bf16(sf + v_eff * dt);
+}
+
+fn euler_update_cfg(sample: tensor, vel_c: tensor, vel_u: tensor, clean: tensor,
+                    mask: tensor, carry_toks: int,
+                    sigma: float, sigma_next: float,
+                    cfg_scale: float, cfg_rescale: float) -> tensor {
+    let dt = sigma_next - sigma;
+    let g = cfg_scale - 1.0;
+    let L = sample.shape(0);
+    let sf = round_bf16(sample);
+    let vfc = round_bf16(vel_c);
+    let vfu = round_bf16(vel_u);
+    let cf = round_bf16(clean);
+    let t_tok = mask * sigma;
+    let xc = round_bf16(sf - vfc * t_tok);
+    let xu = round_bf16(sf - vfu * t_tok);
+    let xp = xc + (xc - xu) * g;
+
+    let mut rf = 1.0;
+    let active_len = L - carry_toks;
+    if cfg_rescale > 0.0 && active_len > 1 {
+        let act_c = slice(xc, carry_toks, active_len, axis=0);
+        let act_p = slice(xp, carry_toks, active_len, axis=0);
+        let std_c = std(act_c);
+        let std_p = std(act_p);
+        if std_p > 0.00000001 {
+            rf = cfg_rescale * (std_c / std_p) + (1.0 - cfg_rescale);
+        }
+    }
+
+    let rf_mask = mask * rf + (1.0 - mask);
+    let x0 = round_bf16(xp * rf_mask);
+    let x0_post = x0 * mask + cf * (1.0 - mask);
+    let v_eff = (sf - x0_post) / sigma;
+    return round_bf16(sf + v_eff * dt);
+}
+
+fn run_dit_loop(
+    v_lat_in: tensor, v_clean: tensor, v_mask: tensor, v_carry_toks: int,
+    a_lat_in: tensor, a_clean: tensor, a_mask: tensor, a_carry_toks: int,
+    first_frame_toks: int,
+    v_cos: tensor, v_sin: tensor, v_xcos: tensor, v_xsin: tensor,
+    a_cos: tensor, a_sin: tensor,
+    v_ctx: tensor, a_ctx: tensor,
+    use_cfg: bool, neg_v_ctx: tensor, neg_a_ctx: tensor,
+    cfg_scale: float, cfg_rescale: float,
+    sigmas: tensor, num_steps: int, av_ca_ts_mult: float
+) -> (f32[..], f32[..]) {
+    let Lv = v_lat_in.shape(0);
+    let La = a_lat_in.shape(0);
+    let v_has_carry = v_carry_toks > 0;
+    let a_has_carry = a_carry_toks > 0;
+    let v_idx = v_has_carry ? v_mask : zeros([Lv, 1]);
+    let a_idx = a_has_carry ? a_mask : zeros([La, 1]);
+
+    let kfn = min(Lv, max(0, first_frame_toks));
+    let mut kf_mask = zeros([Lv, 1]);
+    if kfn > 0 {
+        kf_mask = scatter_slice(kf_mask, ones([kfn, 1]), 0, axis=0);
+    }
+
+    let mut v_lat = v_lat_in;
+    let mut a_lat = a_lat_in;
+
+    for s in 0..num_steps {
+        let sig = float(sigmas[s]);
+        let sig_next = float(sigmas[s + 1]);
+        let v_tvals = v_has_carry ? tensor([0.0, sig * 1000.0]) : tensor([sig * 1000.0]);
+        let a_tvals = a_has_carry ? tensor([0.0, sig * 1000.0]) : tensor([sig * 1000.0]);
+        let a2v_tvals = v_has_carry ? tensor([sig * av_ca_ts_mult, sig * av_ca_ts_mult]) : tensor([sig * av_ca_ts_mult]);
+        let v2a_tvals = a_has_carry ? tensor([sig * av_ca_ts_mult, sig * av_ca_ts_mult]) : tensor([sig * av_ca_ts_mult]);
+
+        let v_tsin = make_sinusoidal_256(v_tvals);
+        let a_tsin = make_sinusoidal_256(a_tvals);
+        let vp_tsin = make_sinusoidal_256(tensor([sig * 1000.0]));
+        let ap_tsin = make_sinusoidal_256(tensor([sig * 1000.0]));
+        let a2v_g_tsin = make_sinusoidal_256(a2v_tvals);
+        let v2a_g_tsin = make_sinusoidal_256(v2a_tvals);
+
+        let (v_vel, a_vel) = dit(
+            v_lat, a_lat, v_ctx, a_ctx,
+            v_tsin, a_tsin, vp_tsin, ap_tsin, a2v_g_tsin, v2a_g_tsin,
+            v_idx, a_idx, kf_mask,
+            v_cos, v_sin, v_xcos, v_xsin,
+            a_cos, a_sin, a_cos, a_sin
+        );
+
+        if use_cfg {
+            let (v_vel_u, a_vel_u) = dit(
+                v_lat, a_lat, neg_v_ctx, neg_a_ctx,
+                v_tsin, a_tsin, vp_tsin, ap_tsin, a2v_g_tsin, v2a_g_tsin,
+                v_idx, a_idx, kf_mask,
+                v_cos, v_sin, v_xcos, v_xsin,
+                a_cos, a_sin, a_cos, a_sin
+            );
+            v_lat = euler_update_cfg(v_lat, v_vel, v_vel_u, v_clean, v_mask, v_carry_toks, sig, sig_next, cfg_scale, cfg_rescale);
+            a_lat = euler_update_cfg(a_lat, a_vel, a_vel_u, a_clean, a_mask, a_carry_toks, sig, sig_next, cfg_scale, cfg_rescale);
+        } else {
+            v_lat = euler_update_plain(v_lat, v_vel, v_clean, v_mask, sig, sig_next);
+            a_lat = euler_update_plain(a_lat, a_vel, a_clean, a_mask, sig, sig_next);
+        }
+    }
+
+    return (v_lat, a_lat);
+}
+
+fn decode_vae_tiled(lat_ncthw: tensor, T: int, H: int, W: int) -> tensor {
+    let out_F = 8 * (T - 1) + 1;
+    let out_H = H * 32;
+    let out_W = W * 32;
+
+    if T <= 10 {
+        let tok_in = reshape(permute(lat_ncthw, [1, 2, 3, 0]), [T * H * W, 128]);
+        let raw = video_vae(tok_in, grid_thw=[T, H, W]);
+        return reshape(raw, [out_F, out_H, out_W, 3]);
+    }
+
+    let tile_t = 10;
+    let ov_t = 3;
+    let step_t = tile_t - ov_t;
+    let mut accum = zeros([out_F, out_H, out_W, 3]);
+    let mut wsum = zeros([out_F, 1, 1, 1]);
+    let mut t0 = 0;
+
+    while t0 < T {
+        let mut eff_t0 = t0;
+        let t1 = min(T, eff_t0 + tile_t);
+        if t1 == T && (t1 - eff_t0) < 4 && eff_t0 > 0 {
+            eff_t0 = max(0, T - tile_t);
+        }
+        let sub_T = t1 - eff_t0;
+        let sub_lat = slice(lat_ncthw, eff_t0, sub_T, axis=1);
+        let sub_tok = reshape(permute(sub_lat, [1, 2, 3, 0]), [sub_T * H * W, 128]);
+        let sub_F = 8 * (sub_T - 1) + 1;
+        let sub_rgb = reshape(video_vae(sub_tok, grid_thw=[sub_T, H, W]), [sub_F, out_H, out_W, 3]);
+
+        let fade_l = (eff_t0 > 0) ? (1 + (ov_t - 1) * 8) : 0;
+        let fade_r = (t1 < T) ? (ov_t * 8) : 0;
+        let mut wt = ones([sub_F]);
+        if fade_l > 0 {
+            let fl = min(fade_l, sub_F);
+            let ramp_l = (arange(0, fl) + 1.0) / float(fade_l + 1);
+            wt = scatter_slice(wt, ramp_l, 0, axis=0);
+        }
+        if fade_r > 0 {
+            let fr = min(fade_r, sub_F);
+            let off_r = sub_F - fr;
+            let ramp_r = (float(sub_F) - arange(off_r, sub_F)) / float(fade_r + 1);
+            wt = scatter_slice(wt, ramp_r, off_r, axis=0);
+        }
+
+        let dst_f0 = eff_t0 * 8;
+        let copy_f = min(sub_F, out_F - dst_f0);
+        if copy_f > 0 {
+            let wt4 = reshape(slice(wt, 0, copy_f, axis=0), [copy_f, 1, 1, 1]);
+            let rgb_part = slice(sub_rgb, 0, copy_f, axis=0);
+            let prev_acc = slice(accum, dst_f0, copy_f, axis=0);
+            let prev_w = slice(wsum, dst_f0, copy_f, axis=0);
+            accum = scatter_slice(accum, prev_acc + rgb_part * wt4, dst_f0, axis=0);
+            wsum = scatter_slice(wsum, prev_w + wt4, dst_f0, axis=0);
+        }
+
+        if t1 >= T {
+            t0 = T;
+        } else {
+            t0 = t0 + step_t;
+        }
+    }
+
+    return accum / clamp(wsum, 0.000001, 1000000.0);
+}
+
+fn main(req: Request, state: State) -> Response {
+    let t_all0 = time_ms();
+    let prompt = req.str("prompt", "");
+    let neg_prompt = req.str("negative_prompt", "").trim();
+    let raw_w = clamp(req.int("width", 768), 256, 1280);
+    let raw_h = clamp(req.int("height", 448), 256, 1280);
+    let fps = float(clamp(req.int("fps", 24), 8, 60));
+    let seed = req.int("seed", 42);
+    let cfg_scale = clamp(req.float("cfg_scale", (neg_prompt.len() > 0) ? 2.0 : 1.0), 1.0, 15.0);
+    let cfg_rescale = clamp(req.float("cfg_rescale", 0.7), 0.0, 1.0);
+    let reuse_req = req.bool("reuse_last_frame", true);
+
+    let has_up = up_w.exists();
+    let default_two_stage = has_up && (raw_w >= 512) && (raw_h >= 320);
+    let two_stage = req.has("two_stage") ? (req.bool("two_stage", default_two_stage) && has_up) : default_two_stage;
+
+    let align_xy = two_stage ? 64 : 32;
+    let width = max(align_xy * 4, (int(raw_w) / align_xy) * align_xy);
+    let height = max(align_xy * 4, (int(raw_h) / align_xy) * align_xy);
+    let raw_frames = clamp(req.int("frames", 49), 9, 257);
+    let req_frames = ((int(raw_frames) - 1) / 8) * 8 + 1;
+
+    let can_reuse = reuse_req && state.has("cv1") &&
+                    (state.int("width", 0) == width) &&
+                    (state.int("height", 0) == height) &&
+                    (state.bool("two_stage", false) == two_stage) &&
+                    (state.int("carry_v_lat", 0) > 0);
+    let carry_video_px = can_reuse ? state.int("carry_video_px", 9) : 9;
+    let trim_px = can_reuse ? (carry_video_px - 1) : 0;
+    let gen_frames = can_reuse ? min(257, req_frames + trim_px) : req_frames;
+
+    let T_lat = (gen_frames - 1) / 8 + 1;
+    let s1_w = two_stage ? (width / 2) : width;
+    let s1_h = two_stage ? (height / 2) : height;
+    let H1 = s1_h / 32;
+    let W1 = s1_w / 32;
+    let L_v1 = T_lat * H1 * W1;
+    let T_aud = audio_latent_frames(float(gen_frames) / fps);
+
+    // 1. Encode positive (and optional negative) prompt via Gemma4-12B + 1D Connectors
+    let (v_ctx, a_ctx) = encode_prompt_cached(prompt);
+    let use_stage1_cfg = (cfg_scale > 1.0001) && te_w.exists();
+    let mut neg_v_ctx = v_ctx;
+    let mut neg_a_ctx = a_ctx;
+    if use_stage1_cfg {
+        let (nv, na) = encode_prompt_cached(neg_prompt);
+        neg_v_ctx = nv;
+        neg_a_ctx = na;
+    }
+
+    // 2. Stage 1 initial noise + optional carried tail prefix
+    let mut v1_lat = randn([L_v1, 128], seed=seed);
+    let mut v1_clean = zeros([L_v1, 128]);
+    let mut v1_mask = ones([L_v1, 1]);
+    let mut v1_carry_toks = 0;
+
+    let mut a1_lat = randn([T_aud, 128], seed=seed + 658704);
+    let mut a1_clean = zeros([T_aud, 128]);
+    let mut a1_mask = ones([T_aud, 1]);
+    let mut a1_carry_toks = 0;
+
+    if can_reuse {
+        let cv1_in = state.tensor("cv1");
+        let cf = min(state.int("carry_v_lat", 0), T_lat);
+        let c_tok = reshape(permute(cv1_in, [1, 2, 3, 0]), [cf * H1 * W1, 128]);
+        v1_carry_toks = cf * H1 * W1;
+        v1_clean = scatter_slice(v1_clean, c_tok, 0, axis=0);
+        v1_lat = scatter_slice(v1_lat, c_tok, 0, axis=0);
+        v1_mask = scatter_slice(v1_mask, zeros([v1_carry_toks, 1]), 0, axis=0);
+
+        if state.has("ca1") {
+            let ca1_in = state.tensor("ca1");
+            let ca = min(state.int("carry_a_lat", 0), T_aud);
+            let ca_tok = reshape(permute(ca1_in, [1, 0, 2]), [ca, 128]);
+            a1_carry_toks = ca;
+            a1_clean = scatter_slice(a1_clean, ca_tok, 0, axis=0);
+            a1_lat = scatter_slice(a1_lat, ca_tok, 0, axis=0);
+            a1_mask = scatter_slice(a1_mask, zeros([ca, 1]), 0, axis=0);
+        }
+    }
+
+    let (v1_cos, v1_sin, v1_xcos, v1_xsin) = compute_video_rope(T_lat, H1, W1, fps);
+    let (a_cos, a_sin) = compute_audio_rope(T_aud);
+    let av_ca_ts_mult = dit_w.meta_float("transformer.av_ca_timestep_scale_multiplier", 1000.0);
+    let s1_sigmas = tensor([1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0]);
+
+    let t_s1_0 = time_ms();
+    let (v1_out_tok, a1_out_tok) = run_dit_loop(
+        v1_lat, v1_clean, v1_mask, v1_carry_toks,
+        a1_lat, a1_clean, a1_mask, a1_carry_toks,
+        H1 * W1,
+        v1_cos, v1_sin, v1_xcos, v1_xsin,
+        a_cos, a_sin,
+        v_ctx, a_ctx,
+        use_stage1_cfg, neg_v_ctx, neg_a_ctx,
+        cfg_scale, cfg_rescale,
+        s1_sigmas, 8, av_ca_ts_mult
+    );
+    let stage1_sec = (time_ms() - t_s1_0) / 1000.0;
+
+    let s1_v_ncthw = permute(reshape(v1_out_tok, [T_lat, H1, W1, 128]), [3, 0, 1, 2]);
+    let s1_a_nctm = permute(reshape(a1_out_tok, [T_aud, 8, 16]), [1, 0, 2]);
+
+    let mut final_H = H1;
+    let mut final_W = W1;
+    let mut final_v_ncthw = s1_v_ncthw;
+    let mut final_a_nctm = s1_a_nctm;
+    let mut upsample_sec = 0.0;
+    let mut stage2_sec = 0.0;
+
+    // 3. Optional 2x Latent Spatial Upsampler + Stage 2 3-step Euler refinement
+    if two_stage {
+        let t_up0 = time_ms();
+        final_H = H1 * 2;
+        final_W = W1 * 2;
+        let L_v2 = T_lat * final_H * final_W;
+        let vae_mean = reshape(vae_w.tensor("per_channel_statistics.mean-of-means", zeros([128])), [1, 128]);
+        let vae_std = reshape(vae_w.tensor("per_channel_statistics.std-of-means", ones([128])), [1, 128]);
+        let up_tok = upsampler(v1_out_tok, vae_mean, vae_std, grid_thw=[T_lat, H1, W1]);
+        upsample_sec = (time_ms() - t_up0) / 1000.0;
+
+        let mut v2_clean = up_tok;
+        let mut v2_mask = ones([L_v2, 1]);
+        let mut v2_carry_toks = 0;
+
+        let mut a2_clean = a1_out_tok;
+        let mut a2_mask = ones([T_aud, 1]);
+        let mut a2_carry_toks = 0;
+
+        if can_reuse && state.has("cv2") {
+            let cv2_in = state.tensor("cv2");
+            let cf = min(state.int("carry_v_lat", 0), T_lat);
+            let c_tok = reshape(permute(cv2_in, [1, 2, 3, 0]), [cf * final_H * final_W, 128]);
+            v2_carry_toks = cf * final_H * final_W;
+            v2_clean = scatter_slice(v2_clean, c_tok, 0, axis=0);
+            v2_mask = scatter_slice(v2_mask, zeros([v2_carry_toks, 1]), 0, axis=0);
+        }
+        if can_reuse && state.has("ca2") {
+            let ca2_in = state.tensor("ca2");
+            let ca = min(state.int("carry_a_lat", 0), T_aud);
+            let ca_tok = reshape(permute(ca2_in, [1, 0, 2]), [ca, 128]);
+            a2_carry_toks = ca;
+            a2_clean = scatter_slice(a2_clean, ca_tok, 0, axis=0);
+            a2_mask = scatter_slice(a2_mask, zeros([ca, 1]), 0, axis=0);
+        }
+
+        let s2_sig0 = 0.909375;
+        let v2_eps = randn([L_v2, 128], seed=seed + 20000);
+        let a2_eps = randn([T_aud, 128], seed=seed + 20000 + 658704);
+        let v2_sc = v2_mask * s2_sig0;
+        let a2_sc = a2_mask * s2_sig0;
+        let v2_lat = v2_clean * (1.0 - v2_sc) + v2_eps * v2_sc;
+        let a2_lat = a2_clean * (1.0 - a2_sc) + a2_eps * a2_sc;
+
+        let (v2_cos, v2_sin, v2_xcos, v2_xsin) = compute_video_rope(T_lat, final_H, final_W, fps);
+        let s2_sigmas = tensor([0.909375, 0.725, 0.421875, 0.0]);
+
+        let t_s2_0 = time_ms();
+        let (v2_out_tok, a2_out_tok) = run_dit_loop(
+            v2_lat, v2_clean, v2_mask, v2_carry_toks,
+            a2_lat, a2_clean, a2_mask, a2_carry_toks,
+            final_H * final_W,
+            v2_cos, v2_sin, v2_xcos, v2_xsin,
+            a_cos, a_sin,
+            v_ctx, a_ctx,
+            false, v_ctx, a_ctx,
+            1.0, 0.0,
+            s2_sigmas, 3, av_ca_ts_mult
+        );
+        stage2_sec = (time_ms() - t_s2_0) / 1000.0;
+
+        final_v_ncthw = permute(reshape(v2_out_tok, [T_lat, final_H, final_W, 128]), [3, 0, 1, 2]);
+        final_a_nctm = permute(reshape(a2_out_tok, [T_aud, 8, 16]), [1, 0, 2]);
+    }
+
+    // 4. Temporal-tiled Conv3D Video VAE Decode + overlap prefix trim
+    let t_v0 = time_ms();
+    let full_rgb = decode_vae_tiled(final_v_ncthw, T_lat, final_H, final_W);
+    let vae_decode_sec = (time_ms() - t_v0) / 1000.0;
+
+    let full_F = full_rgb.shape(0);
+    let out_H = final_H * 32;
+    let out_W = final_W * 32;
+    let start_f = (can_reuse && full_F > trim_px) ? trim_px : 0;
+    let out_F = full_F - start_f;
+    let rgb = slice(full_rgb, start_f, out_F, axis=0);
+
+    // 5. Encode tail PNG & mux MP4 via generic C++ codecs
+    let tail_png = img_codec(rgb, frame_idx=-1);
+    let video_mp4 = muxer(rgb, fps=fps);
+
+    // 6. Slice outgoing tail carry state for seamless multi-clip continuation
+    let next_cv_lat = min(T_lat, (carry_video_px - 1) / 8 + 1);
+    let next_ca_lat = min(T_aud, audio_latent_frames(float(carry_video_px) / fps));
+    let out_cv1 = slice(s1_v_ncthw, T_lat - next_cv_lat, next_cv_lat, axis=1);
+    let out_ca1 = slice(s1_a_nctm, T_aud - next_ca_lat, next_ca_lat, axis=1);
+    let out_cv2 = slice(final_v_ncthw, T_lat - next_cv_lat, next_cv_lat, axis=1);
+    let out_ca2 = slice(final_a_nctm, T_aud - next_ca_lat, next_ca_lat, axis=1);
+
+    let total_sec = (time_ms() - t_all0) / 1000.0;
+    return response(
+        video_mp4=video_mp4,
+        tail_png=tail_png,
+        width=out_W,
+        height=out_H,
+        frames=out_F,
+        fps=fps,
+        reused_prev_tail=can_reuse,
+        timings={
+            "stage1_sec": stage1_sec,
+            "upsample_sec": upsample_sec,
+            "stage2_sec": stage2_sec,
+            "vae_decode_sec": vae_decode_sec,
+            "total_sec": total_sec
+        },
+        state={
+            "cv1": out_cv1,
+            "ca1": out_ca1,
+            "cv2": out_cv2,
+            "ca2": out_ca2,
+            "carry_v_lat": next_cv_lat,
+            "carry_a_lat": next_ca_lat,
+            "carry_video_px": carry_video_px,
+            "width": width,
+            "height": height,
+            "two_stage": two_stage
+        }
+    );
+}

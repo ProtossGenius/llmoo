@@ -201,6 +201,7 @@ public:
     const std::string& bundle_root() const noexcept { return bundle_root_; }
     const std::string& source_path() const noexcept { return source_path_; }
     const std::string& backend_name() const noexcept { return active_backend_name_; }
+    nlohmann::json service_defaults() const;
 
     std::vector<std::string> resolved_weight_paths() const;
     bool is_weight_loaded(const std::string& handle_name) const;
@@ -213,6 +214,12 @@ public:
     static bool match_bundle_pipeline(const std::string& bundle_dir,
                                       PipelineEntry&     out_entry,
                                       std::string*       out_oom_disk_path = nullptr);
+
+    // Resolve either a bundle directory OR a checkpoint file inside a matching bundle directory.
+    static bool resolve_bundle_for_path(const std::string& model_arg,
+                                        std::string&       out_bundle_dir,
+                                        PipelineEntry&     out_entry,
+                                        std::string*       out_oom_disk_path = nullptr);
 
     // Check if an explicit `.oom` file on disk is an executable pipeline `.oom`.
     static bool is_executable_oom_file(const std::string& oom_path,
@@ -284,6 +291,8 @@ private:
     std::unordered_map<std::string, ModuleSlot>        modules_;
     std::unordered_map<std::string, CodecSlot>         codecs_;
     std::unordered_map<std::string, const oom::HelperFn*> helpers_;
+    std::unordered_map<std::string, PipelineValue>     memo_cache_;
+    std::vector<std::string>                           memo_order_;
 };
 
 } // namespace llmoo

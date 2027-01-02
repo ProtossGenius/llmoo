@@ -773,3 +773,57 @@ Or using shorthand `block swiglu_ffn;` inside `layer blk[n_layer]("blk.{l}.") { 
 | **Lv 9** | Challenge: Codec-TTS 语音合成与变声 | Neural audio vocoder & voice conversion (`arch/codec_tts.oom`) | `tiny_codec_tts.safetensors` -> playable PCM16 WAV |
 | **Lv 10** | Challenge: Diffusion Transformer (DiT) 文生图 | Patch-based DiT (`arch/image_gen.oom`) -> 128×128 RGB PNG | `tiny_dit_art.safetensors` (`aurora`/`sunset`/`mandala`/`neon`) |
 | **Lv 11** | Comprehensive Usage Example (综合使用样例): Custom Block Algebraic Folding & IR X-Ray | Pure `.oom` primitive blocks (`arch/blocks/*.oom`), `block ... mapping` in `fn arch`, infix tensor math, 6-Pass IR X-Ray | Live IR X-Ray inspector & folded execution parity |
+
+---
+
+## 12. Executable `.oom` Multi-File Pipelines & `importcpp` Codecs
+
+`llmoo` strictly separates **Normal `.oom`** files (single neural computation graphs with `fn arch` + `fn forward`) from **Executable `.oom`** files (multi-file pipeline orchestrators with `@pipeline` + `fn main`):
+- Normal `.oom` files cannot declare `importcpp`, `weights`, `module`, `@pipeline`, `@service`, or `@bundle` (`E063`).
+- Executable `.oom` files cannot declare `fn arch`, `fn forward`, `weight`, `layer`, `cache`, or `block` (`E064`) — all neural graphs live in imported normal `.oom` files.
+
+### Syntax Reference
+```oom
+#!/usr/bin/env llmoo
+
+@pipeline("my-video-v1")
+@service("video", endpoint="/v1/videos/generations", width=768, height=448, frames=49, fps=24)
+@bundle(match=["diffusion_models/*my-video*.safetensors"])
+
+import "text_enc.oom" as te_mod;
+import "dit.oom" as dit_mod;
+import "vae.oom" as vae_mod;
+
+importcpp "tokenizer" as tok;         // Built-in generic C99 codecs: "tokenizer", "video_muxer", "image_codec", "audio_codec"
+importcpp "image_codec" as img_codec; // Also supports dynamic "./my_codec.dylib" and JIT "./my_codec.cpp"!
+importcpp "video_muxer" as muxer;
+
+weights te_w("text_encoders/*.safetensors", residency="resident");
+weights dit_w("diffusion_models/*.safetensors", residency="on_demand", lora="loras/*.safetensors", lora_strength=1.0);
+weights vae_w("vae/*.safetensors", residency="on_demand");
+
+module text_encoder = te_mod(weights=te_w, slice_last_token=false);
+module dit          = dit_mod(weights=dit_w);
+module vae_dec      = vae_mod(weights=vae_w);
+
+fn main(req: Request, state: State) -> Response {
+    let prompt = req.str("prompt", "");
+    let ids = tok(prompt, weights=te_w, add_bos=true);
+    let cond = text_encoder(ids);
+    let lat = dit(randn([1, 16], seed=req.int("seed", 42)), cond);
+    unload(dit_w);
+    let rgb = vae_dec(lat);
+    unload(vae_w);
+    return response(
+        video_mp4=muxer(rgb, fps=24),
+        tail_png=img_codec(rgb, frame_idx=-1),
+        width=768, height=448, frames=49, fps=24,
+        state={"tail_latent": lat}
+    );
+}
+```
+
+### Runtime Built-ins & Zero-C++ Serving
+- **Vectorized N-D Tensor Ops**: `zeros`, `ones`, `full`, `randn`, `arange`, `tensor`, `reshape`, `permute`, `transpose`, `slice`, `concat`, `scatter_slice`, `repeat`, `gather`, `sin`, `cos`, `exp`, `expm1`, `log`, `sqrt`, `rsqrt`, `pow`, `abs`, `tanh`, `sigmoid`, `silu`, `clamp`, `round_bf16`, `reduce_mean`, `reduce_sum`, `std`, and N-D broadcast `+ - * /`.
+- **Lifecycle & Memoization**: `unload(weights_handle)`, `time_ms()`, `cache_has(key)`, `cache_get(key)`, `cache_put(key, val)`, plus handle methods `req.{str,int,float,bool,tensor,has}`, `state.{...}`, and `w.{exists,path,tensor,meta_int,meta_float}`.
+- **Automatic Bundle Discovery & Server Integration**: Placing `<bundle>/model.oom` (or a matching `@bundle(match=[...])` file under `$LLMOO_ARCH` or built-in `arch/pipelines/{ltx2_5,minimax_h3}.oom`) lets `llmoo_server -m <bundle_dir>` load and serve `/v1/videos/generations` and `/api/v1/video/{state,reset_tail,set_active_tail}` with **zero C++ code changes**, while `extract_weight_load_hints` automatically derives Safetensors weight layouts from the imported `.oom` schemas.

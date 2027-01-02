@@ -2,6 +2,7 @@
 
 #include "llmoo/core/types.hpp"
 #include "llmoo/model/model.hpp"
+#include "llmoo/model/oom_pipeline_runner.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -27,6 +28,113 @@ struct SessionLease {
     bool        is_local_pid   = true;
 };
 
+struct PipelineSnapshot {
+    std::string                                    tail_id;
+    std::unordered_map<std::string, PipelineValue> state;
+    int                                            width  = 0;
+    int                                            height = 0;
+    std::string                                    tail_frame_media_id;
+    std::string                                    tail_frame_url;
+    std::string                                    video_url;
+    std::string                                    prompt;
+};
+
+struct PipelineSnapshotStore {
+    bool        has_tail_state = false;
+    std::string active_tail_id;
+    int         tail_width     = 0;
+    int         tail_height    = 0;
+    std::string tail_frame_media_id;
+    std::string tail_frame_url;
+    std::string last_video_url;
+    std::string last_prompt;
+    uint64_t    clip_counter   = 0;
+
+    std::unordered_map<std::string, PipelineSnapshot> snapshots;
+    std::vector<std::string>                          order;
+
+    const PipelineSnapshot* find_snapshot(const std::string& tid) const {
+        if (tid.empty()) return nullptr;
+        auto it = snapshots.find(tid);
+        return (it != snapshots.end()) ? &it->second : nullptr;
+    }
+
+    void store_snapshot(PipelineSnapshot snap) {
+        const std::string tid = snap.tail_id;
+        snapshots[tid] = std::move(snap);
+        order.push_back(tid);
+        while (order.size() > 128u) {
+            const std::string old = order.front();
+            order.erase(order.begin());
+            if (old != active_tail_id) {
+                snapshots.erase(old);
+            }
+        }
+    }
+
+    void apply_active_snapshot(const PipelineSnapshot& snap) {
+        active_tail_id      = snap.tail_id;
+        has_tail_state      = true;
+        tail_width          = snap.width;
+        tail_height         = snap.height;
+        tail_frame_media_id = snap.tail_frame_media_id;
+        tail_frame_url      = snap.tail_frame_url;
+        last_video_url      = snap.video_url;
+        last_prompt         = snap.prompt;
+    }
+
+    void reset_tail(bool clear_snapshots = false) {
+        has_tail_state = false;
+        active_tail_id.clear();
+        tail_width  = 0;
+        tail_height = 0;
+        tail_frame_media_id.clear();
+        tail_frame_url.clear();
+        if (clear_snapshots) {
+            snapshots.clear();
+            order.clear();
+            last_video_url.clear();
+            last_prompt.clear();
+            clip_counter = 0;
+        }
+    }
+
+    nlohmann::json state_json(const std::string&    engine,
+                              const std::string&    model_id,
+                              const std::string&    backend,
+                              bool                  ready,
+                              const nlohmann::json& defaults_in = nlohmann::json::object()) const {
+        nlohmann::json defs = {
+            {"width",  768},
+            {"height", 448},
+            {"frames", 49},
+            {"fps",    24},
+        };
+        if (defaults_in.is_object()) {
+            for (auto it = defaults_in.begin(); it != defaults_in.end(); ++it) {
+                defs[it.key()] = it.value();
+            }
+        }
+        return nlohmann::json{
+            {"ok",             true},
+            {"ready",          ready},
+            {"engine",         engine},
+            {"model",          model_id},
+            {"backend",        backend},
+            {"has_tail_frame", has_tail_state},
+            {"active_tail_id", active_tail_id},
+            {"tail_width",     tail_width},
+            {"tail_height",    tail_height},
+            {"tail_frame_url", tail_frame_url},
+            {"last_video_url", last_video_url},
+            {"last_prompt",    last_prompt},
+            {"clip_count",     clip_counter},
+            {"snapshot_count", snapshots.size()},
+            {"defaults",       std::move(defs)},
+        };
+    }
+};
+
 struct ManagedModelEntry {
     std::string                             model_id;
     std::string                             canonical_key;
@@ -34,6 +142,8 @@ struct ManagedModelEntry {
     std::string                             oom_path;
     int                                     max_ctx      = 4096;
     std::unique_ptr<Model>                  model;
+    std::unique_ptr<OomPipelineRunner>      pipeline;
+    std::unique_ptr<PipelineSnapshotStore>  snapshot_store;
     std::mutex                              exec_mu;
     bool                                    pinned       = false;
     int                                     ttl_seconds  = 900;
@@ -57,6 +167,7 @@ struct ModelLoadRequest {
     std::string model_path;
     std::string oom_path;
     std::string model_id;    // Optional explicit ID
+    std::string preferred_backend;
     int         max_ctx      = 4096;
     bool        pin          = false;
     bool        use_mtp      = false;
@@ -197,6 +308,10 @@ public:
 
     // Lookup active entry for request execution (returns owning shared_ptr safe from concurrent eviction).
     std::shared_ptr<ManagedModelEntry> resolve_model(const std::string& requested_model_id = "");
+    // Lookup active executable `.oom` pipeline entry matching `service_kind` (e.g. "video").
+    std::shared_ptr<ManagedModelEntry> resolve_pipeline_model(const std::string& service_kind,
+                                                              const std::string& requested_model_id = "",
+                                                              bool               allow_fallback     = true);
     // Strict lookup without falling back to default_model_id_ (returns nullptr if requested_model_id is not loaded).
     std::shared_ptr<ManagedModelEntry> find_loaded_model(const std::string& requested_model_id) const;
     std::shared_ptr<ManagedModelEntry> resolve_session(const std::string& session_id);

@@ -717,6 +717,20 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
         last_error_ = "No active compute backend";
         return false;
     }
+    // Extract `.oom`-schema-driven WeightLoadHints so Safetensors loading needs zero model-specific C++ heuristics
+    {
+        std::ifstream oifs(oom_path, std::ios::binary);
+        if (oifs.is_open()) {
+            std::ostringstream oss;
+            oss << oifs.rdbuf();
+            io::WeightLoadHints hints;
+            const std::string base_dir = std::filesystem::path(oom_path).parent_path().string();
+            if (oom::extract_weight_load_hints_from_source(oss.str(), base_dir, hints) && !hints.empty()) {
+                nlohmann::json opt = {{"weight_load_hints", hints.to_json()}};
+                backend_->set_runtime_schedule_json(opt.dump());
+            }
+        }
+    }
     if (!load_path_into_backend(*backend_, model_path, max_ctx, cfg_, vocab_, weight_shapes_, &last_error_)) {
         return false;
     }

@@ -1,0 +1,773 @@
+#!/usr/bin/env llmoo
+
+@pipeline("minimax-h3", "minimax_h3")
+@service("video", endpoint="/v1/videos/generations", width=768, height=448, frames=39, fps=24)
+@bundle(match=[
+    "diffusion_models/*minimax_h3*.safetensors",
+    "diffusion_models/*minimax-h3*.safetensors",
+    "*minimax_h3*.safetensors"
+])
+
+import "../minimax_h3_text_encoder.oom" as h3_te;
+import "../minimax_h3_refiner.oom" as h3_ref;
+import "../minimax_h3.oom" as h3_dit;
+import "../minimax_h3_vae_dec.oom" as h3_vdec;
+import "../minimax_h3_vae_enc.oom" as h3_venc;
+import "../minimax_h3_audio_vae.oom" as h3_avae;
+
+importcpp "tokenizer" as tok;
+importcpp "image_codec" as img_codec;
+importcpp "video_muxer" as muxer;
+
+weights te_w("text_encoders/*qwen*.safetensors|text_encoders/*.safetensors", residency="on_demand", optional=true);
+weights dit_w(
+    "diffusion_models/*minimax_h3*.safetensors|diffusion_models/*minimax-h3*.safetensors|*minimax_h3*.safetensors",
+    residency="on_demand",
+    lora="loras/*turbo*.safetensors|loras/*.safetensors",
+    lora_strength=1.0
+);
+weights vvae_w("vae/*video*.safetensors|vae/*vae*.safetensors|vae/*.safetensors", residency="on_demand", optional=true);
+weights avae_w("vae/*audio*.safetensors", residency="on_demand", optional=true);
+
+module text_encoder = h3_te(
+    weights=te_w,
+    slice_last_token=false,
+    n_embd=5120,
+    n_layer=50,
+    n_head=64,
+    n_head_kv=8,
+    head_dim=128,
+    n_ff=25600,
+    n_vocab=151936
+);
+module refiner       = h3_ref(weights=dit_w);
+module dit           = h3_dit(weights=dit_w);
+module video_vae_dec = h3_vdec(weights=vvae_w);
+module video_vae_enc = h3_venc(weights=vvae_w);
+module audio_vae     = h3_avae(weights=avae_w);
+
+fn align_frame_count(n_in: int) -> int {
+    let mut n = max(5, n_in);
+    while (n % 17) != 5 {
+        n = n + 1;
+    }
+    return n;
+}
+
+fn video_latent_t(frame_count: int) -> int {
+    if frame_count <= 5 {
+        return 2;
+    }
+    return ((frame_count - 5) / 17) * 5 + 2;
+}
+
+fn audio_latent_t(frame_count: int, fps: int) -> int {
+    let dur = float(frame_count) / float(fps);
+    return max(1, round(dur * 40.0));
+}
+
+fn format_context_ir(raw_prompt: string) -> string {
+    if raw_prompt.contains("integrated_multimodal_description:") {
+        return raw_prompt;
+    }
+    return "integrated_multimodal_description: [Shot 1] " + raw_prompt +
+           "\noverall_soundscape: Realistic ambient environmental sound matching the scene." +
+           "\nnon_diegetic_music: Subtle atmospheric cinematic score.";
+}
+
+fn time_shift_sigma(sigma: float, from_shift: float, to_shift: float) -> float {
+    let base = sigma / (from_shift + sigma * (1.0 - from_shift));
+    return (to_shift * base) / (1.0 + (to_shift - 1.0) * base);
+}
+
+fn compute_simple_sigmas(steps: int, shift: float) -> tensor {
+    let t_tbl = (arange(0, 1000) + 1.0) / 1000.0;
+    let table = (t_tbl * shift) / (1.0 + t_tbl * (shift - 1.0));
+    let ss = 1000.0 / float(steps);
+    let mut idx = [];
+    for x in 0..steps {
+        let i = int(clamp(999 - floor(float(x) * ss), 0, 999));
+        idx = append(idx, i);
+    }
+    let chosen = gather(table, idx, axis=0);
+    return concat(chosen, tensor([0.0]), axis=0);
+}
+
+fn make_h3_sinusoidal_256(unique_t: tensor) -> tensor {
+    let m = unique_t.shape(0);
+    let scale = -log(10000.0) / 128.0;
+    let freq = exp(arange(0, 128) * scale);
+    let ang = reshape(unique_t, [m, 1]) * reshape(freq, [1, 128]);
+    return concat(cos(ang), sin(ang), axis=1);
+}
+
+fn patchify_video(x: tensor, T: int, H: int, W: int) -> tensor {
+    let h2 = H / 2;
+    let w2 = W / 2;
+    let v = reshape(x, [24, T, h2, 2, w2, 2]);
+    return reshape(permute(v, [1, 2, 4, 0, 3, 5]), [T * h2 * w2, 96]);
+}
+
+fn unpatchify_video_neg(rows: tensor, T: int, H: int, W: int) -> tensor {
+    let h2 = H / 2;
+    let w2 = W / 2;
+    let v = reshape(rows, [T, h2, w2, 24, 2, 2]);
+    return -reshape(permute(v, [3, 0, 1, 4, 2, 5]), [24, T, H, W]);
+}
+
+fn pack_audio(x: tensor, T: int) -> tensor {
+    return reshape(permute(x, [1, 2, 0]), [2 * T, 32]);
+}
+
+fn unpack_audio_neg(rows: tensor, T: int) -> tensor {
+    return -permute(reshape(rows, [2, T, 32]), [2, 0, 1]);
+}
+
+fn build_h3_rope(l_txt: int, has_cond: bool, lat_t: int, lat_h: int, lat_w: int,
+                 aud_t: int, inv_freq: tensor) -> (f32[..], f32[..]) {
+    let ph = lat_h / 2;
+    let pw = lat_w / 2;
+    let frame_rows = ph * pw;
+    let area = sqrt(float(lat_h) * float(lat_w));
+
+    let ratio_h = float(lat_h) / area;
+    let ax_h = (arange(0, ph) * (ratio_h / float(ph)) + (1.0 - ratio_h) * 0.5) * 32.0;
+    let ratio_w = float(lat_w) / area;
+    let ax_w = (arange(0, pw) * (ratio_w / float(pw)) + (1.0 - ratio_w) * 0.5) * 32.0;
+    let w_low = float(ax_w[0]);
+    let w_high = float(ax_w[pw - 1]);
+
+    // 1. Text token positions: [l_txt, 3] = (i, 0, 0)
+    let txt_pos = concat(reshape(arange(0, l_txt), [l_txt, 1]), zeros([l_txt, 2]), axis=1);
+    let cursor = float(l_txt);
+
+    // 2. Optional keyframe condition positions: [frame_rows, 3]
+    let zhw = zeros([ph, pw, 1]);
+    let h_grid = reshape(ax_h, [ph, 1, 1]) + zhw;
+    let w_grid = reshape(ax_w, [1, pw, 1]) + zhw;
+    let hw_flat = reshape(concat(h_grid, w_grid, axis=2), [frame_rows, 2]);
+
+    // 3. Audio positions: [2 * aud_t, 3]
+    let a_t = reshape(arange(0, aud_t) + cursor, [aud_t, 1]);
+    let a_z = zeros([aud_t, 1]);
+    let a0_pos = concat(a_t, a_z, full([aud_t, 1], value=w_low), axis=1);
+    let a1_pos = concat(a_t, a_z, full([aud_t, 1], value=w_high), axis=1);
+    let aud_pos = concat(a0_pos, a1_pos, axis=0);
+
+    // 4. Video positions: [lat_t * frame_rows, 3]
+    let fpt = [1, 4, 4, 4, 4];
+    let rescale = 5.0 / 3.0;
+    let mut vt_list = [cursor];
+    let mut acc = cursor;
+    for k in 1..lat_t {
+        acc = acc + rescale * float(fpt[(k - 1) % 5]);
+        vt_list = append(vt_list, acc);
+    }
+    let vt = tensor(vt_list);
+    let zthw = zeros([lat_t, ph, pw, 1]);
+    let vt_grid = reshape(vt, [lat_t, 1, 1, 1]) + zthw;
+    let vh_grid = reshape(ax_h, [1, ph, 1, 1]) + zthw;
+    let vw_grid = reshape(ax_w, [1, 1, pw, 1]) + zthw;
+    let vid_pos = reshape(concat(vt_grid, vh_grid, vw_grid, axis=3), [lat_t * frame_rows, 3]);
+
+    let mut pos = txt_pos;
+    if has_cond {
+        let cond_pos = concat(full([frame_rows, 1], value=cursor), hw_flat, axis=1);
+        pos = concat(pos, cond_pos, axis=0);
+    }
+    pos = concat(pos, aud_pos, vid_pos, axis=0);
+
+    let S = pos.shape(0);
+    let ang = reshape(reshape(pos, [S, 3, 1]) * reshape(inv_freq, [1, 1, 16]), [S, 48]);
+    return (cos(ang), sin(ang));
+}
+
+fn split_vae_tiles(input_len: int, tile_size: int, tile_overlap_min: int, vae_ratio: int) -> dict {
+    if tile_size >= input_len {
+        return {"starts": [0], "lens": [input_len], "overlaps": []};
+    }
+    let mut N = (input_len + tile_size - 1) / tile_size;
+    let mut remaining = tile_size * N - (N - 1) * tile_overlap_min - input_len;
+    while remaining < 0 {
+        N = N + 1;
+        remaining = tile_size * N - (N - 1) * tile_overlap_min - input_len;
+    }
+    let mut overlaps = [];
+    for i in 0..(N - 1) {
+        overlaps = append(overlaps, tile_overlap_min);
+    }
+    let rem_units = remaining / vae_ratio;
+    let mut ov_t = tensor(overlaps, dtype="i32");
+    for i in 0..rem_units {
+        let slot = i % (N - 1);
+        let cur = int(ov_t[slot]) + vae_ratio;
+        ov_t = scatter_slice(ov_t, tensor([cur]), slot, axis=0);
+    }
+    let mut final_ov = [];
+    for i in 0..(N - 1) {
+        final_ov = append(final_ov, int(round(float(ov_t[i]))));
+    }
+    let mut starts = [0];
+    let mut lens = [];
+    let mut cur_s = 0;
+    for i in 0..N {
+        lens = append(lens, tile_size);
+        if i + 1 < N {
+            cur_s = cur_s + tile_size - final_ov[i];
+            starts = append(starts, cur_s);
+        }
+    }
+    return {"starts": starts, "lens": lens, "overlaps": final_ov};
+}
+
+fn blend_axis(a: tensor, b: tensor, ov: int, axis: int) -> tensor {
+    let ext = min(min(a.shape(axis), b.shape(axis)), ov);
+    if ext <= 0 {
+        return b;
+    }
+    let ramp = arange(0, ext) / float(ext);
+    let wb = (axis == 0) ? reshape(ramp, [ext, 1, 1, 1])
+           : ((axis == 1) ? reshape(ramp, [1, ext, 1, 1])
+                          : reshape(ramp, [1, 1, ext, 1]));
+    let tail_a = slice(a, a.shape(axis) - ext, ext, axis=axis);
+    let head_b = slice(b, 0, ext, axis=axis);
+    let blended = tail_a * (1.0 - wb) + head_b * wb;
+    return scatter_slice(b, blended, 0, axis=axis);
+}
+
+fn vae_latents_mean() -> tensor {
+    return tensor([
+         0.858090341091156,  -0.9606591463088989,  1.0661640167236328, -0.5090325474739075,
+        -0.2727581858634949, -1.3675414323806763, -0.2553254961967468, -0.26907554268836975,
+        -0.5376840829849243, -0.0464097298681736,  0.6657370328903198,  0.19690127670764923,
+        -0.5460608005523682, -0.4035342037677765, -0.23683024942874908, 0.25928452610969543,
+        -0.30133944749832153, 0.211341992020607,  -1.1206848621368408,  0.3581933379173279,
+        -0.04225143790245056, 0.2604829967021942,  0.22864092886447906, 0.7056031823158264
+    ]);
+}
+
+fn vae_latents_std() -> tensor {
+    return tensor([
+        1.2223774194717407,  1.2767263650894165,  1.6831774711608887,  1.7549455165863037,
+        1.5636216402053833,  2.194143533706665,   0.9653137922286988,  1.0569885969161988,
+        0.841948926448822,   0.7729952931404114,  1.8955937623977661,  0.946841835975647,
+        0.7996809482574463,  0.44988900423049925, 0.7197399735450745,  0.6936293244361878,
+        2.961095094680786,   2.7694199085235595,  3.0496184825897217,  2.1088054180145265,
+        3.276226282119751,   3.1627357006073,     2.2816812992095948,  2.6127843856811525
+    ]);
+}
+
+fn decode_vit3d_tile(z_vol: tensor, ts: int, te: int, zi: int, zl: int, xj: int, xl: int) -> tensor {
+    let t_sub = te - ts;
+    let num_patches = t_sub * zl * xl;
+    let S = num_patches + 5;
+    let sub = slice(slice(slice(z_vol, ts, t_sub, axis=0), zi, zl, axis=1), xj, xl, axis=2);
+    let z_tok = reshape(sub, [num_patches, 24]);
+
+    let inv_f = pow(100.0, -arange(0, 8) / 8.0);
+    let two_pi = 6.283185307179586;
+    let ct = ((arange(0, t_sub) + 0.5) / float(t_sub)) * 2.0 - 1.0;
+    let ch = ((arange(0, zl) + 0.5) / float(zl)) * 2.0 - 1.0;
+    let cw = ((arange(0, xl) + 0.5) / float(xl)) * 2.0 - 1.0;
+    let z3 = zeros([t_sub, zl, xl, 1]);
+    let g_t = reshape(ct, [t_sub, 1, 1, 1]) + z3;
+    let g_h = reshape(ch, [1, zl, 1, 1]) + z3;
+    let g_w = reshape(cw, [1, 1, xl, 1]) + z3;
+    let coords = reshape(concat(g_t, g_h, g_w, axis=3), [num_patches, 3, 1]);
+    let ang = reshape(coords * reshape(inv_f * two_pi, [1, 1, 8]), [num_patches, 24]);
+
+    let rcos = concat(cos(ang), ones([5, 24]), axis=0);
+    let rsin = concat(sin(ang), zeros([5, 24]), axis=0);
+    let patch_range = tensor([0.0, float(num_patches)]);
+    let raw = video_vae_dec(z_tok, rcos, rsin, patch_range, grid_thw=[t_sub, zl, xl]);
+    return reshape(raw, [t_sub * 4, zl * 16, xl * 16, 3]);
+}
+
+fn decode_h3_video_vae(latent_24thw: tensor, T: int, H_lat: int, W_lat: int) -> tensor {
+    let vae_ratio_t = 4;
+    let clip_length = 17;
+    let token_drop = 3;
+    let frame_pre_padding = 3;
+    let tokens_chunk_size = 5;
+    let token_overlap = 2;
+    let frame_overlap = 5;
+    let chunk_dec = tokens_chunk_size * vae_ratio_t;
+
+    let mut pseudo_total = T + token_drop;
+    let mut pad_tokens = (tokens_chunk_size - (pseudo_total % tokens_chunk_size)) % tokens_chunk_size;
+    pseudo_total = pseudo_total + pad_tokens;
+    let mut num_chunks = pseudo_total / tokens_chunk_size - 1;
+    if num_chunks < 1 {
+        pad_tokens = pad_tokens + tokens_chunk_size;
+        num_chunks = num_chunks + 1;
+    }
+
+    let z_len = T + pad_tokens;
+    let z_thwc = permute(latent_24thw, [1, 2, 3, 0]);
+    let mut z_pad = z_thwc;
+    if pad_tokens > 0 {
+        let last_sl = slice(z_thwc, T - 1, 1, axis=0);
+        z_pad = concat(z_thwc, repeat(last_sl, pad_tokens, axis=0), axis=0);
+    }
+    let mu4 = reshape(vae_latents_mean(), [1, 1, 1, 24]);
+    let std4 = reshape(vae_latents_std(), [1, 1, 1, 24]);
+    let z_vol = z_pad * std4 + mu4;
+
+    let mut total_frames = 0;
+    let mut final_ov = 0;
+    for i in 0..num_chunks {
+        let ts = i * tokens_chunk_size;
+        let te = ts + tokens_chunk_size + token_overlap;
+        let cl = max(0, min(te, z_len) - min(ts, z_len));
+        let cf = cl * vae_ratio_t;
+        for j in 0..2 {
+            let fs = j * chunk_dec;
+            let fe = min(fs + chunk_dec, cf);
+            let nf = max(0, fe - fs - frame_pre_padding);
+            if j == 0 { total_frames = total_frames + nf; }
+            else { final_ov = nf; }
+        }
+    }
+    let mut pad_f = 0;
+    let z_orig = z_len - pad_tokens;
+    for k in 0..pad_tokens {
+        pad_f = pad_f + ((((z_orig + k) % tokens_chunk_size) == 0) ? (clip_length % vae_ratio_t) : vae_ratio_t);
+    }
+    let expected_F = total_frames + final_ov - pad_f;
+    let H_px = H_lat * 16;
+    let W_px = W_lat * 16;
+
+    let yt = split_vae_tiles(H_px, 256, 64, 16);
+    let xt = split_vae_tiles(W_px, 256, 64, 16);
+    let y_idx = yt["starts"];
+    let y_len = yt["lens"];
+    let y_ov = yt["overlaps"];
+    let x_idx = xt["starts"];
+    let x_len = xt["lens"];
+    let x_ov = xt["overlaps"];
+
+    let mut out_parts = [];
+    let mut dec_overlap = zeros([1, H_px, W_px, 3]);
+    let mut has_dec_overlap = false;
+
+    for i in 0..num_chunks {
+        let ts = i * tokens_chunk_size;
+        let te = min(z_len, ts + tokens_chunk_size + token_overlap);
+
+        let mut row_strips = [];
+        for yi in 0..len(y_idx) {
+            let zi = y_idx[yi] / 16;
+            let zl = y_len[yi] / 16;
+            let mut col_parts = [];
+            let mut prev_col = zeros([1, 1, 1, 3]);
+            for xi in 0..len(x_idx) {
+                let xj = x_idx[xi] / 16;
+                let xl = x_len[xi] / 16;
+                let tile = decode_vit3d_tile(z_vol, ts, te, zi, zl, xj, xl);
+                let cur = (xi > 0) ? blend_axis(prev_col, tile, x_ov[xi - 1], 2) : tile;
+                prev_col = tile;
+                let trim_r = (xi + 1 < len(x_idx)) ? x_ov[xi] : 0;
+                col_parts = append(col_parts, slice(cur, 0, cur.shape(2) - trim_r, axis=2));
+            }
+            let row_strip = (len(col_parts) == 1) ? col_parts[0] : concat(col_parts, axis=2);
+            row_strips = append(row_strips, row_strip);
+        }
+
+        let mut row_parts = [];
+        for yi in 0..len(row_strips) {
+            let cur = (yi > 0) ? blend_axis(row_strips[yi - 1], row_strips[yi], y_ov[yi - 1], 1) : row_strips[yi];
+            let trim_b = (yi + 1 < len(row_strips)) ? y_ov[yi] : 0;
+            row_parts = append(row_parts, slice(cur, 0, cur.shape(1) - trim_b, axis=1));
+        }
+        let clip_dec = (len(row_parts) == 1) ? row_parts[0] : concat(row_parts, axis=1);
+        let F_c = clip_dec.shape(0);
+
+        for j in 0..2 {
+            let fs = j * chunk_dec;
+            let fe = min(fs + chunk_dec, F_c);
+            if fe > fs + frame_pre_padding {
+                let f_beg = fs + frame_pre_padding;
+                let chk = slice(clip_dec, f_beg, fe - f_beg, axis=0);
+                if j == 0 {
+                    let chk_b = has_dec_overlap ? blend_axis(dec_overlap, chk, frame_overlap, 0) : chk;
+                    has_dec_overlap = false;
+                    out_parts = append(out_parts, chk_b);
+                } else {
+                    dec_overlap = chk;
+                    has_dec_overlap = true;
+                }
+            }
+        }
+        if (i == num_chunks - 1) && has_dec_overlap {
+            out_parts = append(out_parts, dec_overlap);
+            has_dec_overlap = false;
+        }
+    }
+
+    let raw_all = (len(out_parts) == 1) ? out_parts[0] : concat(out_parts, axis=0);
+    let keep_F = min(expected_F, raw_all.shape(0));
+    let rgb_raw = slice(raw_all, 0, keep_F, axis=0);
+    let im_mean = reshape(tensor([0.485, 0.456, 0.406]), [1, 1, 1, 3]);
+    let im_std = reshape(tensor([0.229, 0.224, 0.225]), [1, 1, 1, 3]);
+    return clamp(rgb_raw * im_std + im_mean, 0.0, 1.0);
+}
+
+fn encode_h3_keyframe(rgb_hwc: tensor, H: int, W: int) -> tensor {
+    let im_mean = reshape(tensor([0.485, 0.456, 0.406]), [1, 1, 3]);
+    let im_std = reshape(tensor([0.229, 0.224, 0.225]), [1, 1, 3]);
+    let norm_img = (rgb_hwc - im_mean) / im_std;
+
+    let yt = split_vae_tiles(H, 256, 64, 16);
+    let xt = split_vae_tiles(W, 256, 64, 16);
+    let y_idx = yt["starts"];
+    let y_len = yt["lens"];
+    let y_ov = yt["overlaps"];
+    let x_idx = xt["starts"];
+    let x_len = xt["lens"];
+    let x_ov = xt["overlaps"];
+
+    let mut row_strips = [];
+    for yi in 0..len(y_idx) {
+        let th = y_len[yi];
+        let mut col_parts = [];
+        let mut prev_col = zeros([1, 1, 1, 48]);
+        for xi in 0..len(x_idx) {
+            let tw = x_len[xi];
+            let tile_in = slice(slice(norm_img, y_idx[yi], th, axis=0), x_idx[xi], tw, axis=1);
+            let raw = video_vae_enc(reshape(tile_in, [th * tw, 3]), grid_thw=[1, th, tw]);
+            let tile = reshape(raw, [1, th / 16, tw / 16, 48]);
+            let cur = (xi > 0) ? blend_axis(prev_col, tile, x_ov[xi - 1] / 16, 2) : tile;
+            prev_col = tile;
+            let trim_r = (xi + 1 < len(x_idx)) ? (x_ov[xi] / 16) : 0;
+            col_parts = append(col_parts, slice(cur, 0, cur.shape(2) - trim_r, axis=2));
+        }
+        let row_strip = (len(col_parts) == 1) ? col_parts[0] : concat(col_parts, axis=2);
+        row_strips = append(row_strips, row_strip);
+    }
+
+    let mut row_parts = [];
+    for yi in 0..len(row_strips) {
+        let cur = (yi > 0) ? blend_axis(row_strips[yi - 1], row_strips[yi], y_ov[yi - 1] / 16, 1) : row_strips[yi];
+        let trim_b = (yi + 1 < len(row_strips)) ? (y_ov[yi] / 16) : 0;
+        row_parts = append(row_parts, slice(cur, 0, cur.shape(1) - trim_b, axis=1));
+    }
+    let moments = (len(row_parts) == 1) ? row_parts[0] : concat(row_parts, axis=1);
+    let mean_hw24 = slice(reshape(moments, [H / 16, W / 16, 48]), 0, 24, axis=2);
+    let mu3 = reshape(vae_latents_mean(), [1, 1, 24]);
+    let std3 = reshape(vae_latents_std(), [1, 1, 24]);
+    let norm_hw24 = (mean_hw24 - mu3) / std3;
+    return permute(norm_hw24, [2, 0, 1]);
+}
+
+fn decode_h3_audio_vae(latent_32_2_t: tensor, T_aud: int) -> tensor {
+    let expected = T_aud * 800;
+    let mut chans = [];
+    for ch in 0..2 {
+        let z_ch = reshape(slice(latent_32_2_t, ch, 1, axis=1), [32, T_aud]);
+        let z_lc = permute(z_ch, [1, 0]);
+        let raw = reshape(audio_vae(z_lc), [-1]);
+        let n = raw.shape(0);
+        let mut wave = zeros([1, expected]);
+        let copy_n = min(expected, n);
+        if copy_n > 0 {
+            wave = scatter_slice(wave, reshape(slice(raw, 0, copy_n, axis=0), [1, copy_n]), 0, axis=1);
+        }
+        chans = append(chans, wave);
+    }
+    return concat(chans[0], chans[1], axis=0);
+}
+
+fn encode_h3_prompts(pos_prompt: string, neg_prompt: string, want_neg: bool) -> (f32[..], f32[..]) {
+    let pos_key = "h3_prompt:" + pos_prompt;
+    let neg_key = "h3_prompt:" + neg_prompt;
+    let hit_pos = cache_has(pos_key);
+    let hit_neg = (!want_neg) || cache_has(neg_key);
+    if hit_pos && hit_neg {
+        let p_t = cache_get(pos_key);
+        let n_t = want_neg ? cache_get(neg_key) : p_t;
+        return (p_t, n_t);
+    }
+
+    let mut pos_cond = zeros([1, 5120]);
+    let mut neg_cond = zeros([1, 5120]);
+    if hit_pos {
+        pos_cond = cache_get(pos_key);
+    } else {
+        let ids = tok(pos_prompt, weights=te_w, add_bos=false, fallback_id=151643, max_len=2048);
+        let raw = text_encoder(ids);
+        pos_cond = reshape(raw, [ids.shape(1), 5120]);
+        cache_put(pos_key, pos_cond);
+    }
+
+    if want_neg {
+        if hit_neg {
+            neg_cond = cache_get(neg_key);
+        } else {
+            if neg_prompt == pos_prompt {
+                neg_cond = pos_cond;
+            } else {
+                let ids_n = tok(neg_prompt, weights=te_w, add_bos=false, fallback_id=151643, max_len=2048);
+                let raw_n = text_encoder(ids_n);
+                neg_cond = reshape(raw_n, [ids_n.shape(1), 5120]);
+                cache_put(neg_key, neg_cond);
+            }
+        }
+    } else {
+        neg_cond = pos_cond;
+    }
+
+    unload(te_w);
+    return (pos_cond, neg_cond);
+}
+
+fn run_dit_branch(
+    v_patches: tensor, a_patches: tensor, tref: tensor,
+    t_sin: tensor, rcos: tensor, rsin: tensor,
+    l_txt: int, has_cond: bool, cond_rows: int, aud_rows: int, vid_rows: int,
+    rv: int, ra: int, rc: int,
+    T_lat: int, H_lat: int, W_lat: int, T_aud: int,
+    audio_in: tensor, sig_a: float, a_scale: float
+) -> (f32[..], f32[..]) {
+    let aud_a = l_txt + cond_rows;
+    let vid_a = aud_a + aud_rows;
+
+    let mut m_parts = [full([l_txt, 1], value=float(rv * 3 + 1))];
+    if has_cond {
+        m_parts = append(m_parts, full([cond_rows, 1], value=float(rc * 3 + 0)));
+    }
+    m_parts = append(m_parts, full([aud_rows, 1], value=float(ra * 3 + 2)));
+    m_parts = append(m_parts, full([vid_rows, 1], value=float(rv * 3 + 0)));
+    let mod_idx = concat(m_parts, axis=0);
+
+    let (v_out_rows, a_out_rows) = dit(
+        v_patches, a_patches, tref, t_sin, mod_idx, rcos, rsin,
+        tensor([0.0, float(cond_rows)]),
+        tensor([float(cond_rows), float(vid_rows)]),
+        tensor([float(aud_a), float(aud_rows)]),
+        tensor([float(vid_a), float(vid_rows)]),
+        tensor([float(ra)], shape=[1, 1]),
+        tensor([float(rv)], shape=[1, 1])
+    );
+
+    let out_v = unpatchify_video_neg(v_out_rows, T_lat, H_lat, W_lat);
+    let out_a_raw = unpack_audio_neg(a_out_rows, T_aud);
+    if abs(a_scale - 1.0) > 0.000001 {
+        let c1 = 1.0 - a_scale;
+        let c2 = 1.0 + (a_scale - 1.0) * sig_a;
+        return (out_v, audio_in * c1 + out_a_raw * c2);
+    }
+    return (out_v, out_a_raw);
+}
+
+fn main(req: Request, state: State) -> Response {
+    let t_all0 = time_ms();
+    let prompt = req.str("prompt", "");
+    let neg_prompt = req.str("negative_prompt", "").trim();
+    let width = max(256, (int(clamp(req.int("width", 768), 256, 1280)) / 32) * 32);
+    let height = max(256, (int(clamp(req.int("height", 448), 256, 1280)) / 32) * 32);
+    let F_aligned = align_frame_count(int(clamp(req.int("frames", 39), 5, 209)));
+    let fps = int(clamp(req.int("fps", 24), 8, 60));
+    let steps = int(clamp(req.int("steps", 4), 1, 50));
+    let seed = req.int("seed", 42);
+    let cfg_scale = clamp(req.float("cfg_scale", (neg_prompt.len() > 0) ? 2.0 : 1.0), 1.0, 15.0);
+    let reuse_req = req.bool("reuse_last_frame", true);
+    let use_euler = req.str("sampler", "res_multistep") == "euler";
+
+    let T_lat = video_latent_t(F_aligned);
+    let H_lat = height / 16;
+    let W_lat = width / 16;
+    let T_aud = audio_latent_t(F_aligned, fps);
+    let frame_rows = (H_lat / 2) * (W_lat / 2);
+    let vid_rows = T_lat * frame_rows;
+    let aud_rows = 2 * T_aud;
+
+    // 1. Prompt formatting & memoized 50-layer Qwen3-VL-32B text encoding (+ immediate unload)
+    let formatted = format_context_ir(prompt);
+    let want_cfg = cfg_scale > 1.0001;
+    let neg_formatted = (neg_prompt.len() > 0) ? ("integrated_multimodal_description: [Shot 1] " + neg_prompt) : "";
+    let (cond_raw, neg_cond_raw) = encode_h3_prompts(formatted, neg_formatted, want_cfg);
+    let l_txt = cond_raw.shape(0);
+    let neg_l_txt = neg_cond_raw.shape(0);
+
+    // 2. Check incoming tail keyframe conditioning
+    let has_cond = reuse_req && state.has("tail_kf_latent") &&
+                   (state.int("tail_h_lat", 0) == H_lat) &&
+                   (state.int("tail_w_lat", 0) == W_lat);
+    let cond_rows = has_cond ? frame_rows : 0;
+    let visual_cond_noise_aug = 0.999;
+
+    // 3. On-demand DiT + TokenRefiner sampling loop
+    let t_dit0 = time_ms();
+    let text_ref = refiner(cond_raw);
+    let mut neg_text_ref = text_ref;
+    if want_cfg {
+        neg_text_ref = refiner(neg_cond_raw);
+    }
+
+    let default_inv_freq = pow(10000.0, (-2.0 * arange(0, 16)) / 32.0);
+    let inv_freq = dit_w.tensor("rope.inv_freq", default_inv_freq);
+    let (rcos, rsin) = build_h3_rope(l_txt, has_cond, T_lat, H_lat, W_lat, T_aud, inv_freq);
+    let mut neg_rcos = rcos;
+    let mut neg_rsin = rsin;
+    if want_cfg {
+        let (nc, ns) = build_h3_rope(neg_l_txt, has_cond, T_lat, H_lat, W_lat, T_aud, inv_freq);
+        neg_rcos = nc;
+        neg_rsin = ns;
+    }
+
+    let mut kf_patches = zeros([0, 96]);
+    if has_cond {
+        let kf_lat = reshape(state.tensor("tail_kf_latent"), [24, 1, H_lat, W_lat]);
+        let kf_p0 = patchify_video(kf_lat, 1, H_lat, W_lat);
+        let kf_eps = randn([frame_rows, 96], seed=seed);
+        kf_patches = kf_p0 * visual_cond_noise_aug + kf_eps * (1.0 - visual_cond_noise_aug);
+    }
+
+    let shift_v = 12.0;
+    let shift_a = 3.0;
+    let a_scale = 4.0;
+    let sigmas = compute_simple_sigmas(steps, shift_v);
+    let sig0 = float(sigmas[0]);
+
+    let mut x_v = randn([24, T_lat, H_lat, W_lat], seed=seed) * sig0;
+    let mut x_a = randn([32, 2, T_aud], seed=seed + 658704) * sig0;
+    let mut old_den_v = x_v;
+    let mut old_den_a = x_a;
+    let mut has_old_den = false;
+    let mut old_sigma = 0.0;
+
+    for step in 0..steps {
+        let sig_v = max(0.000001, float(sigmas[step]));
+        let sig_next = float(sigmas[step + 1]);
+        let sig_a = time_shift_sigma(sig_v, shift_v, shift_a);
+        let carry = sig_a / sig_v;
+        let audio_in = x_a * carry;
+
+        let t_v = 1.0 - sig_v;
+        let t_a = 1.0 - sig_a;
+        let t_cond = max(t_v, visual_cond_noise_aug);
+
+        let unique_t = has_cond ? tensor([t_v, t_a, t_cond]) : tensor([t_v, t_a]);
+        let rv = 0;
+        let ra = 1;
+        let rc = has_cond ? 2 : 0;
+        let t_sin = make_h3_sinusoidal_256(unique_t);
+
+        let vid_p = patchify_video(x_v, T_lat, H_lat, W_lat);
+        let v_patches = has_cond ? concat(kf_patches, vid_p, axis=0) : vid_p;
+        let a_patches = pack_audio(audio_in, T_aud);
+
+        let (v_c, a_c) = run_dit_branch(
+            v_patches, a_patches, text_ref,
+            t_sin, rcos, rsin,
+            l_txt, has_cond, cond_rows, aud_rows, vid_rows,
+            rv, ra, rc,
+            T_lat, H_lat, W_lat, T_aud,
+            audio_in, sig_a, a_scale
+        );
+
+        let mut out_v = v_c;
+        let mut out_a = a_c;
+        if want_cfg {
+            let (v_u, a_u) = run_dit_branch(
+                v_patches, a_patches, neg_text_ref,
+                t_sin, neg_rcos, neg_rsin,
+                neg_l_txt, has_cond, cond_rows, aud_rows, vid_rows,
+                rv, ra, rc,
+                T_lat, H_lat, W_lat, T_aud,
+                audio_in, sig_a, a_scale
+            );
+            let g = cfg_scale - 1.0;
+            out_v = v_c + (v_c - v_u) * g;
+            out_a = a_c + (a_c - a_u) * g;
+        }
+
+        let den_v = x_v - out_v * sig_v;
+        let den_a = x_a - out_a * sig_v;
+
+        if use_euler || sig_next <= 0.0 || (!has_old_den) {
+            if sig_next <= 0.0 {
+                x_v = den_v;
+                x_a = den_a;
+            } else {
+                let ratio = (sig_next - sig_v) / sig_v;
+                x_v = x_v + (x_v - den_v) * ratio;
+                x_a = x_a + (x_a - den_a) * ratio;
+            }
+        } else {
+            let t_cur = -log(sig_v);
+            let t_old = -log(old_sigma);
+            let t_nxt = -log(sig_next);
+            let t_prv = -log(float(sigmas[step - 1]));
+            let h = t_nxt - t_cur;
+            let c2 = (t_prv - t_old) / h;
+            let phi1 = expm1(-h) / (-h);
+            let phi2 = (phi1 - 1.0) / (-h);
+            let b2 = (abs(c2) > 0.000000000001) ? (phi2 / c2) : 0.0;
+            let b1 = phi1 - b2;
+            let ef = exp(-h);
+            x_v = x_v * ef + den_v * (h * b1) + old_den_v * (h * b2);
+            x_a = x_a * ef + den_a * (h * b1) + old_den_a * (h * b2);
+        }
+
+        old_den_v = den_v;
+        old_den_a = den_a;
+        has_old_den = true;
+        old_sigma = sig_next;
+    }
+
+    let a_lat_final = x_a * (1.0 / a_scale);
+    unload(dit_w);
+    let dit_sample_sec = (time_ms() - t_dit0) / 1000.0;
+
+    // 4. On-demand ViT3D Video VAE Decode + Tail Keyframe Encode (+ immediate unload)
+    let t_v0 = time_ms();
+    let rgb = decode_h3_video_vae(x_v, T_lat, H_lat, W_lat);
+    let out_F = rgb.shape(0);
+    let video_vae_decode_sec = (time_ms() - t_v0) / 1000.0;
+
+    let t_kf0 = time_ms();
+    let last_frame = reshape(slice(rgb, out_F - 1, 1, axis=0), [height, width, 3]);
+    let tail_kf_latent = encode_h3_keyframe(last_frame, height, width);
+    let keyframe_encode_sec = (time_ms() - t_kf0) / 1000.0;
+    unload(vvae_w);
+
+    // 5. On-demand Stereo Audio VAE Decode (32 kHz) (+ immediate unload)
+    let mut audio_vae_decode_sec = 0.0;
+    let tail_png = img_codec(rgb, frame_idx=-1);
+    let mut video_mp4 = tail_png;
+    if avae_w.exists() {
+        let t_a0 = time_ms();
+        let audio_2l = decode_h3_audio_vae(a_lat_final, T_aud);
+        unload(avae_w);
+        audio_vae_decode_sec = (time_ms() - t_a0) / 1000.0;
+        video_mp4 = muxer(rgb, audio_2l, fps=fps, sample_rate=32000);
+    } else {
+        video_mp4 = muxer(rgb, fps=fps);
+    }
+
+    let total_sec = (time_ms() - t_all0) / 1000.0;
+    return response(
+        video_mp4=video_mp4,
+        tail_png=tail_png,
+        width=width,
+        height=height,
+        frames=out_F,
+        fps=float(fps),
+        reused_prev_tail=has_cond,
+        timings={
+            "dit_sample_sec": dit_sample_sec,
+            "video_vae_decode_sec": video_vae_decode_sec,
+            "audio_vae_decode_sec": audio_vae_decode_sec,
+            "keyframe_encode_sec": keyframe_encode_sec,
+            "total_sec": total_sec
+        },
+        state={
+            "tail_kf_latent": tail_kf_latent,
+            "tail_h_lat": H_lat,
+            "tail_w_lat": W_lat,
+            "width": width,
+            "height": height
+        }
+    );
+}

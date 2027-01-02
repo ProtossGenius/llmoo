@@ -46,5 +46,16 @@ if(NOT EMSCRIPTEN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httpli
             )
             add_dependencies(test_server_pool_and_cli bench_llmoo)
         endif()
+
+        llmoo_add_gtest(test_zero_cpp_video_service
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zero_cpp_video_service.cpp"
+            llmoo_http
+        )
+        target_include_directories(test_zero_cpp_video_service PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib"
+        )
+        target_compile_definitions(test_zero_cpp_video_service PRIVATE
+            LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
     endif()
 endif()

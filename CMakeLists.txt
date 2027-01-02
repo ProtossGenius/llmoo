@@ -58,6 +58,19 @@ if(NOT nlohmann_json_FOUND)
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
+# 构建期将 arch/**/*.oom 脚本自动嵌入为默认零外部依赖注册表（含可 import 的子图模块，运行期仍支持 --oom / model.oom 热覆盖）
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+file(GLOB_RECURSE LLMOO_OOM_ARCH_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/arch/*.oom")
+set(LLMOO_EMBEDDED_OOM_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_oom.cpp")
+add_custom_command(
+    OUTPUT "${LLMOO_EMBEDDED_OOM_CPP}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_oom.py"
+            --root "${CMAKE_CURRENT_SOURCE_DIR}/arch"
+            "${LLMOO_EMBEDDED_OOM_CPP}" ${LLMOO_OOM_ARCH_FILES}
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_oom.py" ${LLMOO_OOM_ARCH_FILES}
+    COMMENT "Embedding built-in .oom architecture scripts"
+)
+
 # ----------------------------------------------------------------------------
 # 1. 独立 `.oom` 强类型 DSL 编译器前端库（可被 llmoo 核心库、动态后端插件与 oom-lsp 共享）
 # ----------------------------------------------------------------------------
@@ -68,6 +81,7 @@ add_library(llmoo_oom STATIC
     src/oom/typechecker.cpp
     src/oom/compiler.cpp
     src/oom/lsp_session.cpp
+    "${LLMOO_EMBEDDED_OOM_CPP}"
 )
 add_library(llmoo::oom ALIAS llmoo_oom)
 target_include_directories(llmoo_oom
@@ -84,19 +98,6 @@ endif()
 # 独立强类型 .oom 语言服务器（不依赖任何计算后端，支持 macOS/Linux 跨平台编译发布）
 add_executable(oom-lsp tools/oom_lsp/oom_lsp.cpp)
 target_link_libraries(oom-lsp PRIVATE llmoo::oom nlohmann_json::nlohmann_json)
-
-# 构建期将 arch/**/*.oom 脚本自动嵌入为默认零外部依赖注册表（含可 import 的子图模块，运行期仍支持 --oom / model.oom 热覆盖）
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
-file(GLOB_RECURSE LLMOO_OOM_ARCH_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/arch/*.oom")
-set(LLMOO_EMBEDDED_OOM_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_oom.cpp")
-add_custom_command(
-    OUTPUT "${LLMOO_EMBEDDED_OOM_CPP}"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_oom.py"
-            --root "${CMAKE_CURRENT_SOURCE_DIR}/arch"
-            "${LLMOO_EMBEDDED_OOM_CPP}" ${LLMOO_OOM_ARCH_FILES}
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_oom.py" ${LLMOO_OOM_ARCH_FILES}
-    COMMENT "Embedding built-in .oom architecture scripts"
-)
 
 # ----------------------------------------------------------------------------
 # 2. 动态后端插件（原生构建）vs 静态后端（EMSCRIPTEN WASM）
@@ -167,7 +168,6 @@ add_library(llmoo STATIC
     src/server/chat_template.cpp
     src/data/mnist_dataset.cpp
     src/data/dataset_registry.cpp
-    "${LLMOO_EMBEDDED_OOM_CPP}"
     ${LLMOO_CORE_BACKEND_SOURCES}
 )
 set_source_files_properties(src/opt/stress_workload.cpp src/media/codec_registry.cpp PROPERTIES

@@ -405,6 +405,58 @@ bool tensor_broadcast_binary(const PipelineTensor& a_in,
     return true;
 }
 
+bool tensor_broadcast_pow(const PipelineTensor& a_in,
+                          const PipelineTensor& b_in,
+                          PipelineTensor&       out,
+                          std::string*          out_err) {
+    const PipelineTensor a = tensor_to_f32(a_in);
+    const PipelineTensor b = tensor_to_f32(b_in);
+    const size_t ra = a.dims.size();
+    const size_t rb = b.dims.size();
+    const size_t ro = std::max(ra, rb);
+    std::vector<int64_t> out_dims(ro, 1);
+    std::vector<int64_t> a_dims_pad(ro, 1), b_dims_pad(ro, 1);
+    for (size_t i = 0; i < ra; ++i) a_dims_pad[ro - ra + i] = a.dims[i];
+    for (size_t i = 0; i < rb; ++i) b_dims_pad[ro - rb + i] = b.dims[i];
+    for (size_t i = 0; i < ro; ++i) {
+        if (a_dims_pad[i] == b_dims_pad[i]) out_dims[i] = a_dims_pad[i];
+        else if (a_dims_pad[i] == 1)        out_dims[i] = b_dims_pad[i];
+        else if (b_dims_pad[i] == 1)        out_dims[i] = a_dims_pad[i];
+        else {
+            if (out_err) *out_err = "Incompatible tensor broadcast shapes for pow()";
+            return false;
+        }
+    }
+    const auto a_st = compute_strides(a_dims_pad);
+    const auto b_st = compute_strides(b_dims_pad);
+    size_t total = 1;
+    for (int64_t d : out_dims) total *= static_cast<size_t>(std::max<int64_t>(0, d));
+    std::vector<float> dst(total, 0.0f);
+
+    if (a.f32.size() == total && b.f32.size() == total && a_dims_pad == b_dims_pad) {
+        for (size_t i = 0; i < total; ++i) {
+            dst[i] = static_cast<float>(std::pow(static_cast<double>(a.f32[i]), static_cast<double>(b.f32[i])));
+        }
+    } else if (ro > 0 && total > 0) {
+        std::vector<int64_t> coord(ro, 0);
+        for (size_t flat = 0; flat < total; ++flat) {
+            size_t ia = 0, ib = 0;
+            for (size_t d = 0; d < ro; ++d) {
+                if (a_dims_pad[d] > 1) ia += static_cast<size_t>(coord[d] * a_st[d]);
+                if (b_dims_pad[d] > 1) ib += static_cast<size_t>(coord[d] * b_st[d]);
+            }
+            dst[flat] = static_cast<float>(std::pow(static_cast<double>(a.f32[ia]), static_cast<double>(b.f32[ib])));
+            for (int d = static_cast<int>(ro) - 1; d >= 0; --d) {
+                coord[static_cast<size_t>(d)] += 1;
+                if (coord[static_cast<size_t>(d)] < out_dims[static_cast<size_t>(d)]) break;
+                coord[static_cast<size_t>(d)] = 0;
+            }
+        }
+    }
+    out = PipelineTensor::make_f32(std::move(out_dims), std::move(dst));
+    return true;
+}
+
 bool tensor_reshape(const PipelineTensor& in, const std::vector<int64_t>& req_dims,
                     PipelineTensor& out, std::string* out_err) {
     const size_t total = in.numel();
@@ -879,7 +931,24 @@ void OomPipelineRunner::release() {
     modules_.clear();
     codecs_.clear();
     helpers_.clear();
+    memo_cache_.clear();
+    memo_order_.clear();
+    active_backend_name_.clear();
     initialized_ = false;
+}
+
+nlohmann::json OomPipelineRunner::service_defaults() const {
+    std::lock_guard<std::mutex> lk(run_mu_);
+    nlohmann::json out = nlohmann::json::object();
+    if (!mod_.service_decl.present) return out;
+    for (const auto& arg : mod_.service_decl.args) {
+        if (arg.name.empty() || arg.name == "endpoint" || arg.name == "kind") continue;
+        PipelineValue v;
+        if (eval_static_expr(arg.value, overrides_cfg_, v)) {
+            out[arg.name] = pipeline_value_to_json(v);
+        }
+    }
+    return out;
 }
 
 bool OomPipelineRunner::resolve_glob_in_root(const std::string& pattern, std::string& out_path) const {
@@ -1026,7 +1095,13 @@ bool OomPipelineRunner::init_from_source(const std::string& source,
             if (out_err) *out_err = "Failed to resolve imported sub-.oom '" + ms.import_path + "' for module '" + md.name + "'";
             return false;
         }
-        if (!disk_path.empty()) {
+        if (disk_path.rfind("virtual://", 0) == 0) {
+            ms.sub_base_dir = std::filesystem::path(disk_path.substr(10)).parent_path().string();
+        } else if (disk_path.rfind("vfs:///", 0) == 0) {
+            ms.sub_base_dir = std::filesystem::path(disk_path.substr(7)).parent_path().string();
+        } else if (disk_path.rfind("vfs://", 0) == 0) {
+            ms.sub_base_dir = std::filesystem::path(disk_path.substr(6)).parent_path().string();
+        } else if (!disk_path.empty()) {
             ms.sub_base_dir = std::filesystem::path(disk_path).parent_path().string();
         } else {
             ms.sub_base_dir = base_dir_;
@@ -1079,6 +1154,10 @@ bool OomPipelineRunner::init_from_source(const std::string& source,
             if (!ensure_module_compiled(ms, out_err)) return false;
         }
     }
+    if (active_backend_name_.empty()) {
+        auto probe = preferred_backend_.empty() ? create_backend() : create_backend(preferred_backend_);
+        if (probe) active_backend_name_ = probe->name();
+    }
 
     initialized_ = true;
     return true;
@@ -1098,11 +1177,24 @@ bool OomPipelineRunner::ensure_weights_loaded(WeightSlot& ws, std::string* out_e
     if (active_backend_name_.empty()) {
         active_backend_name_ = ws.backend->name();
     }
+    // Extract and merge `.oom`-schema-driven WeightLoadHints from ALL modules bound to this weights handle!
+    io::WeightLoadHints merged_hints;
+    for (const auto& [_, ms] : modules_) {
+        if (ms.weights_handle != ws.name) continue;
+        io::WeightLoadHints mh;
+        if (oom::extract_weight_load_hints(ms.sub_ast, ms.sub_base_dir, mh)) {
+            merged_hints.merge_from(mh);
+        }
+    }
+    nlohmann::json load_opts = nlohmann::json::object();
     if (!ws.resolved_lora_path.empty() && std::fabs(ws.lora_strength) >= 1e-9f) {
-        nlohmann::json j = {
-            {"loras", nlohmann::json::array({{{"path", ws.resolved_lora_path}, {"strength", ws.lora_strength}}})}
-        };
-        ws.backend->set_runtime_schedule_json(j.dump());
+        load_opts["loras"] = nlohmann::json::array({{{"path", ws.resolved_lora_path}, {"strength", ws.lora_strength}}});
+    }
+    if (!merged_hints.empty()) {
+        load_opts["weight_load_hints"] = merged_hints.to_json();
+    }
+    if (!load_opts.empty()) {
+        ws.backend->set_runtime_schedule_json(load_opts.dump());
     }
     if (!ws.backend->load_gguf(ws.resolved_path.c_str(), ws.max_ctx, ws.cfg, ws.vocab, ws.shapes)) {
         if (out_err) *out_err = "Failed to load checkpoint '" + ws.resolved_path + "' for weights '" + ws.name + "'";
@@ -1768,6 +1860,34 @@ bool OomPipelineRunner::run(const PipelineRequest& req,
                 out = PipelineValue::make_float(std::chrono::duration<double, std::milli>(now).count());
                 return true;
             }
+            if (fn == "cache_has") {
+                if (args.pos.empty()) return set_error("cache_has() requires a key");
+                const std::string key = value_to_string(args.pos[0]);
+                out = PipelineValue::make_bool(runner->memo_cache_.count(key) > 0);
+                return true;
+            }
+            if (fn == "cache_get") {
+                if (args.pos.empty()) return set_error("cache_get() requires a key");
+                const std::string key = value_to_string(args.pos[0]);
+                auto it = runner->memo_cache_.find(key);
+                out = (it != runner->memo_cache_.end()) ? it->second : PipelineValue::make_null();
+                return true;
+            }
+            if (fn == "cache_put") {
+                if (args.pos.size() < 2u) return set_error("cache_put() requires (key, value)");
+                const std::string key = value_to_string(args.pos[0]);
+                if (runner->memo_cache_.find(key) == runner->memo_cache_.end()) {
+                    runner->memo_order_.push_back(key);
+                    while (runner->memo_order_.size() > 16u) {
+                        const std::string old = runner->memo_order_.front();
+                        runner->memo_order_.erase(runner->memo_order_.begin());
+                        runner->memo_cache_.erase(old);
+                    }
+                }
+                runner->memo_cache_[key] = args.pos[1];
+                out = args.pos[1];
+                return true;
+            }
 
             // 3. Tensor constructors
             if (fn == "zeros" || fn == "ones" || fn == "full") {
@@ -2013,6 +2133,7 @@ bool OomPipelineRunner::run(const PipelineRequest& req,
             if (fn == "sin")        return apply_unary_math([](double x) { return std::sin(x); });
             if (fn == "cos")        return apply_unary_math([](double x) { return std::cos(x); });
             if (fn == "exp")        return apply_unary_math([](double x) { return std::exp(x); });
+            if (fn == "expm1")      return apply_unary_math([](double x) { return std::expm1(x); });
             if (fn == "log")        return apply_unary_math([](double x) { return std::log(x); });
             if (fn == "sqrt")       return apply_unary_math([](double x) { return std::sqrt(x); });
             if (fn == "rsqrt")      return apply_unary_math([](double x) { return 1.0 / std::sqrt(x); });
@@ -2024,14 +2145,21 @@ bool OomPipelineRunner::run(const PipelineRequest& req,
 
             if (fn == "pow") {
                 if (args.pos.size() < 2u) return set_error("pow() requires 2 arguments");
-                const double e = args.pos[1].as_double();
-                if (args.pos[0].kind == PipelineValue::Kind::Tensor) {
-                    PipelineTensor t = tensor_to_f32(args.pos[0].tensor_val);
-                    for (float& v : t.f32) v = static_cast<float>(std::pow(static_cast<double>(v), e));
-                    out = PipelineValue::make_tensor(std::move(t));
+                if (args.pos[0].kind == PipelineValue::Kind::Tensor ||
+                    args.pos[1].kind == PipelineValue::Kind::Tensor) {
+                    PipelineTensor a = (args.pos[0].kind == PipelineValue::Kind::Tensor)
+                                           ? args.pos[0].tensor_val
+                                           : PipelineTensor::make_f32({1}, {static_cast<float>(args.pos[0].as_double())});
+                    PipelineTensor b = (args.pos[1].kind == PipelineValue::Kind::Tensor)
+                                           ? args.pos[1].tensor_val
+                                           : PipelineTensor::make_f32({1}, {static_cast<float>(args.pos[1].as_double())});
+                    PipelineTensor res;
+                    std::string perr;
+                    if (!tensor_broadcast_pow(a, b, res, &perr)) return set_error(perr);
+                    out = PipelineValue::make_tensor(std::move(res));
                     return true;
                 }
-                out = PipelineValue::make_float(std::pow(args.pos[0].as_double(), e));
+                out = PipelineValue::make_float(std::pow(args.pos[0].as_double(), args.pos[1].as_double()));
                 return true;
             }
             if (fn == "clamp") {
@@ -2643,6 +2771,92 @@ bool OomPipelineRunner::match_bundle_pipeline(const std::string& bundle_dir,
         }
     }
 
+    return false;
+}
+
+bool OomPipelineRunner::resolve_bundle_for_path(const std::string& model_arg,
+                                                std::string&       out_bundle_dir,
+                                                PipelineEntry&     out_entry,
+                                                std::string*       out_oom_disk_path) {
+    namespace fs = std::filesystem;
+    out_bundle_dir.clear();
+    if (out_oom_disk_path) out_oom_disk_path->clear();
+    std::error_code ec;
+    if (model_arg.empty() || !fs::exists(model_arg, ec)) return false;
+
+    const fs::path canon = fs::weakly_canonical(model_arg, ec);
+    const fs::path p = ec ? fs::path(model_arg) : canon;
+
+    if (fs::is_directory(p, ec)) {
+        if (match_bundle_pipeline(p.string(), out_entry, out_oom_disk_path)) {
+            out_bundle_dir = p.string();
+            return true;
+        }
+        return false;
+    }
+
+    if (!fs::is_regular_file(p, ec) || is_executable_oom_file(p.string())) {
+        return false;
+    }
+
+    const fs::path parent = p.parent_path();
+    std::vector<fs::path> cand_roots;
+    if (!parent.empty()) {
+        // Check grandparent bundle root FIRST so `<root>/diffusion_models/<ckpt>` resolves to `<root>`
+        // rather than matching a flat fallback glob inside `diffusion_models/`!
+        if (parent.has_parent_path() && parent.parent_path() != parent) {
+            cand_roots.push_back(parent.parent_path());
+        }
+        cand_roots.push_back(parent);
+    }
+    for (size_t ri = 0; ri < cand_roots.size(); ++ri) {
+        const fs::path& root = cand_roots[ri];
+        const bool is_direct_parent = (root == parent);
+        PipelineEntry cand_entry;
+        std::string cand_disk;
+        if (!match_bundle_pipeline(root.string(), cand_entry, &cand_disk)) continue;
+
+        bool file_matches = false;
+        std::error_code rec;
+        const std::string rel_str = fs::relative(p, root, rec).generic_string();
+        if (!rec && !rel_str.empty()) {
+            const fs::path rp(rel_str);
+            const std::string r_dir  = rp.parent_path().generic_string();
+            const std::string r_file = rp.filename().string();
+            for (const auto& g : cand_entry.bundle_globs) {
+                size_t pos = 0;
+                while (pos <= g.size()) {
+                    size_t bar = g.find('|', pos);
+                    if (bar == std::string::npos) bar = g.size();
+                    const std::string seg = trim_ws(g.substr(pos, bar - pos));
+                    if (!seg.empty()) {
+                        const fs::path gp(seg);
+                        const std::string g_dir  = gp.parent_path().generic_string();
+                        const std::string g_file = gp.filename().string();
+                        if (g_dir == r_dir && wildcard_match_segment(g_file.c_str(), r_file.c_str(), /*ci=*/true)) {
+                            file_matches = true;
+                            break;
+                        }
+                    }
+                    if (bar == g.size()) break;
+                    pos = bar + 1;
+                }
+                if (file_matches) break;
+            }
+        }
+        if (!file_matches && is_direct_parent && !cand_disk.empty() && cand_entry.bundle_globs.empty()) {
+            std::error_code eec;
+            if (fs::equivalent(fs::path(cand_disk).parent_path(), root, eec)) {
+                file_matches = true;
+            }
+        }
+        if (file_matches) {
+            out_bundle_dir = root.string();
+            out_entry      = std::move(cand_entry);
+            if (out_oom_disk_path) *out_oom_disk_path = std::move(cand_disk);
+            return true;
+        }
+    }
     return false;
 }
 

@@ -196,4 +196,22 @@ bool extract_oom_train_spec(const std::string& source,
                             std::string*       out_error = nullptr,
                             const std::string& base_dir  = "");
 
+// Extract `.oom`-schema-driven Safetensors weight layout & config-inference hints from a Normal `.oom` AST
+bool extract_weight_load_hints(const OomModule&     mod,
+                               const std::string&   base_dir,
+                               io::WeightLoadHints& out_hints);
+
+bool extract_weight_load_hints_from_source(const std::string&   source,
+                                           const std::string&   base_dir,
+                                           io::WeightLoadHints& out_hints);
+
+// Match a Safetensors checkpoint's raw tensor names against registered Normal `.oom` schemas
+// (via `io_arch` if already known, or by structural weight-pattern matching across `ArchRegistry` + `$LLMOO_ARCH`)
+bool auto_match_oom_weight_load_hints(const std::vector<std::string>& raw_tensor_names,
+                                      std::string&                    io_arch,
+                                      io::WeightLoadHints&            out_hints);
+
+// Test whether a tensor key matches a `.oom` weight pattern (where `{ident}` matches `[0-9]+`).
+bool match_oom_weight_pattern(const std::string& pattern, const std::string& key);
+
 } // namespace llmoo::oom

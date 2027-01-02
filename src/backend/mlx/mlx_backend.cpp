@@ -10515,6 +10515,9 @@ public:
                     }
                 }
             }
+            if (j.contains("weight_load_hints") && j["weight_load_hints"].is_object()) {
+                pending_weight_hints_ = io::WeightLoadHints::from_json(j["weight_load_hints"]);
+            }
         } catch (...) {
         }
     }
@@ -11681,6 +11684,9 @@ public:
 
         std::vector<io::LoraLoadSpec> active_loras = std::move(pending_loras_);
         pending_loras_.clear();
+        io::WeightLoadHints active_hints = std::move(pending_weight_hints_);
+        pending_weight_hints_ = io::WeightLoadHints{};
+        const io::WeightLoadHints* hints_ptr = active_hints.empty() ? nullptr : &active_hints;
 
         std::unordered_map<std::string, std::vector<GpuLoraPair>> gpu_lora_map;
         bool use_gpu_lora = false;
@@ -11711,10 +11717,10 @@ public:
         const bool load_ok = (active_loras.empty() || use_gpu_lora)
             ? io::load_model_file_streaming(path ? std::string(path) : std::string(),
                                             max_ctx, out_cfg, out_vocab, out_weight_shapes,
-                                            on_tensor, &err)
+                                            on_tensor, &err, "", hints_ptr)
             : io::load_model_file_streaming_with_lora(path ? std::string(path) : std::string(),
                                                       max_ctx, active_loras, out_cfg, out_vocab,
-                                                      out_weight_shapes, on_tensor, &err);
+                                                      out_weight_shapes, on_tensor, &err, "", hints_ptr);
         gpu_lora_map.clear();
         mx::clear_cache();
         if (!load_ok) {
@@ -26578,6 +26584,7 @@ private:
     MtpStats                                           mtp_stats_{};
     MlxRuntimeSchedule                                 sched_{};
     std::vector<io::LoraLoadSpec>                      pending_loras_;
+    io::WeightLoadHints                                pending_weight_hints_;
     bool                                               profiling_enabled_   = false;
     std::vector<MlxTelemetryRecord>                    telemetry_records_;
 

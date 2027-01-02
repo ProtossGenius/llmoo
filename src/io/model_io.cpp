@@ -1,4 +1,5 @@
 #include "llmoo/io/model_io.hpp"
+#include "llmoo/oom/compiler.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -2432,13 +2433,118 @@ void transpose_conv_transpose1d_iok_to_oki_bytes(std::vector<uint8_t>& bytes, DT
     bytes.swap(tmp);
 }
 
+} // namespace
+
+nlohmann::json WeightLoadHints::to_json() const {
+    nlohmann::json j = nlohmann::json::object();
+    j["arch_name"]          = arch_name;
+    j["preserve_raw_names"] = preserve_raw_names;
+    nlohmann::json jr = nlohmann::json::array();
+    for (const auto& r : rules) {
+        nlohmann::json obj = {
+            {"pattern", r.pattern},
+            {"layout", static_cast<int>(r.layout)},
+            {"declared_rank", r.declared_rank},
+            {"is_optional", r.is_optional},
+        };
+        if (!r.dim_cfg_keys.empty()) obj["dim_cfg_keys"] = r.dim_cfg_keys;
+        jr.push_back(std::move(obj));
+    }
+    j["rules"] = std::move(jr);
+    nlohmann::json jl = nlohmann::json::array();
+    for (const auto& lr : layer_rules) {
+        jl.push_back({{"prefix_before_idx", lr.prefix_before_idx}, {"cfg_key", lr.cfg_key}});
+    }
+    j["layer_rules"] = std::move(jl);
+    return j;
+}
+
+WeightLoadHints WeightLoadHints::from_json(const nlohmann::json& j) {
+    WeightLoadHints h;
+    if (!j.is_object()) return h;
+    h.arch_name          = j.value("arch_name", std::string());
+    h.preserve_raw_names = j.value("preserve_raw_names", false);
+    if (j.contains("rules") && j["rules"].is_array()) {
+        for (const auto& item : j["rules"]) {
+            if (!item.is_object()) continue;
+            WeightPatternRule r;
+            r.pattern       = item.value("pattern", std::string());
+            r.layout        = static_cast<WeightLayoutHint>(item.value("layout", 0));
+            r.declared_rank = item.value("declared_rank", 0);
+            r.is_optional   = item.value("is_optional", false);
+            if (item.contains("dim_cfg_keys") && item["dim_cfg_keys"].is_array()) {
+                for (const auto& dk : item["dim_cfg_keys"]) {
+                    r.dim_cfg_keys.push_back(dk.is_string() ? dk.get<std::string>() : std::string());
+                }
+            }
+            if (!r.pattern.empty()) h.rules.push_back(std::move(r));
+        }
+    }
+    if (j.contains("layer_rules") && j["layer_rules"].is_array()) {
+        for (const auto& item : j["layer_rules"]) {
+            if (!item.is_object()) continue;
+            LayerCountRule lr;
+            lr.prefix_before_idx = item.value("prefix_before_idx", std::string());
+            lr.cfg_key           = item.value("cfg_key", std::string());
+            if (!lr.prefix_before_idx.empty() && !lr.cfg_key.empty()) h.layer_rules.push_back(std::move(lr));
+        }
+    }
+    return h;
+}
+
+void WeightLoadHints::merge_from(const WeightLoadHints& other) {
+    if (arch_name.empty() && !other.arch_name.empty()) arch_name = other.arch_name;
+    if (other.preserve_raw_names) preserve_raw_names = true;
+    std::unordered_set<std::string> seen_pat;
+    for (const auto& r : rules) seen_pat.insert(r.pattern);
+    for (const auto& r : other.rules) {
+        if (seen_pat.insert(r.pattern).second) rules.push_back(r);
+    }
+    std::unordered_set<std::string> seen_lr;
+    for (const auto& lr : layer_rules) seen_lr.insert(lr.prefix_before_idx + "\n" + lr.cfg_key);
+    for (const auto& lr : other.layer_rules) {
+        if (seen_lr.insert(lr.prefix_before_idx + "\n" + lr.cfg_key).second) layer_rules.push_back(lr);
+    }
+}
+
+namespace {
+
+std::string strip_generic_safetensors_wrapper(const std::string& raw) {
+    if (raw.compare(0, 22, "model.diffusion_model.") == 0) return raw.substr(22);
+    if (raw.compare(0, 16, "diffusion_model.") == 0)       return raw.substr(16);
+    return raw;
+}
+
+const WeightPatternRule* find_matching_hint_rule(const WeightLoadHints& hints,
+                                                 const std::string&     raw_name,
+                                                 std::string&           out_matched_name) {
+    if (hints.rules.empty()) return nullptr;
+    for (const auto& r : hints.rules) {
+        if (oom::match_oom_weight_pattern(r.pattern, raw_name)) {
+            out_matched_name = raw_name;
+            return &r;
+        }
+    }
+    const std::string stripped = strip_generic_safetensors_wrapper(raw_name);
+    if (stripped != raw_name) {
+        for (const auto& r : hints.rules) {
+            if (oom::match_oom_weight_pattern(r.pattern, stripped)) {
+                out_matched_name = stripped;
+                return &r;
+            }
+        }
+    }
+    return nullptr;
+}
+
 bool load_safetensors_reader(DataReader&                 r,
                              int                         max_ctx,
                              ParsedModel&                out,
                              std::string*                err,
                              const std::string&          sibling_dir   = "",
                              bool                        metadata_only = false,
-                             const TensorStreamCallback* stream_cb     = nullptr) {
+                             const TensorStreamCallback* stream_cb     = nullptr,
+                             const WeightLoadHints*      explicit_hints = nullptr) {
     out = ParsedModel{};
     out.format = ModelFileFormat::Safetensors;
 
@@ -2543,19 +2649,81 @@ bool load_safetensors_reader(DataReader&                 r,
         }
     }
 
-    if (!has_llmoo_meta && out.cfg.arch.empty()) {
-        if (hdr.contains("text_embedding_projection.video_aggregate_embed.weight") &&
-            hdr.contains("model.layers.0.self_attn.q_proj.weight")) {
-            out.cfg.arch = "ltx2_5_text_encoder";
-            out.cfg.set("arch", "ltx2_5_text_encoder");
-        } else if (hdr.contains("__metadata__") && hdr["__metadata__"].is_object() &&
-                   hdr["__metadata__"].contains("minimax_h3_te")) {
-            out.cfg.arch = "minimax_h3_text_encoder";
-            out.cfg.set("arch", "minimax_h3_text_encoder");
+    // Collect raw tensor names from header for `.oom`-schema-driven WeightLoadHints matching
+    std::vector<std::string> hdr_tensor_names;
+    std::unordered_set<std::string> hdr_name_set;
+    hdr_tensor_names.reserve(hdr.size());
+    hdr_name_set.reserve(hdr.size());
+    bool hdr_has_ltx_audio = false;
+    bool hdr_has_dit_blocks0 = false;
+    for (auto it = hdr.begin(); it != hdr.end(); ++it) {
+        if (it.key() == "__metadata__") continue;
+        hdr_tensor_names.push_back(it.key());
+        hdr_name_set.insert(it.key());
+        if (it.key().find("audio_patchify_proj.weight") != std::string::npos ||
+            it.key().find("audio_attn1.to_q.weight") != std::string::npos) {
+            hdr_has_ltx_audio = true;
+        }
+        if (it.key().compare(0, 9, "blocks.0.") == 0 ||
+            it.key().compare(0, 21, "transformer_blocks.0.") == 0) {
+            hdr_has_dit_blocks0 = true;
         }
     }
 
-    const bool do_hf_norm = !has_llmoo_meta && should_normalize_hf_names(out.cfg.arch);
+    // Legacy Diffusers / QKV-concat standalone HuggingFace checkpoints (only when no explicit `.oom` hints supplied)
+    const bool hints_explicit = (explicit_hints && !explicit_hints->empty());
+    const bool is_hf_whisper = !has_llmoo_meta && !hints_explicit &&
+                               hdr_name_set.count("model.encoder.conv1.weight") > 0 &&
+                               hdr_name_set.count("model.encoder.layers.0.self_attn.q_proj.weight") > 0;
+    const bool is_hf_wan = !has_llmoo_meta && !hints_explicit && !is_hf_whisper &&
+                           (out.cfg.arch.empty() || out.cfg.arch == "wan_t2v" || out.cfg.arch == "wan") &&
+                           hdr_name_set.count("patch_embedding.weight") > 0 &&
+                           (hdr_name_set.count("blocks.0.self_attn.q.weight") > 0 ||
+                            hdr_name_set.count("blocks.0.attn1.to_q.weight") > 0);
+    const bool is_hf_ltx = !has_llmoo_meta && !hints_explicit && !is_hf_whisper && !is_hf_wan && !hdr_has_ltx_audio &&
+                           (out.cfg.arch == "ltx_video" ||
+                            (hdr_name_set.count("patchify_proj.weight") > 0 &&
+                             hdr_name_set.count("transformer_blocks.0.attn1.to_q.weight") > 0) ||
+                            (hdr_name_set.count("model.diffusion_model.patchify_proj.weight") > 0 &&
+                             hdr_name_set.count("model.diffusion_model.transformer_blocks.0.attn1.to_q.weight") > 0) ||
+                            (hdr_name_set.count("diffusion_model.patchify_proj.weight") > 0 &&
+                             hdr_name_set.count("diffusion_model.transformer_blocks.0.attn1.to_q.weight") > 0) ||
+                            (hdr_name_set.count("proj_in.weight") > 0 &&
+                             hdr_name_set.count("transformer_blocks.0.attn1.to_q.weight") > 0 &&
+                             (hdr_name_set.count("caption_projection.linear_1.weight") > 0 ||
+                              hdr_name_set.count("time_embed.linear.weight") > 0 ||
+                              hdr_name_set.count("adaln_single.linear.weight") > 0)));
+    const bool is_hf_dit = !has_llmoo_meta && !hints_explicit && !is_hf_whisper && !is_hf_wan && !is_hf_ltx &&
+                           hdr_has_dit_blocks0 &&
+                           (out.cfg.arch.empty() || out.cfg.arch == "image_gen" || out.cfg.arch == "dit") &&
+                           (hdr_name_set.count("patch_embed.proj.weight") > 0 ||
+                            hdr_name_set.count("x_embedder.proj.weight") > 0 ||
+                            hdr_name_set.count("pos_embed.proj.weight") > 0);
+
+    WeightLoadHints active_hints;
+    bool            has_oom_hints = false;
+    if (hints_explicit) {
+        active_hints  = *explicit_hints;
+        has_oom_hints = true;
+        if (out.cfg.arch.empty() && !active_hints.arch_name.empty()) {
+            out.cfg.arch = active_hints.arch_name;
+            out.cfg.set("arch", out.cfg.arch);
+        }
+    } else if (!has_llmoo_meta && !is_hf_whisper && !is_hf_wan && !is_hf_ltx && !is_hf_dit) {
+        std::string matched_arch = out.cfg.arch;
+        if (oom::auto_match_oom_weight_load_hints(hdr_tensor_names, matched_arch, active_hints)) {
+            has_oom_hints = true;
+            if (out.cfg.arch.empty() && !matched_arch.empty()) {
+                out.cfg.arch = matched_arch;
+                out.cfg.set("arch", out.cfg.arch);
+            }
+        }
+    }
+
+    const bool do_hf_norm = !has_llmoo_meta &&
+                            !is_hf_whisper && !is_hf_wan && !is_hf_ltx && !is_hf_dit &&
+                            !(has_oom_hints && active_hints.preserve_raw_names) &&
+                            should_normalize_hf_names(out.cfg.arch);
     bool hf_has_input_ln   = false;
     bool hf_has_pre_ffw_ln = false;
     if (do_hf_norm) {
@@ -2647,91 +2815,6 @@ bool load_safetensors_reader(DataReader&                 r,
         raw_name_to_idx[e.raw_name] = entries.size();
         entries.push_back(std::move(e));
     }
-
-    // Detect standalone HuggingFace Whisper, MiniMax H3, Wan2.1 Video DiT, LTX-Video / LTX-2.5 DiT, and DiT / Sana / PixArt layouts when no llmoo metadata is present
-    const bool is_hf_whisper = !has_llmoo_meta &&
-                               raw_name_to_idx.count("model.encoder.conv1.weight") > 0 &&
-                               raw_name_to_idx.count("model.encoder.layers.0.self_attn.q_proj.weight") > 0;
-    bool has_dit_swiglu_or_audio = false;
-    bool has_ltx_audio_tensors   = false;
-    if (!has_llmoo_meta && !is_hf_whisper) {
-        for (const auto& e : entries) {
-            if (e.raw_name.find("audio_attn1.to_q.weight") != std::string::npos ||
-                e.raw_name.find("audio_to_video_attn") != std::string::npos ||
-                e.raw_name.find("video_to_audio_attn") != std::string::npos ||
-                e.raw_name.find("audio_patchify_proj.weight") != std::string::npos) {
-                has_ltx_audio_tensors = true;
-            }
-            if (e.raw_name == "blocks.0.ffn_gate.weight" ||
-                e.raw_name == "blocks.0.mlp.gate_proj.weight" ||
-                e.raw_name == "blocks.0.ffn.gate_proj.weight" ||
-                e.raw_name == "blocks.0.ffn.w1.weight" ||
-                e.raw_name == "audio_patch_embed.weight") {
-                has_dit_swiglu_or_audio = true;
-            }
-        }
-    }
-    const bool is_hf_minimax_h3 =
-        !has_llmoo_meta && !is_hf_whisper &&
-        (out.cfg.arch == "minimax_h3" || out.cfg.arch == "hailuo_h3" ||
-         out.cfg.arch == "minimax_video" || out.cfg.arch == "h3_video" ||
-         (out.cfg.arch.empty() &&
-          raw_name_to_idx.count("video_patch_proj.weight") > 0 &&
-          raw_name_to_idx.count("blocks.0.attn.qkv_proj.weight") > 0) ||
-         (out.cfg.arch.empty() && has_dit_swiglu_or_audio &&
-          (raw_name_to_idx.count("patch_embed.weight") > 0 ||
-           raw_name_to_idx.count("patch_embedding.weight") > 0 ||
-           raw_name_to_idx.count("patchify_proj.weight") > 0) &&
-          (raw_name_to_idx.count("blocks.0.cross_attn.q.weight") > 0 ||
-           raw_name_to_idx.count("blocks.0.attn2.to_q.weight") > 0 ||
-           raw_name_to_idx.count("blocks.0.self_attn.q.weight") > 0)));
-    const bool is_hf_wan = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 &&
-                           (out.cfg.arch.empty() || out.cfg.arch == "wan_t2v" || out.cfg.arch == "wan") &&
-                           raw_name_to_idx.count("patch_embedding.weight") > 0 &&
-                           (raw_name_to_idx.count("blocks.0.self_attn.q.weight") > 0 ||
-                            raw_name_to_idx.count("blocks.0.attn1.to_q.weight") > 0);
-    const bool is_hf_ltx = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan &&
-                           (out.cfg.arch == "ltx2_5" || out.cfg.arch == "ltx_video" ||
-                            has_ltx_audio_tensors ||
-                            (raw_name_to_idx.count("patchify_proj.weight") > 0 &&
-                             raw_name_to_idx.count("transformer_blocks.0.attn1.to_q.weight") > 0) ||
-                            (raw_name_to_idx.count("model.diffusion_model.patchify_proj.weight") > 0 &&
-                             raw_name_to_idx.count("model.diffusion_model.transformer_blocks.0.attn1.to_q.weight") > 0) ||
-                            (raw_name_to_idx.count("diffusion_model.patchify_proj.weight") > 0 &&
-                             raw_name_to_idx.count("diffusion_model.transformer_blocks.0.attn1.to_q.weight") > 0) ||
-                            (raw_name_to_idx.count("proj_in.weight") > 0 &&
-                             raw_name_to_idx.count("transformer_blocks.0.attn1.to_q.weight") > 0 &&
-                             (raw_name_to_idx.count("caption_projection.linear_1.weight") > 0 ||
-                              raw_name_to_idx.count("time_embed.linear.weight") > 0 ||
-                              raw_name_to_idx.count("adaln_single.linear.weight") > 0)));
-    bool is_hf_dit = false;
-    if (!has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan && !is_hf_ltx &&
-        (out.cfg.arch.empty() || out.cfg.arch == "image_gen" || out.cfg.arch == "dit") &&
-        (raw_name_to_idx.count("patch_embed.proj.weight") > 0 ||
-         raw_name_to_idx.count("x_embedder.proj.weight") > 0 ||
-         raw_name_to_idx.count("pos_embed.proj.weight") > 0)) {
-        for (const auto& e : entries) {
-            if (e.raw_name.compare(0, 9, "blocks.0.") == 0 ||
-                e.raw_name.compare(0, 21, "transformer_blocks.0.") == 0) {
-                is_hf_dit = true;
-                break;
-            }
-        }
-    }
-    const bool is_ltx2_5_upsampler = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan && !is_hf_ltx && !is_hf_dit &&
-                                     raw_name_to_idx.count("initial_conv.weight") > 0 &&
-                                     raw_name_to_idx.count("upsampler.0.weight") > 0;
-    const bool is_ltx2_5_vae = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan && !is_hf_ltx && !is_hf_dit && !is_ltx2_5_upsampler &&
-                               raw_name_to_idx.count("decoder.conv_in.conv.weight") > 0 &&
-                               raw_name_to_idx.count("decoder.up_blocks.8.res_blocks.0.conv1.conv.weight") > 0;
-    const bool is_minimax_h3_vae_dec = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan && !is_hf_ltx && !is_hf_dit &&
-                                       !is_ltx2_5_upsampler && !is_ltx2_5_vae &&
-                                       raw_name_to_idx.count("decoder.register_tokens") > 0 &&
-                                       raw_name_to_idx.count("decoder.x_embedder.weight") > 0;
-    const bool is_minimax_h3_audio_vae = !has_llmoo_meta && !is_hf_whisper && !is_hf_minimax_h3 && !is_hf_wan && !is_hf_ltx && !is_hf_dit &&
-                                         !is_ltx2_5_upsampler && !is_ltx2_5_vae && !is_minimax_h3_vae_dec &&
-                                         raw_name_to_idx.count("dec_in_proj.weight") > 0 &&
-                                         raw_name_to_idx.count("decoder.activation_post.act.alpha") > 0;
 
     // Detect MLX affine, GPTQ/AWQ, Per-Expert 3D MoE Packing, FP8 scale-inv, & Whisper/DiT QKV concat groups
     struct PairedWorkItem {
@@ -3126,17 +3209,6 @@ bool load_safetensors_reader(DataReader&                 r,
                 e.st_shape.size() == 3) {
                 item.kind = PairedWorkItem::Kind::WhisperConv1d;
             }
-        } else if (is_hf_minimax_h3) {
-            item.out_name = e.raw_name;
-            if ((e.raw_name == "patch_embed.weight" || e.raw_name == "patch_embedding.weight" ||
-                 e.raw_name == "patchify_proj.weight" || e.raw_name == "audio_patch_embed.weight") &&
-                e.st_shape.size() >= 3u) {
-                item.kind = PairedWorkItem::Kind::FlattenNDTo2D;
-            } else if ((e.raw_name == "head.modulation" || e.raw_name == "scale_shift_table" ||
-                        ends_with_str(e.raw_name, ".modulation") || ends_with_str(e.raw_name, ".scale_shift_table")) &&
-                       e.st_shape.size() >= 2u) {
-                item.kind = PairedWorkItem::Kind::FlattenTo1D;
-            }
         } else if (is_hf_wan) {
             bool flatten_nd = false;
             bool flatten_1d = false;
@@ -3163,23 +3235,54 @@ bool load_safetensors_reader(DataReader&                 r,
             }
         } else {
             item.out_name = e.name;
-            if (!has_llmoo_meta && !e.is_u32 && !e.is_i32 &&
-                (e.dtype == DType::F32 || e.dtype == DType::F16 || e.dtype == DType::BF16) &&
-                ends_with_str(e.raw_name, ".weight")) {
-                if (e.st_shape.size() == 5u) {
-                    item.kind = PairedWorkItem::Kind::Conv3dChannelsLast;
-                } else if (e.st_shape.size() == 4u) {
-                    item.kind = PairedWorkItem::Kind::Conv2dChannelsLast;
-                } else if (e.st_shape.size() == 3u &&
-                           e.raw_name.find("exps") == std::string::npos &&
-                           e.raw_name.find("experts") == std::string::npos) {
-                    if (e.raw_name.find(".ups.") != std::string::npos ||
-                        e.raw_name.find(".conv_transpose") != std::string::npos) {
-                        item.kind = PairedWorkItem::Kind::ConvTranspose1dChannelsLast;
-                    } else if (is_minimax_h3_audio_vae ||
-                               e.raw_name.find("conv") != std::string::npos ||
-                               e.raw_name.find("dec_in_proj") != std::string::npos) {
-                        item.kind = PairedWorkItem::Kind::Conv1dChannelsLast;
+            // `.oom`-schema-driven layout selection (zero model-name or tensor-substring hardcoding!)
+            std::string matched_name;
+            const WeightPatternRule* rule = has_oom_hints
+                                                ? find_matching_hint_rule(active_hints, e.raw_name, matched_name)
+                                                : nullptr;
+            if (rule) {
+                if (!do_hf_norm) item.out_name = matched_name;
+                if (!has_llmoo_meta && !e.is_u32 && !e.is_i32 &&
+                    (e.dtype == DType::F32 || e.dtype == DType::F16 || e.dtype == DType::BF16)) {
+                    switch (rule->layout) {
+                        case WeightLayoutHint::Conv3D:
+                            if (e.st_shape.size() == 5u) item.kind = PairedWorkItem::Kind::Conv3dChannelsLast;
+                            break;
+                        case WeightLayoutHint::Conv2D:
+                            if (e.st_shape.size() == 4u) item.kind = PairedWorkItem::Kind::Conv2dChannelsLast;
+                            break;
+                        case WeightLayoutHint::Conv1D:
+                            if (e.st_shape.size() == 3u) item.kind = PairedWorkItem::Kind::Conv1dChannelsLast;
+                            break;
+                        case WeightLayoutHint::ConvTranspose1D:
+                            if (e.st_shape.size() == 3u) item.kind = PairedWorkItem::Kind::ConvTranspose1dChannelsLast;
+                            break;
+                        case WeightLayoutHint::Rank2FlattenND:
+                            if (e.st_shape.size() >= 3u) item.kind = PairedWorkItem::Kind::FlattenNDTo2D;
+                            break;
+                        case WeightLayoutHint::Rank1Flatten:
+                            if (e.st_shape.size() >= 2u) item.kind = PairedWorkItem::Kind::FlattenTo1D;
+                            break;
+                        case WeightLayoutHint::Plain:
+                        case WeightLayoutHint::Auto:
+                        default:
+                            break;
+                    }
+                }
+            } else {
+                // Also strip generic wrapper prefix for auxiliary tensors in wrapper-prefixed checkpoints
+                if (has_oom_hints && active_hints.preserve_raw_names && !do_hf_norm) {
+                    const std::string st = strip_generic_safetensors_wrapper(e.raw_name);
+                    if (st != e.raw_name) item.out_name = st;
+                }
+                // Pure rank-based fallback when no `.oom` schema rule matched (5D->Conv3D, 4D->Conv2D)
+                if (!has_llmoo_meta && !e.is_u32 && !e.is_i32 &&
+                    (e.dtype == DType::F32 || e.dtype == DType::F16 || e.dtype == DType::BF16) &&
+                    ends_with_str(e.raw_name, ".weight")) {
+                    if (e.st_shape.size() == 5u) {
+                        item.kind = PairedWorkItem::Kind::Conv3dChannelsLast;
+                    } else if (e.st_shape.size() == 4u) {
+                        item.kind = PairedWorkItem::Kind::Conv2dChannelsLast;
                     }
                 }
             }
@@ -3778,50 +3881,38 @@ bool load_safetensors_reader(DataReader&                 r,
             if (time_dim > 0)  out.cfg.set("time_dim", time_dim);
             if (text_dim > 0)  out.cfg.set("text_dim", text_dim);
             out.cfg.set("rope_base", 10000.0);
-        } else if (is_hf_minimax_h3) {
-            infer_minimax_h3_config(out.weight_shapes, out.cfg);
         } else if (is_hf_ltx) {
             infer_ltx_video_config(out.weight_shapes, out.cfg);
-        } else if (is_ltx2_5_upsampler) {
-            out.cfg.arch = "ltx2_5_upsampler";
-            out.cfg.set("arch", "ltx2_5_upsampler");
-            int n_pre = 0, n_post = 0;
-            for (const auto& [k, _] : out.weight_shapes) {
-                int l = -1;
-                std::string rest;
-                if (parse_layer_prefix(k, "res_blocks.", l, rest)) n_pre = std::max(n_pre, l + 1);
-                if (parse_layer_prefix(k, "post_upsample_res_blocks.", l, rest)) n_post = std::max(n_post, l + 1);
+        } else if (has_oom_hints && active_hints.preserve_raw_names) {
+            // Generic `.oom`-schema-driven config inference (layer counts & symbolic weight dims)
+            if (!active_hints.arch_name.empty() && out.cfg.arch.empty()) {
+                out.cfg.arch = active_hints.arch_name;
+                out.cfg.set("arch", active_hints.arch_name);
             }
-            if (auto it = out.weight_shapes.find("initial_conv.weight"); it != out.weight_shapes.end() && it->second.dims.size() == 5) {
-                out.cfg.set("in_channels", static_cast<int>(it->second.dims[0]));
-                out.cfg.set("mid_channels", static_cast<int>(it->second.dims[4]));
+            for (const auto& lr : active_hints.layer_rules) {
+                int max_idx = -1;
+                for (const auto& [k, _] : out.weight_shapes) {
+                    int l = -1;
+                    std::string rest;
+                    if (parse_layer_prefix(k, lr.prefix_before_idx.c_str(), l, rest)) {
+                        max_idx = std::max(max_idx, l);
+                    }
+                }
+                if (max_idx >= 0 && !out.cfg.has(lr.cfg_key)) {
+                    out.cfg.set(lr.cfg_key, max_idx + 1);
+                }
             }
-            if (n_pre > 0)  out.cfg.set("n_res_blocks", n_pre);
-            if (n_post > 0) out.cfg.set("n_post_res_blocks", n_post);
-        } else if (is_ltx2_5_vae) {
-            out.cfg.arch = "ltx2_5_vae";
-            out.cfg.set("arch", "ltx2_5_vae");
-        } else if (is_minimax_h3_vae_dec) {
-            out.cfg.arch = "minimax_h3_vae_dec";
-            out.cfg.set("arch", "minimax_h3_vae_dec");
-            int n_layer = 0, n_embd = 0;
-            for (const auto& [k, _] : out.weight_shapes) {
-                int l = -1;
-                std::string rest;
-                if (parse_layer_prefix(k, "decoder.transformer_blocks.", l, rest)) n_layer = std::max(n_layer, l + 1);
+            for (const auto& r : active_hints.rules) {
+                if (r.dim_cfg_keys.empty() || r.pattern.find('{') != std::string::npos) continue;
+                auto wit = out.weight_shapes.find(r.pattern);
+                if (wit == out.weight_shapes.end()) continue;
+                const auto& dims = wit->second.dims;
+                for (size_t di = 0; di < std::min(dims.size(), r.dim_cfg_keys.size()); ++di) {
+                    if (!r.dim_cfg_keys[di].empty() && dims[di] > 0 && !out.cfg.has(r.dim_cfg_keys[di])) {
+                        out.cfg.set(r.dim_cfg_keys[di], static_cast<int>(dims[di]));
+                    }
+                }
             }
-            if (auto it = out.weight_shapes.find("decoder.x_embedder.weight"); it != out.weight_shapes.end() && it->second.dims.size() == 2) {
-                n_embd = static_cast<int>(it->second.dims[1]);
-            }
-            if (n_layer > 0) out.cfg.set("n_layer", n_layer);
-            if (n_embd > 0) {
-                out.cfg.set("n_embd", n_embd);
-                out.cfg.set("head_dim", 64);
-                out.cfg.set("n_head", std::max(1, n_embd / 64));
-            }
-        } else if (is_minimax_h3_audio_vae) {
-            out.cfg.arch = "minimax_h3_audio_vae";
-            out.cfg.set("arch", "minimax_h3_audio_vae");
         } else if (is_hf_dit) {
             out.cfg.arch = "image_gen";
             out.cfg.set("arch", "image_gen");
@@ -4819,14 +4910,15 @@ ModelFileFormat detect_model_format_from_path(const std::string& path) {
     return detect_from_extension(path);
 }
 
-bool load_model_memory(const uint8_t*     data,
-                       size_t             size,
-                       int                max_ctx,
-                       ParsedModel&       out,
-                       std::string*       err,
-                       const uint8_t*     tok_data,
-                       size_t             tok_size,
-                       const std::string& hint_path) {
+bool load_model_memory(const uint8_t*         data,
+                       size_t                 size,
+                       int                    max_ctx,
+                       ParsedModel&           out,
+                       std::string*           err,
+                       const uint8_t*         tok_data,
+                       size_t                 tok_size,
+                       const std::string&     hint_path,
+                       const WeightLoadHints* hints) {
     if (!data || size == 0) {
         set_err(err, "Empty model memory buffer");
         return false;
@@ -4839,7 +4931,7 @@ bool load_model_memory(const uint8_t*     data,
         case ModelFileFormat::GGUF:
             return load_gguf_reader(r, max_ctx, out, err);
         case ModelFileFormat::Safetensors:
-            return load_safetensors_reader(r, max_ctx, out, err);
+            return load_safetensors_reader(r, max_ctx, out, err, "", false, nullptr, hints);
         case ModelFileFormat::Llama2C:
             return load_llama2c_reader(r, max_ctx, out, err, tok_data, tok_size);
         case ModelFileFormat::LlmooNative:
@@ -4851,11 +4943,12 @@ bool load_model_memory(const uint8_t*     data,
     }
 }
 
-bool load_model_file(const std::string& path,
-                     int                max_ctx,
-                     ParsedModel&       out,
-                     std::string*       err,
-                     const std::string& tokenizer_path) {
+bool load_model_file(const std::string&     path,
+                     int                    max_ctx,
+                     ParsedModel&           out,
+                     std::string*           err,
+                     const std::string&     tokenizer_path,
+                     const WeightLoadHints* hints) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::exists(path, ec)) {
@@ -4868,7 +4961,7 @@ bool load_model_file(const std::string& path,
         fs::path dir(path);
         fs::path single = dir / "model.safetensors";
         if (fs::is_regular_file(single, ec)) {
-            return load_model_file(single.string(), max_ctx, out, err, tokenizer_path);
+            return load_model_file(single.string(), max_ctx, out, err, tokenizer_path, hints);
         }
         fs::path index = dir / "model.safetensors.index.json";
         if (fs::is_regular_file(index, ec)) {
@@ -4903,7 +4996,7 @@ bool load_model_file(const std::string& path,
             out.format = ModelFileFormat::Safetensors;
             for (const auto& sf : shards) {
                 ParsedModel shard_m;
-                if (!load_model_file((dir / sf).string(), max_ctx, shard_m, err, tokenizer_path)) {
+                if (!load_model_file((dir / sf).string(), max_ctx, shard_m, err, tokenizer_path, hints)) {
                     return false;
                 }
                 if (out.cfg.arch.empty()) out.cfg = shard_m.cfg;
@@ -4942,7 +5035,8 @@ bool load_model_file(const std::string& path,
             ok = load_gguf_reader(r, max_ctx, out, err);
             break;
         case ModelFileFormat::Safetensors:
-            ok = load_safetensors_reader(r, max_ctx, out, err, fs::path(path).parent_path().string());
+            ok = load_safetensors_reader(r, max_ctx, out, err, fs::path(path).parent_path().string(),
+                                         false, nullptr, hints);
             break;
         case ModelFileFormat::Llama2C: {
             // Peek vocab_size first for tokenizer auto-discovery if needed
@@ -4996,7 +5090,8 @@ bool load_model_file_streaming(const std::string&          path,
                                TensorShapeMap&             out_weight_shapes,
                                const TensorStreamCallback& on_tensor,
                                std::string*                err,
-                               const std::string&          tokenizer_path) {
+                               const std::string&          tokenizer_path,
+                               const WeightLoadHints*      hints) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::exists(path, ec)) {
@@ -5014,7 +5109,7 @@ bool load_model_file_streaming(const std::string&          path,
         fs::path single = dir / "model.safetensors";
         if (fs::is_regular_file(single, ec)) {
             return load_model_file_streaming(single.string(), max_ctx, out_cfg, out_vocab,
-                                             out_weight_shapes, on_tensor, err, tokenizer_path);
+                                             out_weight_shapes, on_tensor, err, tokenizer_path, hints);
         }
         fs::path index = dir / "model.safetensors.index.json";
         if (!fs::is_regular_file(index, ec)) {
@@ -5065,7 +5160,7 @@ bool load_model_file_streaming(const std::string&          path,
             DataReader r = DataReader::from_file(fp, static_cast<size_t>(fsz));
             ParsedModel shard_meta;
             const bool ok = load_safetensors_reader(r, max_ctx, shard_meta, err, dir.string(),
-                                                    /*metadata_only=*/false, &on_tensor);
+                                                    /*metadata_only=*/false, &on_tensor, hints);
             std::fclose(fp);
             if (!ok) return false;
             if (out_cfg.arch.empty()) out_cfg = std::move(shard_meta.cfg);
@@ -5101,7 +5196,7 @@ bool load_model_file_streaming(const std::string&          path,
             ok = load_gguf_reader(r, max_ctx, meta, err, /*metadata_only=*/false, &on_tensor);
         } else {
             ok = load_safetensors_reader(r, max_ctx, meta, err, fs::path(path).parent_path().string(),
-                                         /*metadata_only=*/false, &on_tensor);
+                                         /*metadata_only=*/false, &on_tensor, hints);
         }
         std::fclose(fp);
         if (!ok) return false;
@@ -5113,7 +5208,7 @@ bool load_model_file_streaming(const std::string&          path,
 
     // Fallback for smaller formats (Llama2C / LlmooNative)
     ParsedModel parsed;
-    if (!load_model_file(path, max_ctx, parsed, err, tokenizer_path)) return false;
+    if (!load_model_file(path, max_ctx, parsed, err, tokenizer_path, hints)) return false;
     out_cfg           = std::move(parsed.cfg);
     out_vocab         = std::move(parsed.vocab);
     out_weight_shapes = std::move(parsed.weight_shapes);
@@ -5291,13 +5386,15 @@ bool load_model_file_streaming_with_lora(const std::string&               path,
                                          TensorShapeMap&                  out_weight_shapes,
                                          const TensorStreamCallback&      on_tensor,
                                          std::string*                     err,
-                                         const std::string&               tokenizer_path) {
+                                         const std::string&               tokenizer_path,
+                                         const WeightLoadHints*           hints) {
     bool has_active = false;
     for (const auto& s : loras) {
         if (!s.path.empty() && std::fabs(s.strength) >= 1e-9f) { has_active = true; break; }
     }
     if (!has_active) {
-        return load_model_file_streaming(path, max_ctx, out_cfg, out_vocab, out_weight_shapes, on_tensor, err, tokenizer_path);
+        return load_model_file_streaming(path, max_ctx, out_cfg, out_vocab, out_weight_shapes,
+                                         on_tensor, err, tokenizer_path, hints);
     }
     std::unordered_map<std::string, std::vector<LoraDeltaPair>> lora_map;
     if (!build_lora_delta_map(loras, lora_map, err)) return false;
@@ -5306,7 +5403,8 @@ bool load_model_file_streaming_with_lora(const std::string&               path,
         apply_lora_deltas_inplace(td, lora_map);
         return on_tensor ? on_tensor(std::move(td)) : true;
     };
-    return load_model_file_streaming(path, max_ctx, out_cfg, out_vocab, out_weight_shapes, wrapped, err, tokenizer_path);
+    return load_model_file_streaming(path, max_ctx, out_cfg, out_vocab, out_weight_shapes,
+                                     wrapped, err, tokenizer_path, hints);
 }
 
 bool load_model_file_with_lora(const std::string&               path,
@@ -5314,7 +5412,8 @@ bool load_model_file_with_lora(const std::string&               path,
                                const std::vector<LoraLoadSpec>& loras,
                                ParsedModel&                     out,
                                std::string*                     err,
-                               const std::string&               tokenizer_path) {
+                               const std::string&               tokenizer_path,
+                               const WeightLoadHints*           hints) {
     out = ParsedModel{};
     out.format = detect_model_format_from_path(path);
     return load_model_file_streaming_with_lora(
@@ -5323,7 +5422,7 @@ bool load_model_file_with_lora(const std::string&               path,
             out.tensors.push_back(std::move(td));
             return true;
         },
-        err, tokenizer_path);
+        err, tokenizer_path, hints);
 }
 
 bool inspect_model_metadata_memory(const uint8_t*     data,
@@ -5524,14 +5623,15 @@ bool inspect_model_metadata_pread(const PreadFn&     pread,
     }
 }
 
-bool load_model_pread(const PreadFn&     pread,
-                      size_t             total_size,
-                      int                max_ctx,
-                      ParsedModel&       out,
-                      std::string*       err,
-                      const uint8_t*     tok_data,
-                      size_t             tok_size,
-                      const std::string& hint_path) {
+bool load_model_pread(const PreadFn&         pread,
+                      size_t                 total_size,
+                      int                    max_ctx,
+                      ParsedModel&           out,
+                      std::string*           err,
+                      const uint8_t*         tok_data,
+                      size_t                 tok_size,
+                      const std::string&     hint_path,
+                      const WeightLoadHints* hints) {
     if (!pread || total_size == 0) {
         set_err(err, "Empty pread stream");
         return false;
@@ -5544,7 +5644,7 @@ bool load_model_pread(const PreadFn&     pread,
         case ModelFileFormat::GGUF:
             return load_gguf_reader(r, max_ctx, out, err, /*metadata_only=*/false);
         case ModelFileFormat::Safetensors:
-            return load_safetensors_reader(r, max_ctx, out, err, /*sibling_dir=*/"", /*metadata_only=*/false);
+            return load_safetensors_reader(r, max_ctx, out, err, /*sibling_dir=*/"", /*metadata_only=*/false, nullptr, hints);
         case ModelFileFormat::Llama2C:
             return load_llama2c_reader(r, max_ctx, out, err, tok_data, tok_size, /*metadata_only=*/false);
         case ModelFileFormat::LlmooNative:
@@ -5566,7 +5666,8 @@ bool load_model_pread_streaming(const PreadFn&              pread,
                                 std::string*                err,
                                 const uint8_t*              tok_data,
                                 size_t                      tok_size,
-                                const std::string&          hint_path) {
+                                const std::string&          hint_path,
+                                const WeightLoadHints*      hints) {
     if (!pread || total_size == 0) {
         set_err(err, "Empty pread stream");
         return false;
@@ -5582,7 +5683,8 @@ bool load_model_pread_streaming(const PreadFn&              pread,
         ParsedModel meta;
         const bool ok = (fmt == ModelFileFormat::GGUF)
                             ? load_gguf_reader(r, max_ctx, meta, err, /*metadata_only=*/false, &on_tensor)
-                            : load_safetensors_reader(r, max_ctx, meta, err, /*sibling_dir=*/"", /*metadata_only=*/false, &on_tensor);
+                            : load_safetensors_reader(r, max_ctx, meta, err, /*sibling_dir=*/"",
+                                                      /*metadata_only=*/false, &on_tensor, hints);
         if (!ok) return false;
         out_cfg           = std::move(meta.cfg);
         out_vocab         = std::move(meta.vocab);

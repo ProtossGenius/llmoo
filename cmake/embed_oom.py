@@ -104,8 +104,9 @@ def main() -> int:
     for rel_path, var_name, pipe_names, svc_kind, svc_ep, bglobs in pipelines:
         names_init = "{" + ", ".join(f'"{n}"' for n in pipe_names) + "}"
         globs_init = "{" + ", ".join(f'"{g}"' for g in bglobs) + "}"
+        pipe_base_dir = os.path.dirname(rel_path).replace("\\", "/")
         lines.append(
-            f'    reg.register_oom_pipeline("{rel_path}", {var_name}, {names_init}, "{svc_kind}", "{svc_ep}", {globs_init});'
+            f'    reg.register_oom_pipeline("{rel_path}", {var_name}, {names_init}, "{svc_kind}", "{svc_ep}", {globs_init}, "{pipe_base_dir}");'
         )
     lines.append("}")
     lines.append("")

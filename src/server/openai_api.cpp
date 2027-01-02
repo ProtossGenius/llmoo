@@ -6,8 +6,6 @@
 #include "llmoo/media/image_io.hpp"
 #include "llmoo/media/outetts_pipeline.hpp"
 #include "llmoo/media/video_io.hpp"
-#include "llmoo/model/ltx25_pipeline.hpp"
-#include "llmoo/model/minimax_h3_pipeline.hpp"
 #include "llmoo/model/video_pipeline.hpp"
 #include "admin_dashboard_html.hpp"
 #include "multimodal_chat_html.hpp"
@@ -1703,210 +1701,6 @@ struct CachedVideoPipe {
     }
 };
 
-struct DedicatedTailSnapshot {
-    std::string        tail_id;
-    int                width          = 0;
-    int                height         = 0;
-    bool               two_stage      = true;
-    std::string        tail_frame_media_id;
-    std::string        tail_frame_url;
-    std::string        video_url;
-    std::string        prompt;
-
-    // LTX-2.5 Stage 1 & Stage 2 latent tail carries (carry_video_px = 9 -> 2 latent frames)
-    std::vector<float> cv1;
-    std::vector<float> ca1;
-    std::vector<float> cv2;
-    std::vector<float> ca2;
-    int                carry_v_lat    = 0;
-    int                carry_a_lat    = 0;
-    int                carry_video_px = 9;
-
-    // MiniMax-H3 encoded tail keyframe latent [24, H/16, W/16]
-    std::vector<float> h3_tail_kf_latent;
-    int                h3_tail_h_lat  = 0;
-    int                h3_tail_w_lat  = 0;
-};
-
-struct DedicatedVideoRuntime {
-    std::mutex                         mu;
-    DedicatedVideoServerConfig         cfg;
-    std::unique_ptr<Ltx25Pipeline>     ltx25;
-    std::unique_ptr<MiniMaxH3Pipeline> h3;
-    bool                               ready = false;
-    std::string                        backend_name;
-
-    // Active tail-frame continuity state (default target when from_tail_id is omitted)
-    bool               has_tail_state   = false;
-    std::string        active_tail_id;
-    int                tail_width       = 0;
-    int                tail_height      = 0;
-    bool               tail_two_stage   = true;
-    std::string        tail_frame_media_id;
-    std::string        tail_frame_url;
-    std::string        last_video_url;
-    std::string        last_prompt;
-    uint64_t           clip_counter     = 0;
-    int                carry_video_px   = 9;
-
-    // Per-clip tail snapshot store (capped at 128 entries; ~0.43 MB/clip for LTX-2.5, ~0.13 MB for H3)
-    std::unordered_map<std::string, DedicatedTailSnapshot> tail_snapshots;
-    std::vector<std::string>                               tail_order;
-
-    bool is_active() const noexcept { return ready && cfg.enabled(); }
-
-    const DedicatedTailSnapshot* find_snapshot_locked(const std::string& tid) const {
-        if (tid.empty()) return nullptr;
-        auto it = tail_snapshots.find(tid);
-        return (it != tail_snapshots.end()) ? &it->second : nullptr;
-    }
-
-    void store_snapshot_locked(DedicatedTailSnapshot snap) {
-        const std::string tid = snap.tail_id;
-        tail_snapshots[tid] = std::move(snap);
-        tail_order.push_back(tid);
-        while (tail_order.size() > 128u) {
-            const std::string old = tail_order.front();
-            tail_order.erase(tail_order.begin());
-            if (old != active_tail_id) {
-                tail_snapshots.erase(old);
-            }
-        }
-    }
-
-    void apply_active_snapshot_locked(const DedicatedTailSnapshot& snap) {
-        active_tail_id      = snap.tail_id;
-        has_tail_state      = true;
-        tail_width          = snap.width;
-        tail_height         = snap.height;
-        tail_two_stage      = snap.two_stage;
-        tail_frame_media_id = snap.tail_frame_media_id;
-        tail_frame_url      = snap.tail_frame_url;
-        last_video_url      = snap.video_url;
-        last_prompt         = snap.prompt;
-    }
-
-    void reset_tail_locked(bool clear_snapshots = false) {
-        has_tail_state = false;
-        active_tail_id.clear();
-        tail_width     = 0;
-        tail_height    = 0;
-        tail_two_stage = true;
-        tail_frame_media_id.clear();
-        tail_frame_url.clear();
-        if (clear_snapshots) {
-            tail_snapshots.clear();
-            tail_order.clear();
-            last_video_url.clear();
-            last_prompt.clear();
-            clip_counter = 0;
-        }
-    }
-
-    bool init(const DedicatedVideoServerConfig& in_cfg, std::string* out_err) {
-        std::lock_guard<std::mutex> lk(mu);
-        cfg = in_cfg;
-        ready = false;
-        ltx25.reset();
-        h3.reset();
-        reset_tail_locked(/*clear_snapshots=*/true);
-        if (!cfg.enabled()) return true;
-
-        if (cfg.engine == "ltx-2.5") {
-            auto p = std::make_unique<Ltx25Pipeline>();
-            Ltx25ModelPaths mp;
-            mp.dit_path          = cfg.dit_path;
-            mp.video_vae_path    = cfg.video_vae_path;
-            mp.upsampler_path    = cfg.upsampler_path;
-            mp.audio_vae_path    = cfg.audio_vae_path;
-            mp.text_encoder_path = cfg.text_encoder_path;
-            if (!p->init(mp, cfg.preferred_backend, out_err)) {
-                return false;
-            }
-            backend_name = p->backend_name();
-            ltx25        = std::move(p);
-            ready        = true;
-            return true;
-        }
-        if (cfg.engine == "minimax-h3") {
-            auto p = std::make_unique<MiniMaxH3Pipeline>();
-            MiniMaxH3ModelPaths mp;
-            mp.dit_path          = cfg.dit_path;
-            mp.lora_path         = cfg.lora_path;
-            mp.lora_strength     = cfg.lora_strength;
-            mp.text_encoder_path = cfg.text_encoder_path;
-            mp.video_vae_path    = cfg.video_vae_path;
-            mp.audio_vae_path    = cfg.audio_vae_path;
-            if (!p->init(mp, cfg.preferred_backend, out_err)) {
-                return false;
-            }
-            backend_name = p->backend_name();
-            h3           = std::move(p);
-            ready        = true;
-            return true;
-        }
-        if (out_err) *out_err = "Unsupported dedicated video engine: " + cfg.engine;
-        return false;
-    }
-
-    std::string state_json_locked() const {
-        const int def_frames = (cfg.engine == "minimax-h3") ? 39 : 49;
-        std::ostringstream os;
-        os << "{\"ok\":true"
-           << ",\"ready\":" << (ready ? "true" : "false")
-           << ",\"engine\":" << json_quote(cfg.engine)
-           << ",\"model\":" << json_quote(cfg.model_id)
-           << ",\"backend\":" << json_quote(backend_name)
-           << ",\"has_tail_frame\":" << (has_tail_state ? "true" : "false")
-           << ",\"active_tail_id\":" << json_quote(active_tail_id)
-           << ",\"tail_width\":" << tail_width
-           << ",\"tail_height\":" << tail_height
-           << ",\"tail_frame_url\":" << json_quote(tail_frame_url)
-           << ",\"last_video_url\":" << json_quote(last_video_url)
-           << ",\"last_prompt\":" << json_quote(last_prompt)
-           << ",\"clip_count\":" << clip_counter
-           << ",\"snapshot_count\":" << tail_snapshots.size()
-           << ",\"defaults\":{\"width\":768,\"height\":448,\"frames\":" << def_frames << ",\"fps\":24}"
-           << "}";
-        return os.str();
-    }
-};
-
-std::vector<float> slice_ltx_video_tail_ncthw(const std::vector<float>& src, int C, int T, int H, int W, int k) {
-    k = std::min(k, T);
-    std::vector<float> out(static_cast<size_t>(C) * k * H * W);
-    const size_t hw = static_cast<size_t>(H) * W;
-    const int t0 = T - k;
-    for (int c = 0; c < C; ++c) {
-        const float* sp = src.data() + (static_cast<size_t>(c) * T + t0) * hw;
-        float*       dp = out.data() + (static_cast<size_t>(c) * k) * hw;
-        std::memcpy(dp, sp, static_cast<size_t>(k) * hw * sizeof(float));
-    }
-    return out;
-}
-
-std::vector<float> slice_ltx_audio_tail_nctm(const std::vector<float>& src, int C, int T_aud, int F, int k) {
-    k = std::min(k, T_aud);
-    std::vector<float> out(static_cast<size_t>(C) * k * F);
-    const int t0 = T_aud - k;
-    for (int c = 0; c < C; ++c) {
-        const float* sp = src.data() + (static_cast<size_t>(c) * T_aud + t0) * F;
-        float*       dp = out.data() + (static_cast<size_t>(c) * k) * F;
-        std::memcpy(dp, sp, static_cast<size_t>(k) * F * sizeof(float));
-    }
-    return out;
-}
-
-std::string encode_rgb_f32_frame_png(const float* frame_hwc_01, int H, int W) {
-    const size_t n = static_cast<size_t>(H) * static_cast<size_t>(W) * 3u;
-    std::vector<uint8_t> u8(n);
-    for (size_t i = 0; i < n; ++i) {
-        const float v = std::clamp(frame_hwc_01[i] * 255.0f, 0.0f, 255.0f);
-        u8[i] = static_cast<uint8_t>(std::lround(v));
-    }
-    return media::encode_rgb_png(u8, W, H);
-}
-
 struct CatalogHelperItem {
     std::string name;
     std::string path;
@@ -1946,11 +1740,10 @@ struct CatalogSnapshot {
 };
 
 struct PortalRuntimeState {
-    std::string                            models_dir;
-    PortalMediaStore                       media_store;
-    std::shared_ptr<CachedNeuralTts>       tts_cache       = std::make_shared<CachedNeuralTts>();
-    std::shared_ptr<CachedVideoPipe>       video_cache     = std::make_shared<CachedVideoPipe>();
-    std::shared_ptr<DedicatedVideoRuntime> dedicated_video = std::make_shared<DedicatedVideoRuntime>();
+    std::string                      models_dir;
+    PortalMediaStore                 media_store;
+    std::shared_ptr<CachedNeuralTts> tts_cache   = std::make_shared<CachedNeuralTts>();
+    std::shared_ptr<CachedVideoPipe> video_cache = std::make_shared<CachedVideoPipe>();
 
     explicit PortalRuntimeState(std::string mdir = "", std::string media_dir = "")
         : models_dir(std::move(mdir)), media_store(std::move(media_dir)) {}
@@ -2718,8 +2511,12 @@ void register_openai_routes_impl(httplib::Server&                       svr,
     });
 
     // GET /health
-    svr.Get("/health", [resolve, pool_ptr, portal_sp](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/health", [resolve, pool_ptr](const httplib::Request&, httplib::Response& res) {
         auto target = resolve("");
+        auto vid_pipe = (!target && pool_ptr) ? pool_ptr->resolve_pipeline_model("video") : nullptr;
+        if (!target && !vid_pipe && pool_ptr) {
+            vid_pipe = pool_ptr->resolve_pipeline_model("");
+        }
         std::ostringstream os;
         os << "{\"status\":\"ok\"";
         if (target) {
@@ -2728,54 +2525,85 @@ void register_openai_routes_impl(httplib::Server&                       svr,
                << ",\"arch\":" << json_quote(target.model->config().arch)
                << ",\"n_ctx\":" << target.model->config().get_int("n_ctx", 0)
                << ",\"mtp\":" << (target.model->has_mtp() ? "true" : "false");
-        } else if (portal_sp && portal_sp->dedicated_video && portal_sp->dedicated_video->is_active()) {
-            auto dv = portal_sp->dedicated_video;
-            std::lock_guard<std::mutex> lk(dv->mu);
-            os << ",\"backend\":" << json_quote(dv->backend_name)
-               << ",\"model\":" << json_quote(dv->cfg.model_id)
-               << ",\"arch\":" << json_quote(dv->cfg.engine)
-               << ",\"video_engine\":" << json_quote(dv->cfg.engine)
-               << ",\"has_tail_frame\":" << (dv->has_tail_state ? "true" : "false")
-               << ",\"tail_frame_url\":" << json_quote(dv->tail_frame_url);
+        } else if (vid_pipe && vid_pipe->pipeline) {
+            std::lock_guard<std::mutex> lk(vid_pipe->exec_mu);
+            const bool has_tail = vid_pipe->snapshot_store && vid_pipe->snapshot_store->has_tail_state;
+            const std::string tail_url = vid_pipe->snapshot_store ? vid_pipe->snapshot_store->tail_frame_url : "";
+            os << ",\"backend\":" << json_quote(vid_pipe->pipeline->backend_name())
+               << ",\"model\":" << json_quote(vid_pipe->model_id)
+               << ",\"arch\":" << json_quote(vid_pipe->pipeline->pipeline_name())
+               << ",\"video_engine\":" << json_quote(vid_pipe->pipeline->pipeline_name())
+               << ",\"has_tail_frame\":" << (has_tail ? "true" : "false")
+               << ",\"tail_frame_url\":" << json_quote(tail_url);
         }
         if (pool_ptr) {
             auto h = pool_ptr->health_snapshot();
-            if (!target && !(portal_sp && portal_sp->dedicated_video && portal_sp->dedicated_video->is_active())) {
+            if (!target && !(vid_pipe && vid_pipe->pipeline)) {
                 os << ",\"backend\":" << json_quote(h.backend);
             }
-            const int extra_vid = (portal_sp && portal_sp->dedicated_video && portal_sp->dedicated_video->is_active()) ? 1 : 0;
-            os << ",\"loaded_models\":" << (h.loaded_models + extra_vid)
+            os << ",\"loaded_models\":" << h.loaded_models
                << ",\"default_ttl_seconds\":" << h.default_ttl_sec;
         }
         os << "}";
         res.set_content(os.str(), "application/json");
     });
 
-    // GET /api/v1/video/state — active dedicated video engine (LTX-2.5 / MiniMax-H3) & tail-frame status
-    svr.Get("/api/v1/video/state", [portal_sp](const httplib::Request&, httplib::Response& res) {
-        auto dv = portal_sp->dedicated_video;
-        std::lock_guard<std::mutex> lk(dv->mu);
-        res.set_content(dv->state_json_locked(), "application/json");
+    // GET /api/v1/video/state — active executable video pipeline & tail-frame status
+    svr.Get("/api/v1/video/state", [pool_ptr](const httplib::Request& req, httplib::Response& res) {
+        const std::string req_model = req.has_param("model") ? req.get_param_value("model") : "";
+        auto entry = pool_ptr ? pool_ptr->resolve_pipeline_model("video", req_model) : nullptr;
+        if (!entry || !entry->pipeline || !entry->snapshot_store) {
+            PipelineSnapshotStore empty;
+            res.set_content(empty.state_json("", "", "", false).dump(), "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lk(entry->exec_mu);
+        res.set_content(
+            entry->snapshot_store
+                ->state_json(entry->pipeline->pipeline_name(),
+                             entry->model_id,
+                             entry->pipeline->backend_name(),
+                             entry->pipeline->is_initialized(),
+                             entry->pipeline->service_defaults())
+                .dump(),
+            "application/json");
     });
 
     // POST /api/v1/video/reset_tail — clear active tail pointer (or all snapshots when clear_all=true)
-    svr.Post("/api/v1/video/reset_tail", [portal_sp](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/v1/video/reset_tail", [pool_ptr](const httplib::Request& req, httplib::Response& res) {
         bool clear_all = false;
+        std::string req_model;
         if (!req.body.empty()) {
             try {
                 JsonValue body = JsonValue::parse(req.body);
-                if (body.is_object()) clear_all = body["clear_all"].as_bool(false);
+                if (body.is_object()) {
+                    clear_all = body["clear_all"].as_bool(false);
+                    if (body["model"].is_string()) req_model = body["model"].as_string();
+                }
             } catch (...) {
             }
         }
-        auto dv = portal_sp->dedicated_video;
-        std::lock_guard<std::mutex> lk(dv->mu);
-        dv->reset_tail_locked(clear_all);
-        res.set_content(dv->state_json_locked(), "application/json");
+        auto entry = pool_ptr ? pool_ptr->resolve_pipeline_model("video", req_model) : nullptr;
+        if (!entry || !entry->pipeline || !entry->snapshot_store) {
+            PipelineSnapshotStore empty;
+            res.set_content(empty.state_json("", "", "", false).dump(), "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lk(entry->exec_mu);
+        entry->snapshot_store->reset_tail(clear_all);
+        res.set_content(
+            entry->snapshot_store
+                ->state_json(entry->pipeline->pipeline_name(),
+                             entry->model_id,
+                             entry->pipeline->backend_name(),
+                             entry->pipeline->is_initialized(),
+                             entry->pipeline->service_defaults())
+                .dump(),
+            "application/json");
     });
 
     // POST /api/v1/video/set_active_tail — switch active continuation tail to a specific historical clip snapshot
-    svr.Post("/api/v1/video/set_active_tail", [portal_sp](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/v1/video/set_active_tail", [pool_ptr](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -2785,21 +2613,48 @@ void register_openai_routes_impl(httplib::Server&                       svr,
             return;
         }
         const std::string tid = body["tail_id"].is_string() ? body["tail_id"].as_string() : "";
-        auto dv = portal_sp->dedicated_video;
-        std::lock_guard<std::mutex> lk(dv->mu);
-        if (tid.empty() || tid == "none") {
-            dv->reset_tail_locked(/*clear_snapshots=*/false);
-            res.set_content(dv->state_json_locked(), "application/json");
+        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
+        auto entry = pool_ptr ? pool_ptr->resolve_pipeline_model("video", req_model) : nullptr;
+        if (!entry || !entry->pipeline || !entry->snapshot_store) {
+            if (!tid.empty() && tid != "none") {
+                res.status = 404;
+                res.set_content(make_error_json("Unknown tail_id snapshot: " + tid, "not_found"), "application/json");
+                return;
+            }
+            PipelineSnapshotStore empty;
+            res.set_content(empty.state_json("", "", "", false).dump(), "application/json");
             return;
         }
-        const DedicatedTailSnapshot* snap = dv->find_snapshot_locked(tid);
+        std::lock_guard<std::mutex> lk(entry->exec_mu);
+        if (tid.empty() || tid == "none") {
+            entry->snapshot_store->reset_tail(/*clear_snapshots=*/false);
+            res.set_content(
+                entry->snapshot_store
+                    ->state_json(entry->pipeline->pipeline_name(),
+                                 entry->model_id,
+                                 entry->pipeline->backend_name(),
+                                 entry->pipeline->is_initialized(),
+                                 entry->pipeline->service_defaults())
+                    .dump(),
+                "application/json");
+            return;
+        }
+        const PipelineSnapshot* snap = entry->snapshot_store->find_snapshot(tid);
         if (!snap) {
             res.status = 404;
             res.set_content(make_error_json("Unknown tail_id snapshot: " + tid, "not_found"), "application/json");
             return;
         }
-        dv->apply_active_snapshot_locked(*snap);
-        res.set_content(dv->state_json_locked(), "application/json");
+        entry->snapshot_store->apply_active_snapshot(*snap);
+        res.set_content(
+            entry->snapshot_store
+                ->state_json(entry->pipeline->pipeline_name(),
+                             entry->model_id,
+                             entry->pipeline->backend_name(),
+                             entry->pipeline->is_initialized(),
+                             entry->pipeline->service_defaults())
+                .dump(),
+            "application/json");
     });
 
     // GET /v1/models
@@ -4068,10 +3923,39 @@ void register_openai_routes_impl(httplib::Server&                       svr,
         const std::string req_sched  = body["scheduler"].is_string() ? body["scheduler"].as_string() : "";
         const bool        distilled  = body["distilled"].as_bool(req_sched == "ltx_distilled" || req_sched == "distilled");
 
-        // Fast-path: Dedicated LTX-2.5 or MiniMax-H3 video engine with native .oom prompt encoding & tail-frame chaining
-        if (portal_sp && portal_sp->dedicated_video && portal_sp->dedicated_video->is_active()) {
-            auto dv = portal_sp->dedicated_video;
-            std::lock_guard<std::mutex> lk(dv->mu);
+        // Generic Executable `.oom` Video Pipeline dispatch (zero model-specific C++ hardcoding!)
+        std::shared_ptr<ManagedModelEntry> vid_entry;
+        if (pool_ptr) {
+            if (!req_model.empty()) {
+                vid_entry = pool_ptr->resolve_pipeline_model("video", req_model, /*allow_fallback=*/false);
+                if (!vid_entry) {
+                    // Check if req_model points to an on-disk executable `.oom` or matching bundle directory
+                    std::string bdir, odisk;
+                    PipelineEntry pe;
+                    const bool is_exec_target = OomPipelineRunner::is_executable_oom_file(req_model) ||
+                                                OomPipelineRunner::resolve_bundle_for_path(req_model, bdir, pe, &odisk);
+                    if (is_exec_target) {
+                        ModelLoadRequest lreq;
+                        lreq.model_path = req_model;
+                        if (body["backend"].is_string()) lreq.preferred_backend = body["backend"].as_string();
+                        std::string out_id;
+                        bool reused = false;
+                        if (pool_ptr->load_model(lreq, out_id, reused, nullptr)) {
+                            vid_entry = pool_ptr->resolve_pipeline_model("video", out_id, /*allow_fallback=*/false);
+                        }
+                    }
+                }
+            }
+            if (!vid_entry) {
+                vid_entry = pool_ptr->resolve_pipeline_model("video", "", /*allow_fallback=*/true);
+            }
+        }
+
+        if (vid_entry && vid_entry->pipeline && vid_entry->snapshot_store) {
+            std::lock_guard<std::mutex> lk(vid_entry->exec_mu);
+            pool_ptr->touch_model(vid_entry);
+            auto& pipe  = *vid_entry->pipeline;
+            auto& store = *vid_entry->snapshot_store;
 
             bool reuse_last_frame = true;
             if (body.contains("reuse_last_frame") && body["reuse_last_frame"].is_bool()) {
@@ -4086,12 +3970,11 @@ void register_openai_routes_impl(httplib::Server&                       svr,
             const std::string from_tail_id    = has_explicit_from_tail ? body["from_tail_id"].as_string() : std::string();
             const bool set_as_latest_tail     = body["set_as_latest_tail"].as_bool(true);
 
-            // Resolve which predecessor tail snapshot to condition on (supports regenerating ANY segment #k cleanly!)
-            const DedicatedTailSnapshot* src_snap = nullptr;
+            const PipelineSnapshot* src_snap = nullptr;
             if (reuse_last_frame) {
                 if (has_explicit_from_tail) {
                     if (!from_tail_id.empty() && from_tail_id != "none") {
-                        src_snap = dv->find_snapshot_locked(from_tail_id);
+                        src_snap = store.find_snapshot(from_tail_id);
                         if (!src_snap) {
                             res.status = 409;
                             res.set_content(
@@ -4101,12 +3984,14 @@ void register_openai_routes_impl(httplib::Server&                       svr,
                             return;
                         }
                     }
-                } else if (dv->has_tail_state && !dv->active_tail_id.empty()) {
-                    src_snap = dv->find_snapshot_locked(dv->active_tail_id);
+                } else if (store.has_tail_state && !store.active_tail_id.empty()) {
+                    src_snap = store.find_snapshot(store.active_tail_id);
                 }
             }
 
-            int width = 768, height = 448;
+            const nlohmann::json svc_defs = pipe.service_defaults();
+            int width  = svc_defs.value("width", 768);
+            int height = svc_defs.value("height", 448);
             if (body["size"].is_string()) {
                 const std::string sz = body["size"].as_string();
                 auto xpos = sz.find('x');
@@ -4114,19 +3999,19 @@ void register_openai_routes_impl(httplib::Server&                       svr,
                 if (xpos != std::string::npos) {
                     int w = std::atoi(sz.substr(0, xpos).c_str());
                     int h = std::atoi(sz.substr(xpos + 1).c_str());
-                    if (w >= 256 && w <= 1280 && h >= 256 && h <= 1280) {
+                    if (w > 0 && h > 0) {
                         width  = w;
                         height = h;
                     }
                 }
             }
-            if (body["width"].is_number())  width  = std::clamp(static_cast<int>(body["width"].as_int(width)), 256, 1280);
-            if (body["height"].is_number()) height = std::clamp(static_cast<int>(body["height"].as_int(height)), 256, 1280);
+            if (body["width"].is_number() && body["width"].as_int(0) > 0)   width  = static_cast<int>(body["width"].as_int(width));
+            if (body["height"].is_number() && body["height"].as_int(0) > 0) height = static_cast<int>(body["height"].as_int(height));
 
-            int req_frames = (dv->cfg.engine == "minimax-h3") ? 39 : 49;
+            int req_frames = svc_defs.value("frames", 49);
             if (body["num_frames"].is_number())  req_frames = static_cast<int>(body["num_frames"].as_int(req_frames));
             else if (body["frames"].is_number()) req_frames = static_cast<int>(body["frames"].as_int(req_frames));
-            const int fps = std::clamp(static_cast<int>(body["fps"].as_int(24)), 8, 60);
+            const int fps = std::clamp(static_cast<int>(body["fps"].as_int(svc_defs.value("fps", 24))), 1, 120);
 
             uint64_t seed = 0;
             if (body["seed"].is_number() && body["seed"].as_int(-1) >= 0) {
@@ -4138,7 +4023,6 @@ void register_openai_routes_impl(httplib::Server&                       svr,
             const bool include_b64 = body["include_b64"].as_bool(false) ||
                                      (body["response_format"].is_string() && body["response_format"].as_string() == "b64_json");
 
-            // Negative prompt & Classifier-Free Guidance (CFG) parameters
             std::string trimmed_neg_prompt = neg_prompt;
             {
                 size_t a = 0;
@@ -4155,187 +4039,52 @@ void register_openai_routes_impl(httplib::Server&                       svr,
             }
             const float cfg_rescale = std::clamp(static_cast<float>(body["cfg_rescale"].as_double(0.7)), 0.0f, 1.0f);
 
-            std::string mp4_bytes;
-            std::string tail_png_bytes;
-            bool        reused_prev_tail = false;
-            std::string parent_tail_id;
-            int         out_frames       = 0;
-            int         out_w            = width;
-            int         out_h            = height;
-            double      total_sec        = 0.0;
-            std::string timings_json;
+            PipelineRequest preq;
+            auto raw_nl = nlohmann::json::parse(req.body, nullptr, false);
+            if (raw_nl.is_object()) preq.params = std::move(raw_nl);
+            preq.params["prompt"]           = prompt;
+            preq.params["negative_prompt"]  = trimmed_neg_prompt;
+            preq.params["width"]            = width;
+            preq.params["height"]           = height;
+            preq.params["frames"]           = req_frames;
+            preq.params["num_frames"]       = req_frames;
+            preq.params["fps"]              = fps;
+            preq.params["seed"]             = static_cast<int64_t>(seed);
+            preq.params["cfg_scale"]        = cfg_scale;
+            preq.params["cfg_rescale"]      = cfg_rescale;
+            preq.params["reuse_last_frame"] = reuse_last_frame;
+            if (src_snap) {
+                preq.state = src_snap->state;
+            }
+
+            const auto t_run0 = std::chrono::steady_clock::now();
+            PipelineResponse presp;
             std::string gen_err;
-            DedicatedTailSnapshot new_snap;
-            new_snap.tail_id = next_request_id("tstate");
-            bool has_new_snap = false;
-
-            if (dv->cfg.engine == "ltx-2.5" && dv->ltx25) {
-                const bool default_two_stage = dv->ltx25->has_upsampler() && (width >= 512 && height >= 320);
-                const bool two_stage = body["two_stage"].is_bool()
-                                           ? (body["two_stage"].as_bool() && dv->ltx25->has_upsampler())
-                                           : default_two_stage;
-                const int align_xy = two_stage ? 64 : 32;
-                width  = std::max(align_xy * 4, (width / align_xy) * align_xy);
-                height = std::max(align_xy * 4, (height / align_xy) * align_xy);
-                req_frames = std::clamp(req_frames, 9, 257);
-                req_frames = ((req_frames - 1) / 8) * 8 + 1;
-
-                const bool can_reuse = (src_snap != nullptr) &&
-                                       src_snap->width == width && src_snap->height == height &&
-                                       src_snap->two_stage == two_stage &&
-                                       !src_snap->cv1.empty() && src_snap->carry_v_lat > 0;
-                const int carry_px   = can_reuse ? src_snap->carry_video_px : dv->carry_video_px; // 9 -> 2 latent frames
-                const int trim_px    = can_reuse ? (carry_px - 1) : 0; // frame 8 == exact previous tail frame
-                const int gen_frames = can_reuse ? std::min(257, req_frames + trim_px) : req_frames;
-
-                Ltx25ClipConfig ccfg;
-                ccfg.clip_name       = "srv_" + std::to_string(dv->clip_counter + 1);
-                ccfg.prompt          = prompt;
-                ccfg.negative_prompt = trimmed_neg_prompt;
-                ccfg.cfg_scale       = cfg_scale;
-                ccfg.cfg_rescale     = cfg_rescale;
-                ccfg.seed            = seed;
-                ccfg.width           = width;
-                ccfg.height          = height;
-                ccfg.num_frames      = gen_frames;
-                ccfg.fps             = static_cast<float>(fps);
-                ccfg.two_stage       = two_stage;
-                ccfg.dump_stage1_mp4 = false;
-                ccfg.dump_latents    = false;
-
-                Ltx25ClipOutput clip_out;
-                const bool ok = dv->ltx25->generate_clip(
-                    ccfg,
-                    can_reuse ? &src_snap->cv1 : nullptr, can_reuse ? src_snap->carry_v_lat : 0,
-                    can_reuse ? &src_snap->ca1 : nullptr, can_reuse ? src_snap->carry_a_lat : 0,
-                    (can_reuse && two_stage) ? &src_snap->cv2 : nullptr,
-                    (can_reuse && two_stage) ? &src_snap->ca2 : nullptr,
-                    clip_out, &gen_err);
-                if (!ok) {
-                    res.status = 500;
-                    res.set_content(make_error_json("LTX-2.5 generation failed: " + gen_err, "server_error"), "application/json");
-                    return;
-                }
-
-                reused_prev_tail = can_reuse;
-                if (can_reuse && src_snap) parent_tail_id = src_snap->tail_id;
-                out_w = clip_out.width;
-                out_h = clip_out.height;
-                const int start_f = (can_reuse && clip_out.num_frames > trim_px) ? trim_px : 0;
-                out_frames = clip_out.num_frames - start_f;
-                const size_t frame_elems = static_cast<size_t>(out_h) * static_cast<size_t>(out_w) * 3u;
-                const float* rgb_start   = clip_out.rgb_fhwc.data() + static_cast<size_t>(start_f) * frame_elems;
-
-                const std::string tmp_mp4 = (std::filesystem::temp_directory_path() / (next_request_id("llmoo_ltx25") + ".mp4")).string();
-                if (!Ltx25Pipeline::write_rgb_f32_mp4(rgb_start, out_frames, out_h, out_w, static_cast<float>(fps), tmp_mp4, &gen_err)) {
-                    res.status = 500;
-                    res.set_content(make_error_json("LTX-2.5 MP4 encode failed: " + gen_err, "server_error"), "application/json");
-                    return;
-                }
-                {
-                    std::ifstream ifs(tmp_mp4, std::ios::binary);
-                    mp4_bytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                    std::error_code ec;
-                    std::filesystem::remove(tmp_mp4, ec);
-                }
-
-                // Capture outgoing tail carries into a standalone per-clip snapshot
-                const int T_lat = (gen_frames - 1) / 8 + 1;
-                const int H1 = (two_stage ? height / 2 : height) / 32;
-                const int W1 = (two_stage ? width / 2 : width) / 32;
-                const int H2 = two_stage ? (H1 * 2) : H1;
-                const int W2 = two_stage ? (W1 * 2) : W1;
-                const int T_aud = Ltx25Pipeline::audio_latent_frames_for_duration(static_cast<double>(gen_frames) / static_cast<double>(fps));
-                const int next_cv_lat = std::min(T_lat, (dv->carry_video_px - 1) / 8 + 1);
-                const int next_ca_lat = std::min(T_aud, Ltx25Pipeline::audio_latent_frames_for_duration(static_cast<double>(dv->carry_video_px) / static_cast<double>(fps)));
-                new_snap.width          = width;
-                new_snap.height         = height;
-                new_snap.two_stage      = two_stage;
-                new_snap.cv1            = slice_ltx_video_tail_ncthw(clip_out.s1_video_ncthw, 128, T_lat, H1, W1, next_cv_lat);
-                new_snap.ca1            = slice_ltx_audio_tail_nctm(clip_out.s1_audio_nctm, 8, T_aud, 16, next_ca_lat);
-                new_snap.cv2            = slice_ltx_video_tail_ncthw(clip_out.final_video_ncthw, 128, T_lat, H2, W2, next_cv_lat);
-                new_snap.ca2            = slice_ltx_audio_tail_nctm(clip_out.final_audio_nctm, 8, T_aud, 16, next_ca_lat);
-                new_snap.carry_v_lat    = next_cv_lat;
-                new_snap.carry_a_lat    = next_ca_lat;
-                new_snap.carry_video_px = dv->carry_video_px;
-                has_new_snap            = true;
-
-                if (out_frames > 0) {
-                    const float* last_rgb = rgb_start + static_cast<size_t>(out_frames - 1) * frame_elems;
-                    tail_png_bytes = encode_rgb_f32_frame_png(last_rgb, out_h, out_w);
-                }
-
-                total_sec = clip_out.timings.total_sec;
-                std::ostringstream ts;
-                ts << "{\"stage1_sec\":" << clip_out.timings.stage1_sec
-                   << ",\"upsample_sec\":" << clip_out.timings.upsample_sec
-                   << ",\"stage2_sec\":" << clip_out.timings.stage2_sec
-                   << ",\"vae_decode_sec\":" << clip_out.timings.vae_decode_sec
-                   << ",\"total_sec\":" << clip_out.timings.total_sec << "}";
-                timings_json = ts.str();
-            } else if (dv->cfg.engine == "minimax-h3" && dv->h3) {
-                width  = std::max(256, (width / 32) * 32);
-                height = std::max(256, (height / 32) * 32);
-                req_frames = MiniMaxH3Pipeline::align_frame_count(std::clamp(req_frames, 5, 209));
-                const int steps = std::clamp(static_cast<int>(body["steps"].as_int(4)), 1, 50);
-
-                const int H_lat = height / 16;
-                const int W_lat = width / 16;
-                const bool can_reuse = (src_snap != nullptr) &&
-                                       src_snap->h3_tail_h_lat == H_lat && src_snap->h3_tail_w_lat == W_lat &&
-                                       src_snap->h3_tail_kf_latent.size() == static_cast<size_t>(24) * H_lat * W_lat;
-
-                const std::string tmp_mp4 = (std::filesystem::temp_directory_path() / (next_request_id("llmoo_h3") + ".mp4")).string();
-                MiniMaxH3ClipOutput h3_out;
-                std::vector<float>  new_tail_kf;
-                if (!dv->h3->generate_interactive_clip(
-                        prompt, width, height, req_frames, fps, steps, seed,
-                        can_reuse ? &src_snap->h3_tail_kf_latent : nullptr,
-                        tmp_mp4, h3_out, new_tail_kf, &gen_err,
-                        trimmed_neg_prompt, cfg_scale)) {
-                    res.status = 500;
-                    res.set_content(make_error_json("MiniMax-H3 generation failed: " + gen_err, "server_error"), "application/json");
-                    return;
-                }
-                {
-                    std::ifstream ifs(tmp_mp4, std::ios::binary);
-                    mp4_bytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                    std::error_code ec;
-                    std::filesystem::remove(tmp_mp4, ec);
-                }
-
-                reused_prev_tail = can_reuse;
-                if (can_reuse && src_snap) parent_tail_id = src_snap->tail_id;
-                out_w            = h3_out.out_w;
-                out_h            = h3_out.out_h;
-                out_frames       = h3_out.out_frames;
-                if (!new_tail_kf.empty()) {
-                    new_snap.width             = out_w;
-                    new_snap.height            = out_h;
-                    new_snap.h3_tail_kf_latent = std::move(new_tail_kf);
-                    new_snap.h3_tail_h_lat     = H_lat;
-                    new_snap.h3_tail_w_lat     = W_lat;
-                    has_new_snap               = true;
-                }
-                if (out_frames > 0 && h3_out.rgb_fhwc.size() >= static_cast<size_t>(out_frames) * out_h * out_w * 3u) {
-                    const float* last_rgb = h3_out.rgb_fhwc.data() + static_cast<size_t>(out_frames - 1) * out_h * out_w * 3u;
-                    tail_png_bytes = encode_rgb_f32_frame_png(last_rgb, out_h, out_w);
-                }
-
-                total_sec = h3_out.timings.total_sec;
-                std::ostringstream ts;
-                ts << "{\"dit_load_sec\":" << h3_out.timings.dit_load_sec
-                   << ",\"dit_sample_sec\":" << h3_out.timings.dit_sample_sec
-                   << ",\"video_vae_decode_sec\":" << h3_out.timings.video_vae_decode_sec
-                   << ",\"audio_vae_decode_sec\":" << h3_out.timings.audio_vae_decode_sec
-                   << ",\"keyframe_encode_sec\":" << h3_out.timings.keyframe_encode_sec
-                   << ",\"total_sec\":" << h3_out.timings.total_sec << "}";
-                timings_json = ts.str();
-            } else {
-                res.status = 503;
-                res.set_content(make_error_json("Dedicated video engine not ready", "service_unavailable"), "application/json");
+            if (!pipe.run(preq, presp, &gen_err)) {
+                res.status = 500;
+                res.set_content(make_error_json("Video pipeline generation failed: " + gen_err, "server_error"),
+                                "application/json");
                 return;
             }
+            const double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_run0).count();
+
+            bool reused_prev_tail = (src_snap != nullptr);
+            if (auto it = presp.extra_fields.find("reused_prev_tail"); it != presp.extra_fields.end()) {
+                reused_prev_tail = it->second.as_bool();
+            }
+            const std::string parent_tail_id = (reused_prev_tail && src_snap) ? src_snap->tail_id : std::string();
+            const int out_w      = (presp.width > 0) ? presp.width : width;
+            const int out_h      = (presp.height > 0) ? presp.height : height;
+            const int out_frames = (presp.frames > 0) ? presp.frames : req_frames;
+            const int out_fps    = (presp.fps > 0.0f) ? static_cast<int>(std::lround(presp.fps)) : fps;
+            const double total_sec = (presp.timings.is_object() && presp.timings.contains("total_sec") &&
+                                      presp.timings["total_sec"].is_number())
+                                         ? presp.timings["total_sec"].get<double>()
+                                         : wall_sec;
+            const std::string timings_json = presp.timings.is_object() ? presp.timings.dump() : "{}";
+
+            const std::string mp4_bytes(reinterpret_cast<const char*>(presp.video_mp4.data()), presp.video_mp4.size());
+            const std::string tail_png_bytes(reinterpret_cast<const char*>(presp.tail_png.data()), presp.tail_png.size());
 
             const std::string vid_fname = portal_sp->media_store.save_bytes("vid", "mp4", mp4_bytes);
             const std::string vid_url   = vid_fname.empty() ? std::string() : ("/api/v1/media/" + vid_fname);
@@ -4347,34 +4096,39 @@ void register_openai_routes_impl(httplib::Server&                       svr,
             }
 
             std::string saved_tail_id;
-            if (has_new_snap) {
+            if (!presp.outgoing_state.empty()) {
+                PipelineSnapshot new_snap;
+                new_snap.tail_id             = next_request_id("tstate");
+                new_snap.state               = std::move(presp.outgoing_state);
+                new_snap.width               = out_w;
+                new_snap.height              = out_h;
                 new_snap.tail_frame_media_id = tail_fname;
                 new_snap.tail_frame_url      = tail_url;
                 new_snap.video_url           = vid_url;
                 new_snap.prompt              = prompt;
                 saved_tail_id                = new_snap.tail_id;
                 if (set_as_latest_tail) {
-                    dv->apply_active_snapshot_locked(new_snap);
+                    store.apply_active_snapshot(new_snap);
                 }
-                dv->store_snapshot_locked(std::move(new_snap));
+                store.store_snapshot(std::move(new_snap));
             }
-            dv->clip_counter++;
+            store.clip_counter++;
 
             std::ostringstream os;
             os << "{\"created\":" << unix_timestamp_now()
-               << ",\"model\":" << json_quote(dv->cfg.model_id)
-               << ",\"engine\":" << json_quote(dv->cfg.engine)
+               << ",\"model\":" << json_quote(vid_entry->model_id)
+               << ",\"engine\":" << json_quote(pipe.pipeline_name())
                << ",\"reused_prev_tail\":" << (reused_prev_tail ? "true" : "false")
-               << ",\"has_tail_frame\":" << (dv->has_tail_state ? "true" : "false")
+               << ",\"has_tail_frame\":" << (store.has_tail_state ? "true" : "false")
                << ",\"tail_id\":" << json_quote(saved_tail_id)
                << ",\"parent_tail_id\":" << json_quote(parent_tail_id)
-               << ",\"active_tail_id\":" << json_quote(dv->active_tail_id)
-               << ",\"active_tail_frame_url\":" << json_quote(dv->tail_frame_url)
+               << ",\"active_tail_id\":" << json_quote(store.active_tail_id)
+               << ",\"active_tail_frame_url\":" << json_quote(store.tail_frame_url)
                << ",\"tail_frame_url\":" << json_quote(tail_url)
                << ",\"negative_prompt\":" << json_quote(trimmed_neg_prompt)
                << ",\"cfg_scale\":" << cfg_scale
                << ",\"total_sec\":" << total_sec
-               << ",\"timings\":" << (timings_json.empty() ? "{}" : timings_json)
+               << ",\"timings\":" << timings_json
                << ",\"data\":[{";
             if (include_b64) {
                 os << "\"b64_json\":" << json_quote(media::base64_encode(mp4_bytes)) << ",";
@@ -4390,7 +4144,7 @@ void register_openai_routes_impl(httplib::Server&                       svr,
                << ",\"width\":" << out_w
                << ",\"height\":" << out_h
                << ",\"frames\":" << out_frames
-               << ",\"fps\":" << fps
+               << ",\"fps\":" << out_fps
                << ",\"seed\":" << seed
                << ",\"cfg_scale\":" << cfg_scale
                << ",\"negative_prompt\":" << json_quote(trimmed_neg_prompt)
@@ -4743,13 +4497,6 @@ void register_server_pool_routes(httplib::Server&           svr,
         portal_opts ? portal_opts->models_dir : std::string(),
         portal_opts ? portal_opts->media_temp_dir : std::string());
 
-    if (portal_opts && portal_opts->dedicated_video.enabled()) {
-        std::string dv_err;
-        const bool ok = portal_sp->dedicated_video->init(portal_opts->dedicated_video, &dv_err);
-        if (portal_opts->dedicated_video_ok)  *portal_opts->dedicated_video_ok  = ok;
-        if (portal_opts->dedicated_video_err) *portal_opts->dedicated_video_err = dv_err;
-    }
-
     // Keep pool's default KV cache policy strictly synchronized with KvCacheController (default OFF)
     pool.apply_kv_cache_dir(kv_sp->cache_dir());
 
@@ -4830,10 +4577,6 @@ void register_server_pool_routes(httplib::Server&           svr,
     ModelsListFn list_fn = [&pool, portal_sp]() -> std::vector<std::string> {
         std::vector<std::string> ids;
         std::unordered_set<std::string> seen;
-        if (portal_sp && portal_sp->dedicated_video && portal_sp->dedicated_video->is_active()) {
-            const std::string& dvid = portal_sp->dedicated_video->cfg.model_id;
-            if (!dvid.empty() && seen.insert(dvid).second) ids.push_back(dvid);
-        }
         for (const auto& s : pool.list_models()) {
             if (seen.insert(s.model_id).second) ids.push_back(s.model_id);
         }
@@ -5679,106 +5422,6 @@ void register_server_pool_routes(httplib::Server&           svr,
         os << "]}";
         res.set_content(os.str(), "application/json");
     });
-}
-
-bool detect_dedicated_video_bundle(const std::string&          model_arg,
-                                   DedicatedVideoServerConfig& out_cfg,
-                                   std::string*                out_err) {
-    namespace fs = std::filesystem;
-    out_cfg = DedicatedVideoServerConfig{};
-    if (model_arg.empty()) return false;
-
-    std::error_code ec;
-    fs::path p(model_arg);
-    if (!fs::exists(p, ec)) return false;
-
-    auto find_first_st = [](const fs::path& dir, const std::string& must_contain = "",
-                            const std::string& must_not_contain = "") -> std::string {
-        std::error_code lec;
-        if (!fs::is_directory(dir, lec)) return {};
-        std::vector<std::string> cands;
-        for (const auto& entry : fs::directory_iterator(dir, lec)) {
-            if (!entry.is_regular_file(lec)) continue;
-            const std::string fn = entry.path().filename().string();
-            const std::string low = to_lower_ascii_str(fn);
-            if (low.size() < 12 || low.compare(low.size() - 12, 12, ".safetensors") != 0) continue;
-            if (!must_contain.empty() && low.find(must_contain) == std::string::npos) continue;
-            if (!must_not_contain.empty() && low.find(must_not_contain) != std::string::npos) continue;
-            cands.push_back(entry.path().string());
-        }
-        std::sort(cands.begin(), cands.end());
-        return cands.empty() ? std::string() : cands.front();
-    };
-
-    fs::path root_dir;
-    std::string explicit_dit;
-    if (fs::is_directory(p, ec)) {
-        root_dir = fs::weakly_canonical(p, ec);
-    } else if (fs::is_regular_file(p, ec)) {
-        const std::string low = to_lower_ascii_str(p.filename().string());
-        if (low.find("ltx-2.5") != std::string::npos || low.find("ltx2_5") != std::string::npos ||
-            low.find("minimax_h3") != std::string::npos || low.find("minimax-h3") != std::string::npos) {
-            explicit_dit = fs::weakly_canonical(p, ec).string();
-            fs::path par = fs::weakly_canonical(p, ec).parent_path();
-            if (to_lower_ascii_str(par.filename().string()) == "diffusion_models") {
-                root_dir = par.parent_path();
-            } else {
-                root_dir = par;
-            }
-        } else {
-            return false;
-        }
-    } else {
-        return false;
-    }
-
-    // 1. Check LTX-2.5 bundle
-    std::string ltx_dit = (!explicit_dit.empty() &&
-                           (to_lower_ascii_str(explicit_dit).find("ltx-2.5") != std::string::npos ||
-                            to_lower_ascii_str(explicit_dit).find("ltx2_5") != std::string::npos))
-                              ? explicit_dit
-                              : find_first_st(root_dir / "diffusion_models", "ltx-2.5");
-    if (ltx_dit.empty() && explicit_dit.empty()) {
-        ltx_dit = find_first_st(root_dir / "diffusion_models", "ltx2");
-    }
-    if (!ltx_dit.empty()) {
-        out_cfg.engine            = "ltx-2.5";
-        out_cfg.model_id          = "ltx-2.5";
-        out_cfg.root_dir          = root_dir.string();
-        out_cfg.dit_path          = ltx_dit;
-        out_cfg.text_encoder_path = find_first_st(root_dir / "text_encoders", "gemma");
-        if (out_cfg.text_encoder_path.empty()) out_cfg.text_encoder_path = find_first_st(root_dir / "text_encoders");
-        out_cfg.video_vae_path    = find_first_st(root_dir / "vae", "video");
-        if (out_cfg.video_vae_path.empty()) out_cfg.video_vae_path = find_first_st(root_dir / "vae", "", "audio");
-        out_cfg.audio_vae_path    = find_first_st(root_dir / "vae", "audio");
-        out_cfg.upsampler_path    = find_first_st(root_dir / "latent_upscale_models");
-        return true;
-    }
-
-    // 2. Check MiniMax-H3 bundle
-    std::string h3_dit = (!explicit_dit.empty() &&
-                          (to_lower_ascii_str(explicit_dit).find("minimax_h3") != std::string::npos ||
-                           to_lower_ascii_str(explicit_dit).find("minimax-h3") != std::string::npos))
-                             ? explicit_dit
-                             : find_first_st(root_dir / "diffusion_models", "minimax_h3");
-    if (!h3_dit.empty()) {
-        out_cfg.engine            = "minimax-h3";
-        out_cfg.model_id          = "minimax-h3";
-        out_cfg.root_dir          = root_dir.string();
-        out_cfg.dit_path          = h3_dit;
-        out_cfg.lora_path         = find_first_st(root_dir / "loras", "turbo");
-        if (out_cfg.lora_path.empty()) out_cfg.lora_path = find_first_st(root_dir / "loras");
-        out_cfg.lora_strength     = 1.0f;
-        out_cfg.text_encoder_path = find_first_st(root_dir / "text_encoders", "qwen");
-        if (out_cfg.text_encoder_path.empty()) out_cfg.text_encoder_path = find_first_st(root_dir / "text_encoders");
-        out_cfg.video_vae_path    = find_first_st(root_dir / "vae", "video");
-        if (out_cfg.video_vae_path.empty()) out_cfg.video_vae_path = find_first_st(root_dir / "vae", "", "audio");
-        out_cfg.audio_vae_path    = find_first_st(root_dir / "vae", "audio");
-        return true;
-    }
-
-    if (out_err) *out_err = "Not a recognized LTX-2.5 or MiniMax-H3 video model bundle: " + model_arg;
-    return false;
 }
 
 } // namespace llmoo

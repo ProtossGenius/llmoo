@@ -3805,6 +3805,9 @@ public:
                     }
                 }
             }
+            if (j.contains("weight_load_hints") && j["weight_load_hints"].is_object()) {
+                pending_weight_hints_ = io::WeightLoadHints::from_json(j["weight_load_hints"]);
+            }
         } catch (...) {
         }
     }
@@ -4338,6 +4341,9 @@ public:
                    TensorShapeMap& out_weight_shapes) override {
         std::vector<io::LoraLoadSpec> active_loras = std::move(pending_loras_);
         pending_loras_.clear();
+        io::WeightLoadHints active_hints = std::move(pending_weight_hints_);
+        pending_weight_hints_ = io::WeightLoadHints{};
+        const io::WeightLoadHints* hints_ptr = active_hints.empty() ? nullptr : &active_hints;
 #ifdef LLMOO_CPU_HAS_POSIX_MMAP
         if (active_loras.empty() && gguf_path &&
             io::detect_model_format_from_path(gguf_path) == io::ModelFileFormat::GGUF &&
@@ -4348,8 +4354,8 @@ public:
         io::ParsedModel parsed;
         std::string err;
         const bool ok = active_loras.empty()
-            ? io::load_model_file(gguf_path ? std::string(gguf_path) : std::string(), max_ctx, parsed, &err)
-            : io::load_model_file_with_lora(gguf_path ? std::string(gguf_path) : std::string(), max_ctx, active_loras, parsed, &err);
+            ? io::load_model_file(gguf_path ? std::string(gguf_path) : std::string(), max_ctx, parsed, &err, "", hints_ptr)
+            : io::load_model_file_with_lora(gguf_path ? std::string(gguf_path) : std::string(), max_ctx, active_loras, parsed, &err, "", hints_ptr);
         if (!ok) {
             std::fprintf(stderr, "[llmoo/cpu] Failed to load model '%s': %s\n",
                          gguf_path ? gguf_path : "", err.c_str());
@@ -10761,6 +10767,7 @@ private:
     bool                                                sched_fuse_qkv_    = true;
     bool                                                sched_fuse_gate_up_ = true;
     std::vector<io::LoraLoadSpec>                       pending_loras_;
+    io::WeightLoadHints                                 pending_weight_hints_;
     std::vector<CpuTelemetryRecord>                     telemetry_records_;
     std::unordered_map<std::string, Tensor2D>           persistent_slots_;
     std::vector<std::vector<float>>                     phys_arena_;

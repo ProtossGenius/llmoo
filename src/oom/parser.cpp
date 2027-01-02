@@ -2289,14 +2289,48 @@ bool resolve_oom_import(const std::string& import_path,
     {
         std::lock_guard<std::mutex> lk(virtual_oom_mutex());
         auto& vfiles = virtual_oom_files();
+        std::vector<std::string> v_cands;
+        auto push_vcand = [&](std::string c) {
+            c = strip_leading_slashes(normalize_virtual_path(c));
+            if (c.empty()) return;
+            v_cands.push_back(c);
+            if (c.rfind("arch/", 0) == 0) {
+                v_cands.push_back(c.substr(5));
+            }
+            // Strip leading "../" segments when resolving relative imports into virtual root
+            std::string stripped = c;
+            while (stripped.rfind("../", 0) == 0) stripped = stripped.substr(3);
+            if (stripped != c && !stripped.empty()) {
+                v_cands.push_back(stripped);
+                if (stripped.rfind("arch/", 0) == 0) v_cands.push_back(stripped.substr(5));
+            }
+        };
+        if (!base_dir.empty()) {
+            std::string bd = base_dir;
+            if (bd.rfind("virtual://", 0) == 0) bd = bd.substr(10);
+            else if (bd.rfind("vfs:///", 0) == 0) bd = bd.substr(7);
+            else if (bd.rfind("vfs://", 0) == 0) bd = bd.substr(6);
+            push_vcand((fs::path(bd) / raw_p).lexically_normal().string());
+            // If base_dir is an absolute disk path containing "/arch/", also resolve relative to "/arch/"
+            std::string bd_norm = normalize_virtual_path(bd);
+            const size_t arch_pos = bd_norm.rfind("/arch/");
+            if (arch_pos != std::string::npos) {
+                const std::string sub_bd = bd_norm.substr(arch_pos + 6);
+                push_vcand((fs::path(sub_bd) / raw_p).lexically_normal().string());
+            } else if (bd_norm.size() >= 5 && bd_norm.compare(bd_norm.size() - 5, 5, "/arch") == 0) {
+                push_vcand(raw_p.lexically_normal().string());
+            }
+        }
+        push_vcand(norm_virt);
+
         std::string matched_key;
-        auto it = vfiles.find(norm_virt);
-        if (it != vfiles.end()) {
-            matched_key = norm_virt;
-        } else if (norm_virt.rfind("arch/", 0) == 0) {
-            std::string stripped = norm_virt.substr(5);
-            it = vfiles.find(stripped);
-            if (it != vfiles.end()) matched_key = stripped;
+        auto it = vfiles.end();
+        for (const auto& vc : v_cands) {
+            it = vfiles.find(vc);
+            if (it != vfiles.end()) {
+                matched_key = vc;
+                break;
+            }
         }
         if (it != vfiles.end()) {
             out_source      = it->second;
@@ -2304,7 +2338,7 @@ bool resolve_oom_import(const std::string& import_path,
             if (out_disk_path) {
                 std::error_code ec;
                 fs::path arch_cand = fs::path("arch") / matched_key;
-                fs::path direct_cand(norm_virt);
+                fs::path direct_cand(matched_key);
                 if (fs::is_regular_file(arch_cand, ec)) {
                     *out_disk_path = fs::weakly_canonical(arch_cand, ec).string();
                 } else if (fs::is_regular_file(direct_cand, ec)) {

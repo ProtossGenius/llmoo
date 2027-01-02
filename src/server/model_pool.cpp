@@ -157,10 +157,15 @@ ServerModelPool::~ServerModelPool() {
         default_model_id_.clear();
     }
     for (auto& e : to_release) {
-        if (e && e->model) {
-            std::lock_guard<std::mutex> elk(e->exec_mu);
+        if (!e) continue;
+        std::lock_guard<std::mutex> elk(e->exec_mu);
+        if (e->model) {
             e->model->release_unused_cache();
             e->model.reset();
+        }
+        if (e->pipeline) {
+            e->pipeline->release();
+            e->pipeline.reset();
         }
     }
 }
@@ -317,6 +322,95 @@ bool ServerModelPool::load_model(const ModelLoadRequest& req,
 
     if (req.apply_use && !apply_oom_use_file(canon_oom, canon_model, out_err)) {
         return false;
+    }
+
+    // Generic Executable `.oom` Pipeline / Multi-File Bundle Dispatch (zero model hardcoding!)
+    {
+        std::string pipe_oom_disk;
+        std::string pipe_bundle_dir;
+        PipelineEntry pipe_entry;
+        bool is_exec_pipeline = false;
+        bool init_from_disk   = false;
+
+        if (!canon_oom.empty() && OomPipelineRunner::is_executable_oom_file(canon_oom, &pipe_entry)) {
+            is_exec_pipeline = true;
+            init_from_disk   = true;
+            pipe_oom_disk    = canon_oom;
+            std::error_code ec;
+            pipe_bundle_dir  = std::filesystem::is_directory(canon_model, ec)
+                                   ? canon_model
+                                   : std::filesystem::path(canon_model).parent_path().string();
+        } else if (canon_oom.empty() && OomPipelineRunner::is_executable_oom_file(canon_model, &pipe_entry)) {
+            is_exec_pipeline = true;
+            init_from_disk   = true;
+            pipe_oom_disk    = canon_model;
+            pipe_bundle_dir  = std::filesystem::path(canon_model).parent_path().string();
+        } else if (canon_oom.empty() &&
+                   OomPipelineRunner::resolve_bundle_for_path(canon_model, pipe_bundle_dir, pipe_entry, &pipe_oom_disk)) {
+            is_exec_pipeline = true;
+            init_from_disk   = !pipe_oom_disk.empty();
+        }
+
+        if (is_exec_pipeline) {
+            auto runner = std::make_unique<OomPipelineRunner>();
+            const bool init_ok = init_from_disk
+                                     ? runner->init_from_file(pipe_oom_disk, pipe_bundle_dir, req.preferred_backend, {}, out_err)
+                                     : runner->init_from_source(pipe_entry.source, pipe_entry.base_dir, pipe_bundle_dir,
+                                                                req.preferred_backend, {}, out_err);
+            if (!init_ok) {
+                return false;
+            }
+
+            size_t total_wbytes = 0;
+            for (const auto& wp : runner->resolved_weight_paths()) {
+                std::error_code fec;
+                const auto fsz = std::filesystem::file_size(wp, fec);
+                if (!fec) total_wbytes += static_cast<size_t>(fsz);
+            }
+
+            auto entry = std::make_shared<ManagedModelEntry>();
+            entry->canonical_key     = key;
+            entry->model_path        = canon_model;
+            entry->oom_path          = !pipe_oom_disk.empty() ? pipe_oom_disk : pipe_entry.rel_path;
+            entry->max_ctx           = 0;
+            entry->pinned            = req.pin;
+            entry->loaded_at         = unix_now_sec();
+            entry->last_used_at      = entry->loaded_at;
+            entry->idle_since        = entry->loaded_at;
+            entry->idle_since_steady = std::chrono::steady_clock::now();
+            entry->has_idle_since    = true;
+            entry->weight_bytes      = total_wbytes;
+            entry->cache_bytes       = 0;
+            const std::string backend_lbl = runner->backend_name();
+            const std::string pipe_name   = runner->pipeline_name();
+            const std::string svc_kind    = runner->service_kind();
+            entry->pipeline       = std::move(runner);
+            entry->snapshot_store = std::make_unique<PipelineSnapshotStore>();
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                entry->ttl_seconds = (req.ttl_seconds > 0) ? req.ttl_seconds : default_ttl_seconds_;
+                const std::string desired_id =
+                    !req.model_id.empty() ? req.model_id
+                                          : (!pipe_name.empty() ? pipe_name : derive_base_model_id(canon_model));
+                entry->model_id        = allocate_unique_model_id_locked(desired_id);
+                by_id_[entry->model_id] = entry;
+                key_to_id_[key]         = entry->model_id;
+                if (!backend_lbl.empty() && backend_lbl != "NONE") detected_backend_ = backend_lbl;
+                out_model_id = entry->model_id;
+            }
+
+            std::printf("[llmoo_server] Loaded executable .oom pipeline '%s' (pipeline=%s, service=%s, backend=%s, weights=%.2f MB, ttl=%ds, pinned=%s)\n",
+                        out_model_id.c_str(),
+                        pipe_name.c_str(),
+                        svc_kind.empty() ? "generic" : svc_kind.c_str(),
+                        backend_lbl.empty() ? "NONE" : backend_lbl.c_str(),
+                        static_cast<double>(entry->weight_bytes) / (1024.0 * 1024.0),
+                        entry->ttl_seconds,
+                        entry->pinned ? "true" : "false");
+            std::fflush(stdout);
+            return true;
+        }
     }
 
     ScopedThreadLocalLoad local_guard;
@@ -615,10 +709,16 @@ bool ServerModelPool::unload_model(const std::string& model_id, bool force, std:
         }
     }
 
-    if (victim && victim->model) {
+    if (victim) {
         std::lock_guard<std::mutex> elk(victim->exec_mu);
-        victim->model->release_unused_cache();
-        victim->model.reset();
+        if (victim->model) {
+            victim->model->release_unused_cache();
+            victim->model.reset();
+        }
+        if (victim->pipeline) {
+            victim->pipeline->release();
+            victim->pipeline.reset();
+        }
         std::printf("[llmoo_server] Unloaded model '%s'\n", model_id.c_str());
         std::fflush(stdout);
     }
@@ -652,12 +752,17 @@ size_t ServerModelPool::unload_all_idle(std::vector<std::string>* out_unloaded_i
     }
 
     for (auto& v : victims) {
-        if (v && v->model) {
-            std::lock_guard<std::mutex> elk(v->exec_mu);
+        if (!v) continue;
+        std::lock_guard<std::mutex> elk(v->exec_mu);
+        if (v->model) {
             v->model->release_unused_cache();
             v->model.reset();
-            std::printf("[llmoo_server] Unloaded idle model '%s'\n", v->model_id.c_str());
         }
+        if (v->pipeline) {
+            v->pipeline->release();
+            v->pipeline.reset();
+        }
+        std::printf("[llmoo_server] Unloaded idle model '%s'\n", v->model_id.c_str());
     }
     std::fflush(stdout);
     return victims.size();
@@ -752,11 +857,53 @@ std::shared_ptr<ManagedModelEntry> ServerModelPool::resolve_model(const std::str
     }
 
     if (!default_model_id_.empty()) {
-        if (auto it = by_id_.find(default_model_id_); it != by_id_.end()) {
+        if (auto it = by_id_.find(default_model_id_); it != by_id_.end() && it->second && it->second->model) {
             return it->second;
         }
     }
+    for (const auto& kv : by_id_) {
+        if (kv.second && kv.second->model) return kv.second;
+    }
     return by_id_.begin()->second;
+}
+
+std::shared_ptr<ManagedModelEntry> ServerModelPool::resolve_pipeline_model(const std::string& service_kind,
+                                                                           const std::string& requested_model_id,
+                                                                           bool               allow_fallback) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (by_id_.empty()) return nullptr;
+
+    auto matches_kind = [&](const ManagedModelEntry& e) -> bool {
+        if (!e.pipeline || !e.pipeline->is_initialized()) return false;
+        if (service_kind.empty()) return true;
+        return e.pipeline->service_kind() == service_kind;
+    };
+
+    if (!requested_model_id.empty()) {
+        if (auto it = by_id_.find(requested_model_id); it != by_id_.end() && it->second && matches_kind(*it->second)) {
+            return it->second;
+        }
+        const std::string canon = canonicalize_model_path(requested_model_id);
+        const std::string base  = derive_base_model_id(requested_model_id);
+        for (const auto& kv : by_id_) {
+            const auto& e = kv.second;
+            if (!e || !matches_kind(*e)) continue;
+            if (e->pipeline->pipeline_name() == requested_model_id ||
+                (!e->model_path.empty() && e->model_path == canon) ||
+                e->model_id == base) {
+                return e;
+            }
+        }
+        if (!allow_fallback) return nullptr;
+    }
+
+    std::shared_ptr<ManagedModelEntry> best;
+    for (const auto& kv : by_id_) {
+        const auto& e = kv.second;
+        if (!e || !matches_kind(*e)) continue;
+        if (!best || e->loaded_at < best->loaded_at) best = e;
+    }
+    return best;
 }
 
 std::shared_ptr<ManagedModelEntry> ServerModelPool::resolve_session(const std::string& session_id) {
@@ -851,10 +998,15 @@ size_t ServerModelPool::sweep_once() {
     }
 
     for (auto& v : expired) {
-        if (v && v->model) {
-            std::lock_guard<std::mutex> elk(v->exec_mu);
+        if (!v) continue;
+        std::lock_guard<std::mutex> elk(v->exec_mu);
+        if (v->model) {
             v->model->release_unused_cache();
             v->model.reset();
+        }
+        if (v->pipeline) {
+            v->pipeline->release();
+            v->pipeline.reset();
         }
     }
     if (!expired.empty()) {
@@ -870,22 +1022,30 @@ std::vector<ModelStatusSnapshot> ServerModelPool::list_models() const {
     out.reserve(by_id_.size());
     for (const auto& kv : by_id_) {
         const auto& e = kv.second;
-        if (!e || !e->model) continue;
+        if (!e || (!e->model && !e->pipeline)) continue;
         ModelStatusSnapshot s;
         s.model_id      = e->model_id;
         s.model_path    = e->model_path;
         s.oom_path      = e->oom_path;
-        s.backend       = e->model->backend_name();
-        s.arch          = e->model->config().arch;
-        s.n_ctx         = e->model->config().get_int("n_ctx", e->max_ctx);
-        s.vocab_size    = e->model->vocab_size();
+        if (e->model) {
+            s.backend    = e->model->backend_name();
+            s.arch       = e->model->config().arch;
+            s.n_ctx      = e->model->config().get_int("n_ctx", e->max_ctx);
+            s.vocab_size = e->model->vocab_size();
+            s.has_mtp    = e->model->has_mtp();
+#ifdef LLMOO_HAS_SERVING_SCHEDULE
+            s.serving_schedule = e->model->has_serving_schedule();
+#endif
+        } else if (e->pipeline) {
+            s.backend    = e->pipeline->backend_name();
+            s.arch       = e->pipeline->pipeline_name();
+            s.n_ctx      = 0;
+            s.vocab_size = 0;
+            s.has_mtp    = false;
+        }
         s.weight_bytes  = e->weight_bytes;
         s.cache_bytes   = e->cache_bytes;
         s.pinned        = e->pinned;
-        s.has_mtp       = e->model->has_mtp();
-#ifdef LLMOO_HAS_SERVING_SCHEDULE
-        s.serving_schedule = e->model->has_serving_schedule();
-#endif
         s.active_leases = static_cast<int>(e->leases.size());
         for (const auto& lkv : e->leases) {
             s.client_pids.push_back(lkv.second.client_pid);

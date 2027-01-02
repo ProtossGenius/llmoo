@@ -8022,11 +8022,14 @@ private:
                             callee == "randn" || callee == "arange" || callee == "tensor") {
                             return OomType::tensor(DType::F32, {SymDim::ellipsis()});
                         }
-                        if (callee == "unload") return OomType::scalar(OomType::Kind::Bool);
-                        if (callee == "int" || callee == "len" || callee == "round") return OomType::scalar(OomType::Kind::Int);
-                        if (callee == "float" || callee == "sqrt" || callee == "sin" || callee == "cos" ||
-                            callee == "exp" || callee == "log" || callee == "pow" || callee == "abs" ||
-                            callee == "min" || callee == "max" || callee == "clamp") {
+                        if (callee == "unload" || callee == "cache_has") return OomType::scalar(OomType::Kind::Bool);
+                        if (callee == "cache_get" || callee == "cache_put") return OomType::scalar(OomType::Kind::Unknown);
+                        if (callee == "int" || callee == "len" || callee == "round" || callee == "floor" || callee == "ceil") return OomType::scalar(OomType::Kind::Int);
+                        if (callee == "float" || callee == "sqrt" || callee == "rsqrt" || callee == "sin" || callee == "cos" ||
+                            callee == "exp" || callee == "expm1" || callee == "log" || callee == "pow" || callee == "abs" ||
+                            callee == "min" || callee == "max" || callee == "clamp" || callee == "tanh" ||
+                            callee == "sigmoid" || callee == "silu" || callee == "round_bf16" ||
+                            callee == "reduce_mean" || callee == "reduce_sum" || callee == "std") {
                             return OomType::scalar(OomType::Kind::Float);
                         }
                         if (auto hit = exec_helpers.find(callee); hit != exec_helpers.end()) {

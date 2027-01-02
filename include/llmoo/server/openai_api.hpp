@@ -121,35 +121,11 @@ private:
     std::unordered_map<std::string, int> per_model_;
 };
 
-struct DedicatedVideoServerConfig {
-    std::string engine; // "" | "ltx-2.5" | "minimax-h3"
-    std::string model_id;
-    std::string root_dir;
-    std::string preferred_backend;
-    std::string dit_path;
-    std::string text_encoder_path;
-    std::string video_vae_path;
-    std::string audio_vae_path;
-    std::string upsampler_path;
-    std::string lora_path;
-    float       lora_strength = 1.0f;
-
-    bool enabled() const noexcept { return !engine.empty() && !dit_path.empty(); }
-};
-
-// Detect an LTX-2.5 or MiniMax-H3 model directory or DiT safetensors checkpoint and resolve companion files.
-bool detect_dedicated_video_bundle(const std::string&          model_arg,
-                                   DedicatedVideoServerConfig& out_cfg,
-                                   std::string*                out_err = nullptr);
-
 struct ServerPortalOptions {
-    std::string                models_dir;               // --models-dir <dir> for /api/v1/catalog & companion auto-pairing
-    std::string                media_temp_dir;           // optional temp dir for /api/v1/media/<name>
-    KvCacheController*         kv_cache      = nullptr;  // optional runtime KV cache controller (OFF by default)
-    PromptLimitController*     prompt_limits = nullptr;  // optional per-model prompt length controller (default 4096)
-    DedicatedVideoServerConfig dedicated_video;          // optional dedicated LTX-2.5 / MiniMax-H3 video engine
-    bool*                      dedicated_video_ok  = nullptr;
-    std::string*               dedicated_video_err = nullptr;
+    std::string            models_dir;               // --models-dir <dir> for /api/v1/catalog & companion auto-pairing
+    std::string            media_temp_dir;           // optional temp dir for /api/v1/media/<name>
+    KvCacheController*     kv_cache      = nullptr;  // optional runtime KV cache controller (OFF by default)
+    PromptLimitController* prompt_limits = nullptr;  // optional per-model prompt length controller (default 4096)
 };
 
 // Classify a model filename/path/arch into: "llm" | "image" | "video" | "tts" | "helper"
